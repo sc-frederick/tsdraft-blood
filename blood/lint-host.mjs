@@ -13,6 +13,7 @@ import {
 import { chargeAt, isProxy } from "./dwg-snapshot.mjs";
 
 const { stringify } = JSON;
+const lookupGetter = Object.prototype.__lookupGetter__;
 const encoder = new TextEncoder();
 
 // Numbers past any f64, in the one spelling that model_odd in model.blood knows.
@@ -69,6 +70,22 @@ function firstSlot(list) {
   for (let i = 0; i < list.length; i++) if (!(i in list)) return i;
 
   return -1;
+}
+
+/** Whether reading an object may run a getter of its own. Nothing reads a list past an empty slot. */
+function hasGetter(value) {
+  const listed = Array.isArray(value);
+  const end = listed ? firstSlot(value) : -1;
+  const names = Reflect.ownKeys(value);
+
+  if (listed && end < 0 && names.length === value.length + 1) {
+    // Asking for a getter takes a third of the time of reading a descriptor.
+    for (let i = 0; i < value.length; i++) if (lookupGetter.call(value, i)) return true;
+
+    return false;
+  }
+
+  return names.some((name) => lookupGetter.call(value, name) && !(end >= 0 && Number(name) > end));
 }
 
 /** Whether an array has only its indexes for keys, each a plain value. */
@@ -129,10 +146,10 @@ function unseen(value) {
  * to read again, and `twice` that they hold a record. It is undefined past `limit` characters.
  */
 export function lintSource(drawing, limit) {
-  const out = [];
+  let out = "";
+  const names = new Map();
   const irregular = [];
   const seen = new WeakSet();
-  let size = 0;
   let broken = false;
   let shared = false;
   let twice = false;
@@ -143,12 +160,7 @@ export function lintSource(drawing, limit) {
   function guard(value, path) {
     if (isProxy?.(value)) throw odd;
 
-    // Nothing reads a list past its first empty slot.
-    const end = Array.isArray(value) ? firstSlot(value) : -1;
-
-    for (const [key, { get }] of Object.entries(Object.getOwnPropertyDescriptors(value))) {
-      if (get && !(end >= 0 && Number(key) > end)) throw odd;
-    }
+    if (hasGetter(value)) throw odd;
 
     if (seen.has(value)) {
       // Lists within lists that each hold one twice are written out far longer than they are.
@@ -164,10 +176,9 @@ export function lintSource(drawing, limit) {
   }
 
   function push(text) {
-    size += text.length;
+    out += text;
 
-    if (size > limit) throw odd;
-    out.push(text);
+    if (out.length > limit) throw odd;
   }
 
   function string(value) {
@@ -178,6 +189,18 @@ export function lintSource(drawing, limit) {
       value.replace(/\p{Surrogate}/gu, (half) => String.fromCodePoint(halves + half.charCodeAt(0))),
     );
   }
+
+  // A drawing has few names of fields, each in many places.
+  function field(key) {
+    let text = names.get(key);
+
+    if (text === undefined) names.set(key, (text = string(key)));
+
+    return text;
+  }
+
+  // Whether a value needs its path: an object, or a function, which can stand for an xref.
+  const nested = (value) => isObjectOrArray(value) || isFunction(value);
 
   function scalar(value) {
     if (isString(value)) return string(value);
@@ -197,9 +220,15 @@ export function lintSource(drawing, limit) {
 
   function list(value, path, depth) {
     if (!(value instanceof Array)) return push(odd.foreign);
-    const outer = tables.has(path) || inner.test(path);
+    const outer = tables.has(path) || (path.endsWith("s") && inner.test(path));
 
-    if (keyed.test(path) && !plainList(value)) irregular.push(path);
+    if (
+      (path.endsWith("]") || !path.endsWith("s") || path.endsWith("pixels")) &&
+      keyed.test(path)
+    ) {
+      if (!plainList(value)) irregular.push(path);
+    }
+
     push("[");
 
     for (let i = 0; i < value.length; i++) {
@@ -217,7 +246,9 @@ export function lintSource(drawing, limit) {
       }
 
       if (i > 0) push(",");
-      write(item, `${path}[${i}]`, depth);
+
+      if (nested(item)) write(item, `${path}[${i}]`, depth);
+      else push(scalar(item));
     }
 
     push("]");
@@ -233,9 +264,14 @@ export function lintSource(drawing, limit) {
     const given = [];
     let more = false;
 
-    function field(text) {
+    function start(text) {
       push((more ? "," : "") + text + ":");
       more = true;
+    }
+
+    function put(key, item) {
+      if (nested(item)) write(item, path ? `${path}.${key}` : key, depth);
+      else push(scalar(item));
     }
 
     push("{");
@@ -243,16 +279,16 @@ export function lintSource(drawing, limit) {
     for (const key in value) {
       if (!plain && !Object.hasOwn(value, key)) given.push(key);
       const item = value[key];
-      field(string(item === undefined ? unset + key : key));
-      write(item, path ? `${path}.${key}` : key, depth);
+      start(field(item === undefined ? unset + key : key));
+      put(key, item);
     }
 
     for (const key of missed) {
       const item = value[key];
 
       if (item === undefined) continue;
-      field(string(key));
-      write(item, path ? `${path}.${key}` : key, depth);
+      start(field(key));
+      put(key, item);
     }
 
     for (const [mark, names] of [
@@ -260,12 +296,12 @@ export function lintSource(drawing, limit) {
       [inherited, given],
     ]) {
       if (!names.length) continue;
-      field(string(mark));
+      start(string(mark));
       push("[" + names.map(string).join(",") + "]");
     }
 
     if (!plain && isNumber(value.valueOf?.())) {
-      field(string(number));
+      start(string(number));
       push(scalar(value.valueOf()));
     }
 
@@ -299,7 +335,7 @@ export function lintSource(drawing, limit) {
     throw error;
   }
 
-  return { bytes: encoder.encode(out.join("")), irregular, broken, shared: shared || twice, twice };
+  return { bytes: encoder.encode(out), irregular, broken, shared: shared || twice, twice };
 }
 
 /** Puts each half of a surrogate pair back in what lint reports of a drawing. */
