@@ -231,3 +231,6 @@ does:
 - Runs `rewrite-scope` 36 95: The edit is checked before its file is read, in the words TypeScript 0.9.1's own editDXF and editDWG give for this edit. The saved words came from the comparison script, which read the file first
 - Runs `reader-sdk` 118 136 154: A refused schedule row gives the cells of the row and starts with row:, word for word as rowPlan and e.row of TypeScript 0.9.1 do
 - Runs `schedule-cli` 3: A refused schedule row gives the cells of the row and starts with row:, word for word as rowPlan and e.row of TypeScript 0.9.1 do
+- Runs `import-dwg` 314: The size limit is 1 GB, as in read.ts and write.ts of 0.9.1 (it was 64 MiB); a file of 64 MiB of zeros gets TypeScript's own words
+- Runs `cli-write` 23 47: The size limit is 1 GB, as in write.ts of 0.9.1 (it was 64 MiB)
+- Runs `reader-sdk` 170: The size limit is 1 GB, as in read.ts of 0.9.1 (it was 64 MiB)
