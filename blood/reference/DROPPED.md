@@ -21,6 +21,14 @@ Of the `check-*.mjs` comparisons:
 
 ## 3 reading-tests
 
+Of the recorded library calls:
+
+- `tsdraft_rewrite_supported`, 269 calls in `live-rewrite` and `edit-dwg`: a JavaScript adapter asked
+  whether Blood could make an edit, and called TypeScript if not. Blood now makes them all.
+- `tsdraft_edit_dxf`, 12 calls in `live-rewrite`, `edit-dxf` and `lint-edit`: TypeScript worked out each record's
+  changes and Blood only joined the bytes. `dxf-edit.blood` does both, and the calls that give a whole
+  edit and its file are kept.
+
 ## 4 builder
 
 ## 5 command

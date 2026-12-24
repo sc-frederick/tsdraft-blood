@@ -1,0 +1,195 @@
+// The edited copy of a DXF of the 2018 format: first what an edit refuses in a
+// file, then the refusals the check of an edit gives, then each erasure, move
+// and change made in the file's records, the copies and the additions.
+// src/edit/dxf.ts is the reference.
+namespace tsdraft
+
+// `ink` has the measures of the fonts the caller gives.
+pub fn dxf_edit(input: [u8], edit: std.json.Doc, read: std.json.Doc, ink: str = "") -> std.bytes.Bytes fails { DrawingError } {
+    xe_edited(input,edit,read,ink) catch {
+        DrawingError { message, rule, site } => {
+            let own = de_worded(message) || message.starts_with("its group ") || message.starts_with("two changes of the record overlap")
+            fail DrawingError { message:if own { message.clone() } else { "The edit could not be made: $message" },rule:rule.clone(),site }
+        }
+    }
+}
+
+// The file's records, or why no edit takes them.
+priv fn xe_editable(input: [u8]) -> XeFile fails { DrawingError } {
+    if input.len() >= 22 && std.bytes.eq(input[0..22],b"AutoCAD Binary DXF\r\n\x1a\x00") { fail drawing_error("The file is a binary DXF, which no edit takes") }
+    let f = xe_open(input)
+    if f.capped { fail drawing_error("The file holds more records than an edit lists, so no edit takes it") }
+    let version = f.variable("$$ACADVER") ?? "it does not name"
+    if version != "AC1032" { fail drawing_error("The file is of the format $version, and an edit writes only the 2018 format, AC1032") }
+    f
+}
+
+priv fn xe_edited(input: [u8], edit: std.json.Doc, read: std.json.Doc, ink: str) -> std.bytes.Bytes fails { DrawingError } {
+    let a = edit.root()
+    let r = read.root()
+    let f = xe_editable(input)?
+    let p = le_steps(edit,r)?
+    let adds = p.extra || p.prior
+    if p.steps.is_empty() && !adds { return std.bytes.Bytes.from_vec(input.to_vec()) }
+    if de_first_error(edit,read,LeOptions { format:"dxf",ink:ink.clone() })? is .Some(error) { fail error }
+    if de_paths_held(a,r) { return std.bytes.Bytes.from_vec(input.to_vec()) }
+    let x = le_index(r)?
+    if !ink.is_empty() {
+        let faces = read_json(ink)?
+        le_ink(mut x,faces.root())?
+    }
+    xe_made(a,r,x,mut p,mut f,adds)?
+}
+
+priv fn xe_made(a: std.json.DocNode, r: std.json.DocNode, x: LeIndex, mut p: LePlan, mut f: XeFile, adds: bool) -> std.bytes.Bytes fails { DrawingError } {
+    // A later edit of the same name erases the earlier additions it replaces
+    // or drops, as a statement after the others would.
+    let reuse: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    let doc = read_document(if adds { de_replaced(a,r,x,p,mut reuse)? } else { standard_raw(a) })?
+    let stated = doc.root()
+    if adds { p = le_steps(doc,r)? }
+    let w = XeWork {}
+    if !p.steps.is_empty() { xe_records(mut f,stated,r,x,p,mut w)? }
+    let copying = for s in p.steps { if s.kind == "copy" { break true } } else { false }
+    if adds || copying {
+        let file = ax_file(f)?
+        let copies = de_copy_plan(r,x,p,file.seed)?
+        let places = xe_places(f)?
+        let next = copies.next
+        let work: Vec<AxWork> = []
+        if adds {
+            work.push(ax_plan(f,file,a,r,x,copies,reuse)?)
+            next = work[0].seed
+        }
+        // What a copy takes that the read does not show is numbered after the additions' records.
+        let made = xe_copies(mut f,stated,r,x,copies,places,mut next)?
+        xe_copied(f,places,made,mut w)?
+        if copying { xe_sort_limit(f,made,w)? }
+        for add in mut work { ax_write(f,file,places,x,r,mut add,mut w)? }
+        xe_seeded(f,file.seed,next,mut w)?
+    }
+    xe_write(f,w)?
+}
+
+// A record's bytes as the edit has made them so far.
+pub fn XeWork.bytes(w: XeWork, f: XeFile, i: u64) -> std.bytes.Bytes fails { DrawingError } {
+    if w.whole.get_view(i) is .Some(text) { let out = std.bytes.Bytes.new(); out.push_str(text); return out }
+    let r = f.records[i]
+    xe_spliced(f.data.view_of(),r.start,r.end,w.splices.get_cloned(i) ?? [])?
+}
+
+// A record's text, to write it again with a copy's or an addition's changes.
+pub fn XeWork.text(w: XeWork, f: XeFile, i: u64, what: str) -> str fails { DrawingError } {
+    let bytes = w.bytes(f,i)?
+    std.text.from_utf8_slice(bytes.view_of()) ?? {
+        fail drawing_error("${if what.is_empty() { "The record ${f.label(i)} the additions change" } else { what }} is not UTF-8, as the 2018 format holds its text")
+    }
+}
+
+pub fn XeFile.label(f: XeFile, i: u64) -> str { if f.records[i].handled { cad_hex(f.records[i].handle) } else { "$i" } }
+
+pub fn XeWork.rewrite(mut w: XeWork, f: XeFile, i: u64, text: str) fails { DrawingError } {
+    if w.erased.at.contains(i) { fail drawing_error("The record ${f.label(i)} is erased by a statement and changed by the additions") }
+    w.whole.insert(i,text.clone())
+}
+
+pub fn XeWork.lines(w: XeWork, f: XeFile, i: u64, text: str) -> Vec<XeGroup> fails { DrawingError } {
+    xe_groups(std.bytes.of_str(text),0,text.len()) ?? fail drawing_error("The record ${f.name(i)} does not read as groups")
+}
+
+// Raises a table's count, the group 70 of its record.
+pub fn XeWork.count(mut w: XeWork, f: XeFile, i: u64, by: u64, what: str) fails { DrawingError } {
+    if by == 0 { return }
+    let text = w.text(f,i,what)?
+    for g in w.lines(f,i,text)? {
+        if g.code != 70 { continue }
+        w.rewrite(f,i,"${text[0..g.value]}${xe_counted(text[g.value..g.stop].clone(),by.to_f64(),true)}${text[g.stop..text.len()]}")?
+        return
+    }
+}
+
+// Adds a handle at the end of a record's list in a group 102, which it makes
+// after the record's handle if it lacks it. A block record that keeps no list
+// of its inserts keeps none.
+pub fn XeWork.list(mut w: XeWork, f: XeFile, i: u64, list: str, code: i64, h: u64, what: str) fails { DrawingError } {
+    let text = w.text(f,i,what)?
+    if ax_listed(text,w.lines(f,i,text)?,list,code,h,f.eol) is .Some(made) { w.rewrite(f,i,made)? }
+}
+
+// Adds an entry to a dictionary.
+pub fn XeWork.enter(mut w: XeWork, f: XeFile, i: u64, name: str, code: i64, h: u64) fails { DrawingError } {
+    let text = w.text(f,i,"")?
+    w.rewrite(f,i,ax_entered(text,w.lines(f,i,text)?,name,code,h,f.eol))?
+}
+
+// The copies in their places, and what of the file's records lists them.
+priv fn xe_copied(f: XeFile, places: XePlaces, made: XeCopies, mut w: XeWork) fails { DrawingError } {
+    for (i,text) in made.before.entries_cloned() { w.put(.Some(i),text,"a copy")? }
+    let what = "A record a copy takes"
+    for (i,h) in made.listed { w.list(f,i,"{BLKREFS",331,h,what)? }
+    if made.pictures > 0 {
+        let i = places.rows ?? fail drawing_error("The file has no table of block records")
+        w.count(f,i,made.pictures,what)?
+    }
+}
+
+// The header with the next free handle.
+priv fn xe_seeded(f: XeFile, was: u64, next: u64, mut w: XeWork) fails { DrawingError } {
+    if next < was { fail drawing_error("The edit's new records would take handles past FFFFFFFFFFFFFFFF, the highest a file holds") }
+    let none = "The file's header holds no $$HANDSEED"
+    let v = for v in f.header { if v.name == "$$HANDSEED" { break v.clone() } } else { fail drawing_error(none) }
+    let (from,to) = edit_seed(f.data.view_of()[v.start..v.end],false) ?? fail drawing_error(none)
+    let splice = XeSplice { from:v.start+from,to:v.start+to,text:cad_hex(next) }
+    for i in 0..f.records.len() {
+        if splice.from < f.records[i].start || splice.to > f.records[i].end { continue }
+        if w.whole.contains(i) || w.erased.at.contains(i) { break }
+        // A header a statement changed too, such as its $VISRETAIN, takes the seed on top.
+        if w.splices.contains(i) {
+            let held = w.bytes(f,i)?
+            if edit_seed(held.view_of(),true).is_none() { fail drawing_error("The changed header holds no $$HANDSEED to write again") }
+        }
+        w.add(i,[splice])
+        return
+    }
+    fail drawing_error("The file's $$HANDSEED is in a record the additions change, so it is not written again")
+}
+
+priv fn edit_space(c: u8) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 160
+}
+
+// Match withHandseed in the original variable, or withHandseedIn in a
+// statement's replacement header. The latter must still name the variable
+// immediately before group 5. Latin-1 decoding keeps offsets byte for byte.
+priv fn edit_seed(data: [u8], changed: bool) -> Option<(u64, u64)> {
+    let name = b"$HANDSEED"
+    let skip: u64 = 0
+    for lf in 0..data.len() {
+        if lf < skip || data[lf] != 10 { continue }
+        if changed {
+            let end = if lf > 0 && data[lf - 1] == 13 { lf - 1 } else { lf }
+            if end < name.len() || !std.bytes.eq(data[end - name.len()..end], name) { continue }
+        }
+        let i = lf + 1
+        while i < data.len() && edit_space(data[i]) { i += 1 }
+        // Every LF in this run would see the same group code.
+        skip = i
+        if i == data.len() || data[i] != '5' { continue }
+        i += 1
+        if i < data.len() && data[i] == 13 { i += 1 }
+        if i == data.len() || data[i] != 10 { continue }
+        i += 1
+        while i < data.len() && edit_space(data[i]) { i += 1 }
+        let start = i
+        while i < data.len() && i - start < 16 && std.enc.hex_nibble(data[i]).is_some() { i += 1 }
+        if i > start { return .Some((start, i)) }
+    }
+    .None
+}
+
+test "a header's seed is found past a comment, and in a changed one right after its name" {
+    assert edit_seed(b"$HANDSEED\n999\n5\n 5\r\n  a0F\n",false) == .Some((22,25))
+    assert edit_seed(b"\x00$HANDSEED\r\n\t5\r\n\xa0a0FFFFFFFFFFFFFF7\r\n",true) == .Some((17,33))
+    assert edit_seed(b"$HANDSEED\n999\n5\n 5\n1\n",true).is_none()
+    assert edit_seed(b"$HANDSEED\n 5\nxyz\n",false).is_none()
+}

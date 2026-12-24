@@ -46,7 +46,7 @@ These rules apply to `dwg*.blood`, `import-dwg*.blood`, `legacy-dwg*.blood`, `re
 
 ## The editors
 
-- `rewrite-dxf*.blood` and `rewrite-dwg*.blood` change only the source they are given. Each checks the
+- `dxf-edit*.blood` and `dwg-edit*.blood` change only the source they are given. Each checks the
   source's SHA-256 and every condition on it before the first byte is returned, and refuses the whole
   edit rather than write part of it.
 - Every byte the edit does not name stays as it was. `edit-audit*.blood` reads the written file again with

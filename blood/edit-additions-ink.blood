@@ -1,0 +1,76 @@
+// Additions in a style whose font the caller gives. Their drawing is made with
+// the measures of a font tsdraft ships, and what those set is worked out again.
+namespace tsdraft
+
+// The temporary drawing deliberately uses a placeholder STYLE. Its
+// justified label keeps the same anchor. The stored start, which is not
+// part of the mark, uses the measurements of the destination's style.
+priv fn ax_ink_start(e: std.json.DocNode, metrics: [u8]) -> GeoPoint fails { DrawingError } {
+    let align = cad_str(e,"align","left")
+    let vertical = cad_str(e,"valign","baseline")
+    if align == "fit" || align == "aligned" || cad_bool(e,"backward") || cad_bool(e,"upsideDown") {
+        fail drawing_error("Unsupported measured alignment")
+    }
+    let data = std.bytes.Bytes.new()
+    data.push_u64_le(0)
+    data.push_byte(match align { "center"=>1,"right"=>2,"middle"=>3,_=>0 })
+    data.push_byte(match vertical { "top"=>1,"middle"=>2,"bottom"=>3,_=>0 })
+    for _ in 0..6 { data.push_byte(0) }
+    data.push_u64_le(cad_num(e,"height").to_bits())
+    data.push_u64_le(cad_num(e,"widthFactor",1.0).to_bits())
+    for _ in 0..5 { data.push_u64_le(0) }
+    let units = std.bytes.Bytes.new()
+    dwg_units(mut units,cad_str(e,"value"),false)
+    data.push_bytes(units)
+    let result = [0u8;144]
+    text_layout(data,metrics,mut result)
+    if text_number(result,56) != 0.0 { fail drawing_error("Unmeasured text in added label") }
+    let along = text_number(result,136)
+    let up = text_number(result,32)
+    let anchor = cad_point(e,"alignAt")
+    let dir = cad_vector(cad_num(e,"rotation")*std.f64.PI/180.0)
+    GeoPoint { x:anchor.x+along*dir.x-up*dir.y,y:anchor.y+along*dir.y+up*dir.x }
+}
+
+// The mark keeps the leader's roots and column settings, not cached ink
+// extents. Update only those derived groups in the temporary records.
+priv fn ax_inked(read: std.json.DocNode, x: LeIndex, root: std.json.DocNode, mut s: AdSpace,
+    mut starts: std.BTreeMap<u64,GeoPoint>) fails { DrawingError } {
+    let list = cad_field(cad_field(root,"model"),"entities")
+    let it = list.elems()
+    while it.next(list) is .Some(e) { ax_ink_groups(read,x,e,mut s,mut starts)? }
+}
+
+priv fn ax_ink_groups(read: std.json.DocNode, x: LeIndex, e: std.json.DocNode, mut s: AdSpace,
+    mut starts: std.BTreeMap<u64,GeoPoint>) fails { DrawingError } {
+    let kind = cad_str(e,"kind")
+    let style = cad_str(e,if kind == "multileader" { "textStyle" } else { "style" })
+    let metrics = le_face_metrics(x,author_key(style))
+    if metrics.len() == 0 { return }
+    let h = ad_hex(cad_str(e,"handle"))
+    if kind == "text" && e.get("alignAt").is_some() {
+        starts.insert(h,ax_ink_start(e,metrics)?)
+        return
+    }
+    let i = s.at.get_cloned(h) ?? fail drawing_error("Missing generated DXF record")
+    if kind == "multileader" {
+        if !cad_bool(e,"vertical") || cad_num(e,"textAttachment") != 1.0 || cad_count(e,"roots") != 1 {
+            fail drawing_error("Unsupported measured leader landing")
+        }
+        let size = ch_size(read,x,style,cad_str(e,"text"),cad_num(e,"textHeight"),cad_num(e,"width"),0.0)?
+        if !size.problem.is_empty() { fail drawing_error(size.problem) }
+        let at = cad_point(e,"at")
+        let a = xe_find(s.source.records[i].groups,12)
+        let b = xe_find(s.source.records[i].groups,22)
+        if a == XE_NONE || b == XE_NONE { fail drawing_error("Missing measured leader placement") }
+        s.source.records[i].groups[a].text = xe_shortest(cad_round(at.x-size.wide/2.0))
+        s.source.records[i].groups[b].text = xe_shortest(cad_round(at.y+cad_num(e,"landingGap")-size.bottom))
+    } else if kind == "mtext" && e.get("columns") is .Some(cols) {
+        let layout = le_column_layout(read,x,e,cad_str(e,"value"),cad_num(e,"height"),
+            cad_num(e,"width"),cad_num(cols,"height"),true)?
+        let marker = xe_find(s.source.records[i].groups,101)
+        let k = xe_find(s.source.records[i].groups,43)
+        if k == XE_NONE || k < marker { fail drawing_error("Missing DXF column extent") }
+        s.source.records[i].groups[k].text = xe_shortest(cad_round(layout.tallest))
+    }
+}
