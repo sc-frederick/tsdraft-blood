@@ -1,0 +1,285 @@
+// The codes of a paragraph's value: read into pieces, and written from plain text.
+namespace tsdraft
+
+/// How a run of a paragraph is drawn.
+pub struct ParagraphRunFormat {
+    pub underline: bool
+    pub overline: bool
+    pub strike_through: bool
+    pub bold: bool
+    pub font: Option<str>
+    /// A factor of the paragraph's height, used when `height` is not set.
+    pub size: f64
+    pub height: Option<f64>
+    pub width_factor: Option<f64>
+    pub oblique_angle: Option<f64>
+    pub align: u8
+    pub color: Option<u32>
+    pub stand_in: bool
+}
+
+/// What a `\p` code sets for the paragraphs after it.
+pub struct ParagraphSettings {
+    pub indent: Option<f64> = .None
+    pub left: Option<f64> = .None
+    pub right: Option<f64> = .None
+    pub tabs: Option<Vec<f64>> = .None
+    pub justification: Option<str> = .None
+    pub before: Option<f64> = .None
+    pub after: Option<f64> = .None
+    /// "m" for a factor of the lines' own spacing or "e" for exactly this factor.
+    pub spacing: Option<(str,f64)> = .None
+    pub heights: bool = false
+    pub reset: Vec<str> = []
+}
+
+pub enum ParagraphPiece {
+    Characters { value: str, format: u64, diameter: bool }
+    Break { column: bool }
+    Stack { top: str, bottom: str, separator: str, format: u64 }
+    Properties(ParagraphSettings)
+}
+
+/// A paragraph's value in pieces. A piece's `format` is its place in `formats`.
+pub struct ParsedParagraph {
+    pub pieces: Vec<ParagraphPiece> = []
+    pub formats: Vec<ParagraphRunFormat> = []
+    /// What a paragraph drawn by a program may not hold, in the words of its refusal.
+    pub problem: Option<str> = .None
+    pub own_diameter: bool = false
+    pub column_break: bool = false
+    pub malformed: bool = false
+}
+
+priv struct ParaRecords {
+    priv data: Vec<u8>
+    priv units: Vec<u16>
+    priv at: u64 = 0
+}
+
+priv fn ParaRecords.word(mut r: ParaRecords) -> u32 {
+    let n = std.bytes.load_u32_le(r.data,r.at)
+    r.at += 4
+    n
+}
+
+priv fn ParaRecords.number(mut r: ParaRecords) -> f64 {
+    let n = std.f64.from_bits(std.bytes.load_u64_le(r.data,r.at))
+    r.at += 8
+    n
+}
+
+// Text is stretches of the value, and characters it does not hold.
+priv fn ParaRecords.text(mut r: ParaRecords, words: u64) -> str fails { DrawingError } {
+    let end = r.at+4*words
+    let out: Vec<u16> = []
+    while r.at < end {
+        let word = r.word()
+        if word >= PARA_LITERAL { out.push((word-PARA_LITERAL).to_u16()); continue }
+        let stop = r.word().to_u64()
+        for i in word.to_u64()..stop { out.push(r.units[i]) }
+    }
+    std.utf16.utf16_to_utf8_strict(out) ?? fail drawing_error("A paragraph's value splits a character")
+}
+
+priv fn ParaRecords.format(mut r: ParaRecords, word: u32) -> ParagraphRunFormat {
+    let color = r.word()
+    let size = r.number()
+    let height = r.number()
+    let width = r.number()
+    let oblique = r.number()
+    let font = (word >> 16) & 0xff
+    ParagraphRunFormat {
+        underline:word & PARA_UNDERLINE != 0,overline:word & PARA_OVERLINE != 0,strike_through:word & PARA_STRIKE != 0,
+        bold:word & PARA_BOLD != 0,font:if font == 0 { .None } else { .Some(RULE_FONTS[(font-1).to_u64()].clone()) },
+        size,height:if word & PARA_HEIGHT != 0 { .Some(height) } else { .None },
+        width_factor:if word & PARA_WIDTH != 0 { .Some(width) } else { .None },
+        oblique_angle:if word & PARA_OBLIQUE != 0 { .Some(oblique) } else { .None },
+        align:((word >> 13) & 3).to_u8(),color:if word & PARA_COLOR != 0 { .Some(color) } else { .None },
+        stand_in:word & PARA_STAND_IN != 0
+    }
+}
+
+priv fn ParagraphSettings.forget(mut p: ParagraphSettings, what: str) {
+    if !lint_has(p.reset,what) { p.reset.push(what.clone()) }
+}
+
+priv fn ParaRecords.settings(mut r: ParaRecords) -> ParagraphSettings {
+    let words = r.word().to_u64()
+    let end = r.at+4*words
+    let out = ParagraphSettings {}
+    while r.at < end {
+        let word = r.word()
+        let extra = word >> 8
+        let kind = extra & 0xff
+        match word & 0xff {
+            'x' => { out.heights = true }
+            'q' => match kind {
+                'l' => { out.justification = .Some("left") }
+                'c' => { out.justification = .Some("center") }
+                'r' => { out.justification = .Some("right") }
+                'j' => { out.justification = .Some("justified") }
+                'd' => { out.justification = .Some("distributed") }
+                _ => out.forget("justification")
+            }
+            's' => if kind == '*' { out.forget("spacing") }
+                else { out.spacing = .Some((std.text.from_scalar(kind),r.number())) }
+            't' => {
+                let tabs: Vec<f64> = []
+                for _ in 0..extra { tabs.push(r.number()) }
+                out.tabs = .Some(move tabs)
+            }
+            'i' => { out.indent = .Some(r.number()) }
+            'l' => { out.left = .Some(r.number()) }
+            'r' => { out.right = .Some(r.number()) }
+            'b' => { out.before = .Some(r.number()) }
+            _ => { out.after = .Some(r.number()) }
+        }
+    }
+    out
+}
+
+// The engine's records for an operation on a value, or its refusal to read one so long.
+priv fn para_records(op: u32, value: str) -> ParaRecords fails { DrawingError } {
+    let units = std.utf16.utf8_to_utf16(value)
+    if units.len() > MTEXT_UNITS { fail drawing_error("A paragraph's value holds more than 4,194,304 characters") }
+    let input = std.bytes.Bytes.with_capacity(4+2*units.len())
+    input.push_u32_le(op)
+    for u in units { input.push_u16_le(u) }
+    let out = std.bytes.Bytes.zeroed(64+20*units.len())
+    let used = para_operation(input,mut out.slice_mut(0,out.len())).to_u64()
+    if used < 4 { fail drawing_error("The paragraph's value cannot be read") }
+    ParaRecords { data:out.view_range(0,used).to_vec(),units:move units }
+}
+
+/// Reads a paragraph's value into its pieces, whatever it holds.
+pub fn parse_paragraph(value: str) -> ParsedParagraph fails { DrawingError } {
+    let r = para_records(0,value)?
+    let head = r.word()
+    let _ = (r.word(),r.word(),r.word())
+    let code = (head & 0xff).to_u64()
+    let flags = head >> 8
+    let out = ParsedParagraph { own_diameter:flags & PARA_OWN_DIAMETER != 0,column_break:flags & PARA_COLUMN != 0,
+        malformed:flags & PARA_MALFORMED != 0 }
+    if code != 0 {
+        if !RULE_PARAGRAPH[code].is_empty() { out.problem = .Some(RULE_PARAGRAPH[code].clone()) }
+        else {
+            let input = std.bytes.Bytes.new()
+            dwg_units(mut input,value,false)
+            let log = LintLog { diagnostics:[] }
+            out.problem = .Some(lint_para_issue(code,input,r.data,mut log))
+        }
+    }
+    while r.at < r.data.len() {
+        let word = r.word()
+        match word & 15 {
+            1 => out.formats.push(r.format(word))
+            2 => {
+                let format = r.word().to_u64()
+                let size = r.word().to_u64()
+                out.pieces.push(.Characters { value:r.text(size)?,format,diameter:word & 16 != 0 })
+            }
+            3 => out.pieces.push(.Break { column:word & 16 != 0 })
+            4 => {
+                let format = r.word().to_u64()
+                let over = r.word().to_u64()
+                let under = r.word().to_u64()
+                let top = r.text(over)?
+                let bottom = r.text(under)?
+                out.pieces.push(.Stack { top:move top,bottom:move bottom,separator:std.text.from_scalar((word >> 8) & 0xff),format })
+            }
+            _ => out.pieces.push(.Properties(r.settings()))
+        }
+    }
+    out
+}
+
+priv fn para_written(op: u32, value: str) -> str fails { DrawingError } {
+    let r = para_records(op,value)?
+    let _ = r.word()
+    let words = r.data.len()/4-1
+    r.text(words)?
+}
+
+/// Text as a paragraph draws it, with a backslash before each character that would start a code.
+pub fn paragraph_plain(text: str) -> str fails { DrawingError } { para_written(1,text)? }
+
+/// Text underlined.
+pub fn paragraph_underline(text: str) -> str { "{\\L$text}" }
+
+/// Text in the bold face of a TrueType font.
+pub fn paragraph_bold(text: str, font: str) -> str { "{\\f$font|b1;$text}" }
+
+/// Two parts stacked: over a bar for "/", beside a slash for "#", and with no bar for "^".
+pub fn paragraph_stack(top: str, bottom: str, separator: str = "/") -> str fails { DrawingError } {
+    "\\S${para_written(2,top)?}$separator${para_written(2,bottom)?};"
+}
+
+/// Text set above the line, as an exponent is.
+pub fn paragraph_superscript(text: str) -> str fails { DrawingError } { "\\S${para_written(2,text)?}^ ;" }
+
+/// Text set at the foot of the line, as an index is.
+pub fn paragraph_subscript(text: str) -> str fails { DrawingError } { "\\S^${para_written(2,text)?};" }
+
+// A number of a `\p` code: up to 6 decimals and never an exponent, ties up.
+priv fn para_property(x: f64) -> str fails { DrawingError } {
+    if !x.is_finite() || x.abs() >= 1e15 { fail drawing_error("A paragraph's format takes numbers below 1e15, not ${model_number(x)}") }
+    let rounded = (x*1e6+0.5).floor()/1e6
+    if rounded == 0.0 { "0" } else { model_number(rounded) }
+}
+
+/// The code that sets a paragraph's indents, tab stops, justification and spacing.
+pub fn paragraph_format(p: ParagraphSettings) -> str fails { DrawingError } {
+    let out: Vec<str> = []
+    if p.indent is .Some(x) { out.push("i${para_property(x)?}") }
+    if p.left is .Some(x) { out.push("l${para_property(x)?}") }
+    if p.right is .Some(x) { out.push("r${para_property(x)?}") }
+    if p.tabs is .Some(tabs) {
+        let stops: Vec<str> = []
+        for x in tabs { stops.push(para_property(x)?) }
+        out.push(if stops.is_empty() { "tz" } else { "t${std.text.join(stops,",")}" })
+    }
+    if p.justification is .Some(name) {
+        out.push(match name {
+            "left" => "ql", "center" => "qc", "right" => "qr", "justified" => "qj", "distributed" => "qd",
+            _ => { fail drawing_error("justification must be \"left\", \"center\", \"right\", \"justified\" or \"distributed\"") }
+        })
+    }
+    if p.before is .Some(x) { out.push("b${para_property(x)?}") }
+    if p.after is .Some(x) { out.push("a${para_property(x)?}") }
+    if p.spacing is .Some(spacing) { let (style,x) = spacing; out.push("s$style${para_property(x)?}") }
+    "\\px${std.text.join(out,",")};"
+}
+
+/// A list's item, with the items under it.
+pub struct ParagraphItem {
+    pub text: str
+    pub items: Vec<str> = []
+}
+
+// The mark of an item, such as "2." or "B)": its number, or its letters as columns are lettered.
+priv fn para_mark(marks: str, n: u64) -> str {
+    let end = marks[1..marks.len()]
+    if marks.byte(0) == '1' { return "$n$end" }
+    let out = ""
+    let left = n
+    while left > 0 {
+        out = "${std.text.from_scalar(marks.byte(0).to_u32()+((left-1)%26).to_u32())}$out"
+        left = (left-1)/26
+    }
+    "$out$end"
+}
+
+/// A list, each item in a paragraph of its own behind its mark, which is "1.", "1)", "A." or "a.".
+pub fn paragraph_list(items: [ParagraphItem], marks: str = "1.", sub_marks: str = "A.", indent: f64 = 3.0) -> str fails { DrawingError } {
+    let lines: Vec<str> = []
+    let level: [str;2] = [
+        paragraph_format(ParagraphSettings { indent:.Some(-indent),left:.Some(indent),tabs:.Some([indent]) })?,
+        paragraph_format(ParagraphSettings { indent:.Some(-indent),left:.Some(2.0*indent),tabs:.Some([2.0*indent]) })?
+    ]
+    for i in 0..items.len() {
+        lines.push("${level[0]}${para_mark(marks,i+1)}\t${items[i].text}")
+        for j in 0..items[i].items.len() { lines.push("${level[1]}${para_mark(sub_marks,j+1)}\t${items[i].items[j]}") }
+    }
+    std.text.join(lines,"\\P")
+}
