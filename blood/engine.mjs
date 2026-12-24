@@ -418,7 +418,9 @@ export function createAdapters(call) {
       if (document !== undefined) return document;
       const version = options.version === undefined ? drawing?.dxf : options.version;
 
-      return version === "R12" ? r12(drawing) : within(() => toDXFR2018(drawing, options, call));
+      return version === "R12"
+        ? r12(drawing)
+        : within(() => toDXFR2018(drawing, options, call, validation.lint));
     },
     toPDF(drawing, options = {}) {
       return (
