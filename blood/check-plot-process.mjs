@@ -1,23 +1,54 @@
 // A render plots every sheet in one process. Check that a plot is the same there as in a process of
 // its own, that one it dies on costs that plot alone, and that no process is left behind.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { setImmediate as turn } from "node:timers/promises";
 import { createSession } from "../cli/src/node-api.ts";
 import { holdPlotter, plot, startPlotter } from "../cli/src/pdf.ts";
-import { createDrawing, toSVG } from "../src/index.ts";
+import { findReaders } from "../cli/src/readers.ts";
+import { openSession } from "../cli/src/session.ts";
+import { writeEdits } from "../cli/src/write.ts";
+import { createDrawing, toDXF, toSVG } from "../src/index.ts";
 
 const started = [];
 
+// What a check below does to each process as it starts. A stopped one never answers.
+let plotterStarts;
+let rendererStarts;
+
 const observe = ({ process: child }) => {
   child.once("spawn", () => {
-    if (child.spawnargs.some((arg) => basename(arg) === "pdf-child.ts")) started.push(child);
+    const runs = (name) => child.spawnargs.some((arg) => basename(arg) === name);
+
+    if (runs("png-child.ts") && rendererStarts) child.kill(rendererStarts);
+
+    if (!runs("pdf-child.ts")) return;
+    started.push(child);
+
+    if (plotterStarts) child.kill(plotterStarts);
   });
 };
 
 const gone = (child) => child.exitCode !== null || child.signalCode !== null;
+
+/** Fails where a job waits for a plot that nobody reads, which a stopped process never makes. */
+async function prompt(job) {
+  let timer;
+
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error("The job waited for a plot nobody reads")), 60_000);
+  });
+
+  try {
+    return await Promise.race([job, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 const d = createDrawing();
 
@@ -81,6 +112,22 @@ try {
   await other();
   assert.ok(started.every(gone));
 
+  // A cancel as a used process is found dead: no process is started to try again.
+  release = holdPlotter();
+  await plot(jobs[0]);
+  from = started.length;
+  const dying = started.at(-1);
+  dying.kill("SIGSTOP");
+  const late = new AbortController();
+  const dropped = plot(jobs[1], undefined, late.signal);
+  await turn();
+  // The plot listens by now, so it hears of the exit first.
+  dying.once("exit", () => late.abort());
+  dying.kill("SIGKILL");
+  await assert.rejects(dropped, { name: "AbortError" });
+  assert.equal(started.length, from);
+  await release();
+
   // A new process that dies on its first plot fails that plot, as it always has.
   from = started.length;
   release = holdPlotter();
@@ -140,11 +187,86 @@ export default d.build();
     stop.abort();
     assert.equal((await cancelled).kind, "aborted");
     assert.ok(started.every(gone));
+    // Its folder can't be made, while the first sheet is plotted. The error doesn't wait for that.
+    plotterStarts = "SIGSTOP";
+    from = started.length;
+    const refusal = await prompt(session.render("plan.ts", { pdf: true, pngs: 0, out: "plan.ts" }));
+    assert.equal(refusal.kind, "output-failed");
+    assert.equal(started.length, from + 1);
+    assert.ok(started.every(gone));
   } finally {
+    plotterStarts = undefined;
     await session.close();
   }
 
-  console.log("Matched", jobs.length, "plots in one process and in one each, and 4 ways to end it");
+  // The command, which gives no interrupt, still finishes and writes the plot it waits for.
+  writeFileSync(
+    file,
+    `import { createDrawing } from ${library};
+const d = createDrawing();
+for (const name of ["A", "B"]) d.layout(name, { paper: "ANSI A" }, () => d.text([1, 4], name));
+export default d.build();
+`,
+  );
+  const command = openSession(folder, {});
+
+  try {
+    plotterStarts = "SIGSTOP";
+    const stop = new AbortController();
+    const out = join(folder, "cancelled");
+    const last = join(out, "plan.layout-B.svg");
+    const ending = command.render("plan.ts", { pdf: true, pngs: 0, out, signal: stop.signal });
+
+    while (!existsSync(last)) await new Promise((done) => setTimeout(done, 5));
+    await turn();
+    stop.abort();
+    started.at(-1).kill("SIGCONT");
+    const { layouts, pdf } = (await ending).state.outputs;
+    assert.ok(existsSync(layouts[0].pdf));
+    assert.equal(layouts[1].pdfError, "The render was cancelled, so it is not plotted");
+    assert.equal(pdf, null);
+    assert.ok(started.every(gone));
+  } finally {
+    plotterStarts = undefined;
+    await command.close();
+  }
+
+  // The renderer fails every sheet of an edit. Their plots are dropped with them.
+  writeFileSync(join(folder, "plan.dxf"), toDXF(drawing));
+  const edit = join(folder, "move.edit.ts");
+  writeFileSync(
+    edit,
+    `import { editDrawing } from ${library};
+const from = ${JSON.stringify({ name: "R1", file: "plan.dxf", sha256: createHash("sha256").update(toDXF(drawing)).digest("hex") })};
+export default editDrawing(from, (e, read) => {
+  for (const { name, entities } of read.layouts) e.layout(name, () => e.move([entities[0].handle], { by: [0.5, 0] }));
+});
+`,
+  );
+
+  try {
+    plotterStarts = "SIGSTOP";
+    rendererStarts = "SIGKILL";
+    from = started.length;
+
+    const options = {
+      readers: findReaders({ cwd: folder, inputs: [edit] }),
+      cwd: folder,
+      out: join(folder, "written"),
+    };
+
+    const { files } = await prompt(writeEdits([edit], options));
+    const { problems } = files[0].checks.find(({ check }) => check === "sheets");
+    assert.equal(problems.length, 3);
+    assert.ok(problems.every((text) => text.includes("No PNG: ")));
+    assert.ok(started.length > from);
+    assert.ok(started.every(gone));
+  } finally {
+    plotterStarts = undefined;
+    rendererStarts = undefined;
+  }
+
+  console.log("Matched", jobs.length, "plots in one process and in one each, and 8 ways to end it");
 } finally {
   unsubscribe("child_process", observe);
 

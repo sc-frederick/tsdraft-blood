@@ -152,12 +152,16 @@ export async function render(file: string, options: RenderOptions): Promise<Rend
   options.signal?.addEventListener("abort", stop, { once: true });
 
   const release = pdf?.holdPlotter();
+  // Aborted once the render is over, for a plot it never came to. A cancel still finishes the plot
+  // the command is waiting for.
+  const unread = new AbortController();
 
   try {
-    return await rendered(file, options, stopCheck.signal, pdf);
+    return await rendered(file, options, stopCheck.signal, unread.signal, pdf);
   } finally {
     options.signal?.removeEventListener("abort", stop);
     stopCheck.abort();
+    unread.abort();
     await release?.();
   }
 }
@@ -166,6 +170,7 @@ async function rendered(
   file: string,
   options: RenderOptions,
   stopCheck: AbortSignal,
+  unread: AbortSignal,
   pdf: typeof import("./pdf.ts") | undefined,
 ): Promise<Rendered> {
   const { builder, width, view } = options;
@@ -204,11 +209,13 @@ async function rendered(
 
   const known = projectFaces(root, outcome.fontFiles, options.cwd);
 
+  const unplot = options.interrupt ? AbortSignal.any([unread, options.interrupt]) : unread;
+
   // The sheets are plotted while their PNGs are drawn, and their PDFs are written after those.
   const plots =
     pdf && outcome.ok && outcome.svg && !outcome.view && !outcome.drawing?.omitted?.length
       ? plotSheets(
-          (pictures) => pdf.plot(pictures, known, options.interrupt),
+          (pictures) => pdf.plot(pictures, known, unplot),
           outcome.layouts.map((sheet) => sheet.svg),
           () => options.signal?.aborted === true || stopCheck.aborted,
         )

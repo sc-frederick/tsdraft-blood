@@ -55,7 +55,7 @@ export function holdPlotter(): () => Promise<void> {
 
   return async () => {
     if (--holders > 0) return;
-    // A plot asked for and not awaited, as after a failed write, is waited for.
+    // A cancelled plot ends its process first, and one nobody waits for is waited for here.
     await running;
 
     if (holders === 0 && plotter) await ended(plotter.child);
@@ -131,7 +131,11 @@ export function plot(
 
       // A process that has plotted before holds more than a new one. A plot it dies on gets a new
       // process, so that what came before never decides whether a plot is made.
-      const last = "gone" in first && again ? await plotNow(pictures, known, signal) : first;
+      if (!("gone" in first) || !again) return "gone" in first ? failed(first.gone) : first;
+
+      // A cancel while the dead process was cleared up.
+      signal?.throwIfAborted();
+      const last = await plotNow(pictures, known, signal);
 
       return "gone" in last ? failed(last.gone) : last;
     });

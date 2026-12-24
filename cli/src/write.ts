@@ -1350,38 +1350,43 @@ export async function writeEdits(
 
       // The processes that draw the PNGs and the PDFs start while the sheets are drawn.
       const release = holdPlotter();
+      let pictures: Map<string, FilePictures>;
 
-      if (drawing.length > 0) {
-        startRenderer();
-        startPlotter();
+      try {
+        if (drawing.length > 0) {
+          startRenderer();
+          startPlotter();
+        }
+
+        pictures = await sheetPictures(
+          drawing.length === 0
+            ? []
+            : await drawSheets({
+                files,
+                copies: Object.fromEntries(
+                  drawing.map((p) => [
+                    p.source,
+                    { copy: p.temporary, blocks: p.done.blocks, hint: p.done.hint },
+                  ]),
+                ),
+                shows: shownBy(drawing),
+                fontRoot,
+                fontFiles,
+                reader: options.reader,
+                cwd: options.cwd ?? process.cwd(),
+                timeoutMs: Math.min(limits.timeoutMs * files.length, TIMER_MAX),
+              }),
+          swept,
+          reviews,
+          root,
+          fontRoot,
+          fontFiles,
+          out,
+          record,
+        );
+      } finally {
+        await release();
       }
-
-      const pictures = await sheetPictures(
-        drawing.length === 0
-          ? []
-          : await drawSheets({
-              files,
-              copies: Object.fromEntries(
-                drawing.map((p) => [
-                  p.source,
-                  { copy: p.temporary, blocks: p.done.blocks, hint: p.done.hint },
-                ]),
-              ),
-              shows: shownBy(drawing),
-              fontRoot,
-              fontFiles,
-              reader: options.reader,
-              cwd: options.cwd ?? process.cwd(),
-              timeoutMs: Math.min(limits.timeoutMs * files.length, TIMER_MAX),
-            }),
-        swept,
-        reviews,
-        root,
-        fontRoot,
-        fontFiles,
-        out,
-        record,
-      ).finally(release);
 
       const passed: Checked[] = [];
 
@@ -1920,8 +1925,19 @@ async function sheetPictures(
 
       if (!sheet.unchanged) {
         // Each in a process of its own, at once. The reason a sheet has no PNG comes first.
-        const plotting = plot([sheet.svg], known);
-        const image = await render(sheet.svg, SHEET_WIDTH);
+        const unread = new AbortController();
+        const plotting = plot([sheet.svg], known, unread.signal);
+        plotting.catch(() => {});
+
+        let image: Uint8Array;
+
+        try {
+          image = await render(sheet.svg, SHEET_WIDTH);
+        } catch (error) {
+          unread.abort();
+          throw error;
+        }
+
         const plotted = await plotting;
 
         if (plotted.pdf === null) throw new Error(plotted.error);
