@@ -129,8 +129,7 @@ these it is, as `cli/src/write.ts` does. The rest of the report is as it was:
 
 `lint` declined two calls, a table with an unknown block and a leader with no shaft, and gives TypeScript's error
 for them now, word for word. The SVG, the PDF and the other warnings are TypeScript's, and no file is written of
-either in both. The warning that a viewport shows none of the drawing is missing until the error is fixed. The
-calls:
+either in both. Their answers are npm's, byte for byte. The calls:
 
 - calls of `model` 1284 1427
 
@@ -310,6 +309,8 @@ Limits that are gone, and other answers that were looked at one by one:
 - Runs `cli-write` 119: A file that holds more than a read keeps and has no sheets is read as it is. npm's sheet check reads it the same way and finds nothing to prove
 - Runs `job-xrefs` 4: The one sheet has no viewport, so it shows nothing of the two large xrefs. npm reads no xref that no sheet shows, and so doesn't say it holds more than a read keeps
 - Calls `picture-api` 0 6 12 18 19 20: a read paragraph is given without `align` left, `valign` top, `lineSpacing` 1 and `lineSpacingStyle` at-least, as in TypeScript 0.9.1. Its `pictureDrawing` was run on the input of each and gives the same 23 paragraphs, and nothing else in the answers changed
+- Calls `model` 1265: The table draws nothing, because its titleHeight has no title, so npm's lint uses the box from 0,0 to 1,1, which this viewport shows. It gives no viewport warning, and Blood no longer does either
+- Calls `model` 1272 1273 1274 1283 1284 1297 1298 1299 1427: npm 0.9.1 answers so now that a viewport of a drawing with errors is held to the box its picture has: 1284 and 1427 gain the viewport warning, and the others, whose table draws nothing, lose it
 
 ## Removed runs
 
