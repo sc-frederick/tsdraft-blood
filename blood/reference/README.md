@@ -100,13 +100,25 @@ which `repeat` counts apart, and it fails when a run listed there starts to pass
 ## The TypeScript library's own tests
 
 `data/library/FILE/NN.zst` is one test of `test/FILE.test.ts`: every call it made, with the answer or
-the whole error text, and the large values among them. [pack.mjs](library-tests/pack.mjs) says how. [library-replay.blood](../library-replay.blood) makes the same calls in Blood.
-To see what differs, from the repository root:
+the whole error text, and the large values among them. [pack.mjs](library-tests/pack.mjs) says how.
+[library-replay.blood](../library-replay.blood) makes the same calls in Blood and compares the answers. To see what differs, from the repository root:
 
 ```
 (cd blood && blood build tsdraft.library_check.main --dev -o /tmp/library-check)
 /tmp/library-check drawn leaders/08
 ```
+
+TypeScript gave 372 of these calls a time limit. `tsdraft.library_speed.main` holds each to it, one at a
+time, and also the drawings in [speed-cases.blood](../speed-cases.blood) and the shape sweep. It has to be
+a release build:
+
+```
+(cd blood && blood build tsdraft.library_speed.main --release -o /tmp/library-speed)
+/tmp/library-speed bounded/26
+```
+
+With no name it times them all. A call that Blood takes longer over is in `SPEED_ALLOWED` in
+[library-speed.blood](../library-speed.blood) with its time and the reason.
 
 `LIBRARY="drawn" node blood/reference/capture.mjs library` records a file again.
 `python3 blood/reference/library-tests/decoder.py` rewrites `library-decode.blood` after a public
@@ -121,8 +133,9 @@ They were recorded the same way from a script that read the saved calls, which i
 ## The shape sweep
 
 `data/library/sweep.zst` has what lint, `toSVG` and `toDXF` said of 13,181 drawings, each with one wrong
-value. [shape-sweep_tests.blood](../shape-sweep_tests.blood) makes them again, and each call must end
-within its time. TypeScript's sweep had 3,433 more, with values no JSON holds. The comparison lets this pass:
+value. [shape-sweep_tests.blood](../shape-sweep_tests.blood) makes them again, and
+`tsdraft.library_speed.main` holds each call to TypeScript's limit of a second. TypeScript's sweep had
+3,433 more, with values no JSON holds. The comparison lets this pass:
 
 - `1e999`. JavaScript reads it as Infinity and Blood as no number, so both must refuse it, in any words.
 - In a drawing with an error, the warning that a viewport shows none of it.

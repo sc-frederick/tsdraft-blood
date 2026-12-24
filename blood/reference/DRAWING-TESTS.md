@@ -2,6 +2,7 @@
 
 Made by `library-tests/tests.mjs` from a run of `tsdraft.library_check.main`. A replayed case makes
 the calls of the TypeScript test in Blood and compares every answer and error text.
+`tsdraft.library_speed.main` holds the calls that have a time limit to it, in a release build.
 `library-tests/by-hand.json` lists the cases written by hand, those not ported, and the calls that
 differ for a reason. Each is below with its reason.
 
@@ -98,7 +99,7 @@ A call listed here gives another answer in Blood for the reason given. The rest 
 - `measure/01` the width table holds every font, with a number for each character of its ranges: `measure: every font has a number for each character it measures, and only TrueType a bold face`
 - `rules/11` a DrawingError names no file format: `rules: a refusal counts its problems, lists ten and names no file format`
 - `standard-lint/17` the checks of heights stop at a limit, and say so: `standard-lint: the checks of heights stop at a limit, and say so`
-- `standard-lint/23` the checks of a standard stay bounded on any data, and never throw: `a standard's checks stay in time on deep, wide and cyclic trees of blocks, and the two tests after it`
+- `standard-lint/23` the checks of a standard stay bounded on any data, and never throw: `a standard's checks give a verdict on deep, wide and cyclic trees of blocks, and the two tests after it`
 - `standard-lint/27` a wrong view must show part of a fill or attachment, even with a hole or inverted clip: `standard-lint: a wrong view shows part of a fill or an attachment, past a hole or an inverted clip`
 - `standard/16` the schema refuses the prefixes, suffixes and xref paths the runtime refuses: `the schema refuses the prefixes, suffixes and xref paths the engine refuses`
 - `standard/17` the files the package ships are the ones the script writes: `the files that ship beside the library are the engine's own standard and fields`
@@ -109,9 +110,9 @@ A call listed here gives another answer in Blood for the reason given. The rest 
 - `text-font/08` a supplied style places a new callout and a column break but refuses an unmeasured glyph: `text-font: a supplied style places a new callout and a column break but refuses an unmeasured glyph`
 - `text-font/09` a supplied face places a changed Middle cell when copying a row: `text-font: a supplied face places a changed Middle cell when copying a row`
 - `text-font/10` a supplied face belongs to one read, and a justified addition keeps its anchor on disk: `text-font: a supplied face belongs to one read, and a justified addition keeps its anchor on disk`
-- `bounded/29` hatches that share their loops, and loops that share one list of points, are drawn in a bounded time: `bounded: hatches of many loops, and one of many long loops, are drawn or refused in a bounded time`
-- `bounded/30` masked paragraphs that share a long value read its mask's box once: `bounded: masked paragraphs of one long value have its mask's box worked out once`
-- `bounded/34` gradients that many hatches share, and a gradient of many fields, are checked and drawn in a bounded time: `bounded: hatches with a gradient of many fields are checked and drawn in a bounded time`
+- `bounded/29` hatches that share their loops, and loops that share one list of points, are drawn in a bounded time: `bounded: hatches of many loops, and one of many long loops, are drawn or refused`
+- `bounded/30` masked paragraphs that share a long value read its mask's box once: `bounded: masked paragraphs of one long value have a box`
+- `bounded/34` gradients that many hatches share, and a gradient of many fields, are checked and drawn in a bounded time: `bounded: hatches with a gradient of many fields are checked and drawn`
 
 ## Not ported
 
