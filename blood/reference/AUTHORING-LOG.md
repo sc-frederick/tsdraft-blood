@@ -91,16 +91,19 @@ About 200 names were then chosen by hand, since the files share one namespace an
 
 All 38 frozen outputs match, and so does the DXF hash in the old README. A changed set matches too: with
 the kitchen island and the primary bed moved in both versions, 41 entities change and the drawing JSON
-is the same. A higher ridge, a wider overhang and a moved bath wall are refused by both, by the same checks.
-That comparison was made once by hand and is not a test.
+is the same. `example_tests.blood` repeats that. A higher ridge, a wider overhang and a moved bath wall are
+refused by both, by the same checks. That comparison was made once by hand and is not a test.
 
-These checks of the TypeScript are gone:
+The checks around the TypeScript set were lost at first and then written again in Blood:
 
-- `build.mjs` and `plot.mjs` read the DXF back and held its elevations, openings and structural blocks
-  against the model. The frozen DXF stands in for them, until someone changes the set.
-- Two checks that the inputs of the calculations are the ones their results were made with, a list of table
-  columns that overflow, and three warnings about text fit on the civil sheets.
-- `bookmarks.mjs` put the sheet's title in each PDF bookmark. They now hold the number alone.
+- `build.mjs` and `plot.mjs` read the DXF back and held it against the model. `examples/checks/copperleaf.blood`
+  does that, with 2,777 comparisons. Four faults put into the set on purpose are each named by it.
+- Two checks that the inputs of the calculations are the ones their results were made with are in `inputs.blood`.
+  They needed the inputs no sheet draws, which the first Blood version had left out.
+- Text too wide for its column in a service table stops the set again, with the name of each cell.
+- Three warnings about text fit on the civil sheets are `assert`s now, so they stop the set.
+- `bookmarks.mjs` rewrote the finished PDF to put the sheet's title in each bookmark. `layout` has an option for
+  it now, `bookmark`.
 
 It found one fault in the engine. The text check walked every insert of model space again for every viewport,
 used its 16 million steps and stopped at B-4. It now skips inserts that reach no note, as TypeScript does.
@@ -130,6 +133,8 @@ used its 16 million steps and stopped at B-4. It now skips inserts that reach no
 - A record can't be read by a name held in a string. Data looked up both ways needs a list of pairs beside it.
 - A loop variable, an element of a list and a field are copies. Changing one changes nothing, with no warning.
   This was one of the two differences in Copperleaf.
+- A struct that holds a file read back and is passed as `mut` ends in `LenderKilled` ownership errors. The checks
+  keep what was read in one value that never changes and count the faults in another.
 - `blood check` and `blood lint` can't run at once: the second one ends the first.
 
 What the new style improved: no `.Some(...)`, no `?` on drawing calls, tuples for points, and wrappers

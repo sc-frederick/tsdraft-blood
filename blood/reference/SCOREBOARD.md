@@ -4,16 +4,58 @@ Each track keeps its own row. Cases are test cases ported, failing in Blood, and
 
 | Track           | Done | Failing | Left        | Notes                                                  |
 | --------------- | ---- | ------- | ----------- | ------------------------------------------------------ |
-| 1 reference     | 0    | 0       | 225 scripts | Harness and capture work. `check-*.mjs` not yet ported |
+| 1 reference     | 211  | 0       | 14          | Scripts, of 225. 13 are track 5's and `write-job-parity` has no replacement. [Below](#the-check-scripts) |
 | 2 drawing-tests | 554  | 149     | 10          | By case in [DRAWING-TESTS.md](DRAWING-TESTS.md). Left: `intent` (1), the shape sweep (7 shares) and `time-limit` (2) |
 | 3 reading-tests | 0    | 22      | 387         | None is a Blood test yet. 414 recorded cases replay through `dist/replay`: 392 match TypeScript in every call it can replay, 22 do not. Calls to edit, picture and SVG functions are not replayed yet. All 97 `calls` files pass |
 | 4 builder       | 531  | 29      | 101         | Whole tests, of the 661 replayed for drawing-tests, so not to be added to row 2. Failing: a builder call differs, in form alone. Left: only other tracks' calls differ, or can't be replayed yet (33). [BUILDER-GAPS.md](../BUILDER-GAPS.md) says which and whose |
 | 5 command       |      |         |             |                                                        |
 | 6 agents        | 57   | 0       | 0           | Of 60 cases, 3 are in [DROPPED.md](DROPPED.md). Tests: `mcp-tests` 22, `command-feedback-tests` 13, `command-docs-tests` 5, `docs-loop-tests` 2, and 8 live cases in `mcp-live-tests` that CI runs. It also ported track 2's `guide` (3) and `docs-prose` (2) |
-| 7 examples      | 6    | 0       | 0           | Kitchen, site plan, shower (2), the 15-sheet plan set and Copperleaf. Tests still import the TypeScript of the first four |
-| 8 tools         | 2    | 0       | 120 scripts | PNG, install test and preview page done. [SCRIPTS.md](SCRIPTS.md) says what the rest wait for |
+| 7 examples      | 6    | 0       | 0           | Kitchen, site plan, shower (2), the 15-sheet plan set and Copperleaf, which also checks its own DXF. Tests still import the TypeScript of the first four |
+| 8 tools         | 2    | 0       | 23 scripts  | PNG, install test and preview page done. [SCRIPTS.md](SCRIPTS.md) says what the rest wait for |
 
-TypeScript, JavaScript and npm files left: 915 (started at 915)
+TypeScript, JavaScript and npm files left: 457 (started at 915)
+
+## The check scripts
+
+225 `check-*.mjs` compared Blood with TypeScript. 211 are gone: what they compared is saved in `calls`,
+`runs` and `data`, or tested in Blood, or [dropped](DROPPED.md#1-reference). These 14 remain:
+
+- 13 in track 5's area, still in `blood/`: `cli-dev-http`, `cli-dev-watch`, `cli-publish`, `dev-command`,
+  `edit-module`, `module-host`, `reader-host`, `reader-render`, `render-program`, `render-typescript`,
+  `write-cli`, `write-place` and `write-races`. `module-host.mjs`, `reader-host.mjs` and
+  `build-module-host.mjs` are with them. They don't run in CI: they need Node and the adapters.
+- `write-job-parity` is deleted with nothing in its place. Its edits were TypeScript. It wrote a DWG
+  xref and its DXF host in one job, with one picture in both, and compared the pages and PDFs.
+
+| Saved runs of the command and check programs | Runs  |
+| -------------------------------------------- | ----- |
+| Match the saved output                       | 4,863 |
+| Differ from TypeScript, [accepted](CHANGED.md#accepted-differences-from-typescript-091) with a reason | 269 |
+| Fail, listed in [FAILING.md](FAILING.md)     | 16    |
+| All                                          | 5,148 |
+
+### Calls Blood declined
+
+Of the 131,298 saved library calls, 125,189 give the saved output. Blood declined the other 6,109, as
+it did then, and TypeScript answered or refused in its place. The replay only holds that Blood still
+declines them, so they are not matches. Many are bad input that both refuse, but nobody has sorted
+them. The library's own tests, which the other tracks replay, are the better measure of what is missing.
+
+| Calls | Declined | Of |
+| ----- | -------- | -- |
+| `author-api` | 1,227 | 2,841 |
+| `paragraph` | 1,099 | 40,217 |
+| `model` | 830 | 2,165 |
+| `dxf-r2018` | 812 | 1,037 |
+| `raster` | 470 | 702 |
+| `dimension-api` | 457 | 3,850 |
+| `object-read` | 358 | 597 |
+| `cli-options` | 245 | 2,307 |
+| `lint-input` | 99 | 496 |
+| `live-render` | 93 | 294 |
+| `pdf-pages` | 70 | 88 |
+| `path` | 37 | 65 |
+| 47 others | 312 | 21,913 |
 
 ## Which track has each library test file
 

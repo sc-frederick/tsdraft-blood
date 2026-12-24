@@ -69,7 +69,8 @@ Inserts have no linetype or lineweight of their own.
 ### Layouts and viewports
 
 Each entry in [`layouts`](layouts.md) holds `name`, `paper`, `viewports` and sheet `entities`.
-`plotStyle` appears when different from `"monochrome.ctb"`.
+`plotStyle` appears when different from `"monochrome.ctb"`, and `bookmark` when the sheet's
+[bookmark in the PDF](plotting.md#what-a-page-holds) is not its name.
 
 `links` appears when the sheet has [links to other sheets](plotting.md#links-between-sheets).
 Each link holds `at`, a rectangle `[x0, y0, x1, y1]` in paper units or an entity `id`. It also

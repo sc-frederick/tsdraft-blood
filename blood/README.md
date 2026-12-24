@@ -51,8 +51,7 @@ blood pkg add https://github.com/sc-frederick/tsdraft-blood --path blood --name 
 ```
 
 `--allow-ffi` is for the one system call that puts a finished job in place without replacing
-another. Until the exports for the old JavaScript adapters are removed, Blood also asks for an
-`--allow-callback` for each of them, about 96.
+another.
 
 ## Build and verify
 
@@ -83,8 +82,7 @@ exports it, reads the DXF and DWG back, edits the DWG, prints the guide and runs
 MCP.
 
 The tests compare with [the reference](reference/README.md), the recorded output of the TypeScript
-tsdraft 0.9.1. Until they cover everything, `node verify.mjs` also runs the older comparisons with
-the TypeScript itself. Those need Node 26, pnpm and Clang 20, and go with it.
+tsdraft 0.9.1.
 
 To change the version, edit `package.blood` and `TSDRAFT_VERSION` in
 [command-home.blood](command-home.blood), then the manifests and the skill that
@@ -97,6 +95,7 @@ reads. Its [typed records](builder-records.blood) cover R2018 entities, layers,
 blocks, layouts, viewports and styles. The [mounting plate](examples/author/main.blood)
 shows how to create a block, place it four times and add a dimension, leader
 and sheet. Use `catalog` for more [entity examples](examples/author/catalog.blood).
+Whole drawings, up to a set of 29 sheets, are in [examples](../examples/README.md).
 
 ```sh
 cd blood
@@ -139,16 +138,13 @@ For placement and annotation, see the [callout example](examples/annotate/main.b
 
 ## Standalone command
 
-Build and plot the [permit set](examples/author/main.blood) from the repository
-root. Its model and external border are both authored in Blood. These commands
-use only local files after the build.
+Build and plot the [permit set](../examples/README.md#permit-set) from the repository
+root. Its house, its sheets and its external border are all drawn in Blood. These commands
+use only local files, and the first needs Blood on your `PATH`.
 
 ```sh
 cli=blood/dist/tsdraft
-author=blood/dist/author
-"$author" permit > blood/dist/permit.json
-"$author" permit-xrefs > blood/dist/refs.json
-"$cli" render blood/dist/permit.json --xrefs blood/dist/refs.json \
+"$cli" render examples/plan-set/set.blood \
   --out blood/dist/sheets --pdf --json \
   --dxf blood/dist/permit.dxf --dwg blood/dist/permit.dwg > blood/dist/report.json
 "$cli" docs text-sizes blood/dist/report.json

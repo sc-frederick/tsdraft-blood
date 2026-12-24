@@ -15,7 +15,8 @@ tsdraft render examples/copperleaf/copperleaf.blood --pdf --dxf copperleaf.dxf
 
 It writes a picture of model space and of each sheet, a 29-page PDF at 36 × 24 in. with links between
 sheets, and a DXF with model space in feet and 29 layouts in inches. The first render takes about 14
-seconds and later ones about 6.
+seconds and later ones about 6. Each bookmark in the PDF has the number and the title of its sheet, such
+as `C-3   DRAINAGE & GRADING`.
 
 The DXF has the SHA-256 hash it had when the set was written in TypeScript:
 
@@ -33,8 +34,19 @@ PDF's links between sheets, its bookmarks and its page labels.
 places to look at, as it did for the TypeScript set. A test in `blood/example_tests.blood` holds the
 drawing, its DXF, DWG and PDF and all the pictures to what the TypeScript set gave.
 
-The set stops with an `assert` when its parts no longer agree. Move the kitchen island and the sheets
-follow. Raise the roof and the dormer's framing refuses, because its blocking has to be designed again.
+The set stops with an `assert` when its parts no longer agree. Raise the roof and the dormer's framing
+refuses, because its blocking has to be designed again.
+
+## Check a change
+
+```sh
+tsdraft render examples/checks/copperleaf.blood --pngs 0
+```
+
+This draws the set, writes its DXF, reads the DXF back and measures what comes back: the sheets with
+their links and scales, the four elevations against the openings of the plan, the structural views
+against the calculation results, and all text and dimensions. It lists every fault it finds, such as
+`EXTERIOR EAST lacks its floor datum`.
 
 Each sheet draws its links with `link_area` as the last thing it draws. `links.blood` lists them: the
 sheet index on every page, the cover list, detail and section callouts, zoom windows on the civil
@@ -62,12 +74,23 @@ this example. Their results are constants the drawing reads:
 
 The calculations held every finished earth slope to 4 horizontal to 1 vertical or flatter
 and checked the drainage, the culvert, the structural members and the service sizes. The
-example does not repeat those checks. If you change a data file, the sheets show your values
+example does not repeat those checks. If you change a file in `data/`, the sheets show your values
 but nothing rechecks the engineering.
+
+The results in `structure/` and `services/` carry a copy of the inputs they were worked out from. Change
+an input alone and the set refuses to draw:
+
+```text
+services/basis-data.blood has changed since services/results-data.blood was worked out. Calculate again, then copy the new inputs to service_inputs_used
+```
+
+The kitchen island is one of those inputs, since its sink and outlets are in the calculations.
 
 ## Files
 
-- `copperleaf.blood` composes the set: symbols and full-size models, then the sheets in order.
+- `copperleaf.blood` is the drawing. It draws the set in `set.blood`: symbols and full-size models, then
+  the sheets in order.
+- `inputs.blood` compares the calculation inputs with the ones the results were made with.
 - `site/civil.blood` draws the cover and the civil sheets.
 - `house/` draws the plans, elevations, interiors and details.
 - `structure/` draws the structural sheets.
