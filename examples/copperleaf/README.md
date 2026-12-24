@@ -7,34 +7,21 @@ drainage, architecture, structure, mechanical, electrical and plumbing.
 The set is unsealed. It is a software demonstration and is never for construction,
 permitting, procurement or staking. No engineer or architect has signed or approved it.
 
-## Build
-
-You need Node 22.18 or later.
+## Render
 
 ```sh
-npm install
-node build.mjs
+tsdraft render examples/copperleaf/copperleaf.blood --pdf --dxf copperleaf.dxf
 ```
 
-The build takes about 5 seconds and writes:
+It writes a picture of model space and of each sheet, a 29-page PDF at 36 × 24 in. with links between
+sheets, and a DXF with model space in feet and 29 layouts in inches. The first render takes about 14
+seconds and later ones about 6.
 
-| File | Contents |
-| --- | --- |
-| `Copperleaf-Site.dxf` | Model space in feet and 29 paper-space layouts in inches |
-| `Copperleaf-Site.pdf` | 29 pages at 36 × 24 in., with bookmarks and links between sheets |
-| `checks/cad.json` | Layouts, layer and block counts and civil viewport scales read back from the DXF |
-| `checks/text.json` | Text placement problems found on each sheet; the build fails unless it is empty |
-| `checks/navigation.json` | Every link in the PDF and the window it opens |
-
-With Node 26.14.0 the outputs have these SHA-256 hashes:
+The DXF has the SHA-256 hash it had when the set was written in TypeScript:
 
 ```text
-5824b473b5d9b2d7ca7b3af9043e5758332e2b3ab7ebc0f5a9fa88cabca55238  Copperleaf-Site.dxf
-80f1db810701d0ae591e4bbf46eda9d3f0519275ee26343485fd6372c9f67056  Copperleaf-Site.pdf
+5824b473b5d9b2d7ca7b3af9043e5758332e2b3ab7ebc0f5a9fa88cabca55238  copperleaf.dxf
 ```
-
-The DXF should match on any Node version. The PDF streams are compressed with Node's zlib,
-so another Node version can give the same pages with different bytes.
 
 ## What tsdraft does
 
@@ -42,55 +29,51 @@ tsdraft draws every sheet: linework, hatches, text, dimensions, leaders, tables,
 blocks, viewports and the two maps on G-1 and C-2. It writes the DXF and the PDF, with the
 PDF's links between sheets, its bookmarks and its page labels.
 
-Before it writes them, `build.mjs` checks the drawing with tsdraft:
+`render` checks the drawing first. On this set `lint` finds nothing, and the text check lists 128
+places to look at, as it did for the TypeScript set. A test in `blood/example_tests.blood` holds the
+drawing, its DXF, DWG and PDF and all the pictures to what the TypeScript set gave.
 
-- `lint` finds no errors.
-- `readDXF` reads the DXF back. The build compares its layouts, viewport scales, frozen
-  layers, elevation blocks and structural blocks with the source.
-- `inspectDimensions` finds every dimension attached to the feature it measures.
-- `inspectText` finds no overlapping, clipped or crossed text on any sheet.
+The set stops with an `assert` when its parts no longer agree. Move the kitchen island and the sheets
+follow. Raise the roof and the dormer's framing refuses, because its blocking has to be designed again.
 
-Each sheet draws its links with tsdraft's `sheet.link` as the last thing it draws.
-`links.mjs` lists them: the sheet index on every page, the cover list, detail and section
-callouts, zoom windows on the civil sheets and the sheet numbers printed in the notes, 1,282
-in all. Most of those numbers sit inside a longer line of text, so `text-references.json`
-lists the box each one plots in, and the link covers just those characters. The build checks
-that every sheet drew its links and that `lint` finds nothing to warn about.
-
-tsdraft titles each bookmark with the sheet number. `bookmarks.mjs` adds the sheet's title,
-as in `C-3   DRAINAGE & GRADING`, with pdf-lib. It is the only step that uses pdf-lib.
+Each sheet draws its links with `link_area` as the last thing it draws. `links.blood` lists them: the
+sheet index on every page, the cover list, detail and section callouts, zoom windows on the civil
+sheets and the sheet numbers printed in the notes, 1,282 in all. Most of those numbers sit inside a
+longer line of text, so `data/text-references.blood` lists the box each one plots in, and the link
+covers just those characters.
 
 ## What was computed elsewhere
 
 The engineering numbers on the sheets come from separate calculations. They are not part of
-this example. Their results are stored as JSON and the drawing reads them:
+this example. Their results are constants the drawing reads:
 
 | File | Contents |
 | --- | --- |
-| `data/design.json` | Finished grade, sections, contours, earthwork and drainage results |
-| `data/approach.json` | Driveway culvert and street water profiles |
-| `data/footprint.json` | Lot corners, yard offsets and drain clearances |
-| `data/base.json` | Existing ground grid from public LiDAR, and nearby parcels |
-| `data/map-features.json` | Roads, canals and flood zones for the two maps |
-| `data/obstructions.json` | Culvert blockage cases for the backwater check |
-| `structure/results.json` | Frame, foundation, lateral and connection results |
-| `services/results.json` | Water, drainage, air and power sizing results |
-| `structure/basis.json`, `services/basis.json` | Design inputs the calculations used |
-| `services/lines.json`, `services/risers.json` | Service routes and riser positions |
+| `data/design.blood` | Finished grade, sections, contours, earthwork and drainage results |
+| `data/approach.blood` | Driveway culvert and street water profiles |
+| `data/footprint.blood` | Lot corners, yard offsets and drain clearances |
+| `data/survey.blood` | Existing ground grid from public LiDAR, and nearby parcels |
+| `data/map-features.blood` | Roads, canals and flood zones for the two maps |
+| `data/obstructions.blood` | Culvert blockage cases for the backwater check |
+| `structure/results-data.blood` | Frame, foundation, lateral and connection results |
+| `services/results-data.blood` | Water, drainage, air and power sizing results |
+| `structure/basis-data.blood`, `services/basis-data.blood` | Design inputs the calculations used |
+| `services/lines-data.blood`, `services/risers-data.blood` | Service routes and riser positions |
 
 The calculations held every finished earth slope to 4 horizontal to 1 vertical or flatter
 and checked the drainage, the culvert, the structural members and the service sizes. The
-example does not repeat those checks. If you change a JSON file, the sheets show your values
+example does not repeat those checks. If you change a data file, the sheets show your values
 but nothing rechecks the engineering.
 
 ## Files
 
-- `Civil.mts` composes the set and draws the cover and the civil sheets.
-- `ref/Copperleaf/` draws the plans, elevations, interiors and details.
-- `structure/` draws the structural sheets. `structure/plot.mjs` checks them in the DXF.
+- `copperleaf.blood` composes the set: symbols and full-size models, then the sheets in order.
+- `site/civil.blood` draws the cover and the civil sheets.
+- `house/` draws the plans, elevations, interiors and details.
+- `structure/` draws the structural sheets.
 - `services/` draws the mechanical, electrical and plumbing sheets.
-- `links.mjs` lists the links between sheets, and `bookmarks.mjs` titles the bookmarks.
-- `build.mjs` runs the checks and writes the DXF and the PDF.
+- `links.blood` lists the links between sheets.
+- `types.blood` holds the records the data and the sheets use, and `support.blood` the small tools they share.
 
 ## Limits
 

@@ -117,8 +117,8 @@ differ. Another 23 calls only follow from one of those, on a builder the replay 
 
 ## From writing the examples (track 7)
 
-The kitchen, the site plan, the shower and the 15-sheet plan set are written in the settled style and
-give the same bytes as TypeScript. What they still meet is the compiler's to change:
+The kitchen, the site plan, the shower, the 15-sheet plan set and Copperleaf's 29 sheets are written in the
+settled style and give the same bytes as TypeScript. What they still meet is the compiler's to change:
 
 | Wanted | Today |
 | --- | --- |
@@ -126,3 +126,13 @@ give the same bytes as TypeScript. What they still meet is the compiler's to cha
 | `for (x, y) in [(0.5, 7.5), ...]` | The first pair needs `0.5f64, 7.5f64`. This is the most common error in a drawing |
 | `let center = (0.0, 0.0)` | `let center: (f64, f64) = ...`, or `ORIGIN` |
 | `(0.0, 0.0)` as a parameter's default | `ORIGIN`, since the compiler takes no tuple there |
+
+Copperleaf also met these, which are the builder's:
+
+| Wanted | Today |
+| --- | --- |
+| A title for each PDF bookmark, `C-3   DRAINAGE & GRADING` | The sheet's number alone, as in TypeScript, where pdf-lib put the titles in |
+| Data from a file: a survey grid, a table of results | A drawing file can't read one. 1.8 MB of JSON became 0.5 MB of Blood constants |
+| The layers defined so far, for a view that freezes all but a few | The drawing keeps its own list beside the builder's |
+| `lineweight: UNSET` on a layer and an entity alike | An entity left to its layer is `LINEWEIGHT_BY_LAYER`, which a layer refuses |
+| A list as an option with nothing in it | `[]` is refused as the default of a `[T]` parameter that holds text or lists. A struct field of `Vec` takes it |
