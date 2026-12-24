@@ -2,12 +2,11 @@
 // Nothing in this module depends on Node or modifies the global tsdraft API.
 import { toDXFR2018 } from "../src/dxf-r2018.ts";
 import { DrawingError } from "../src/lint.ts";
-import { DEFAULT_PAGE_SIZE } from "../src/write/dwg/container.ts";
 import { inOneRun } from "./dwg-snapshot.mjs";
 import { liveRewriteAPI } from "./live-rewrite.mjs";
 import { rewriteAPI } from "./rewrite.mjs";
 import { dwgFiles } from "./edit-dwg.mjs";
-import { dwgJSON, toDWG } from "./container.mjs";
+import { compressPage, dwgJSON, toDWG } from "./container.mjs";
 import { readDXF } from "./dxf-read.mjs";
 import { dxfEdits } from "./edit-dxf.mjs";
 import { previewAPI } from "./preview.mjs";
@@ -49,11 +48,8 @@ import { plotAPI } from "./document.mjs";
 import { sheetPictures } from "../src/pdf.ts";
 import * as tsdraft from "../src/index.ts";
 
-const capacity = DEFAULT_PAGE_SIZE + 4 + Math.ceil((DEFAULT_PAGE_SIZE - 18) / 255);
-
 export const symbols = [
   "tsdraft_compress_page",
-  "tsdraft_decompress_page",
   "tsdraft_dxf_r12",
   "tsdraft_drawing_r12",
   "tsdraft_model",
@@ -63,12 +59,8 @@ export const symbols = [
   "tsdraft_object_read",
   "tsdraft_read_container",
   "tsdraft_measure",
-  "tsdraft_container",
-  "tsdraft_sections",
   "tsdraft_handles",
   "tsdraft_quick",
-  "tsdraft_objects",
-  "tsdraft_fields",
   "tsdraft_import_dwg_with",
   "tsdraft_import_dxf_with",
   "tsdraft_check_read",
@@ -163,32 +155,6 @@ export function createEngine(call) {
 
 /** Every call Blood implements, for the checks that compare them with TypeScript. */
 export function createAdapters(call) {
-  function compressPage(page) {
-    if (!(page instanceof Uint8Array) || page.length < 4 || page.length > DEFAULT_PAGE_SIZE) {
-      throw new RangeError("Expected a DWG data page of 4 to 29,696 bytes");
-    }
-
-    return call("tsdraft_compress_page", page, capacity);
-  }
-
-  function decompressPage(encoded, expectedLength) {
-    if (
-      !(encoded instanceof Uint8Array) ||
-      !encoded.length ||
-      !Number.isInteger(expectedLength) ||
-      expectedLength < 1 ||
-      expectedLength > DEFAULT_PAGE_SIZE
-    ) {
-      throw new RangeError("Invalid DWG data page or expected length");
-    }
-
-    // Bytes after the terminator are ignored. Even single literal runs and
-    // the shortest matches cannot use twice as many bytes as they produce.
-    const input = encoded.subarray(0, 2 * expectedLength + 1);
-
-    return call("tsdraft_decompress_page", input, expectedLength);
-  }
-
   const validation = lintAPI(call);
 
   function r12(drawing) {
@@ -257,8 +223,7 @@ export function createAdapters(call) {
     ...rasterAPI(call),
     ...dwgEdits,
     deflatePDF: plots.deflatePDF,
-    compressPage,
-    decompressPage,
+    compressPage: (page) => compressPage(page, call),
     dwgJSON(json) {
       return dwgJSON(json, call);
     },

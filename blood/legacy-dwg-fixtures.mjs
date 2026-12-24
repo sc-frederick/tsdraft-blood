@@ -1,7 +1,8 @@
 // Synthetic, in-memory drawings only. Reuse the writer's records, selecting
 // the fields and encodings of each version before joining the bit streams.
 import assert from "node:assert/strict";
-import { buildDatabase } from "../src/write/dwg/database.ts";
+import { registerHooks } from "node:module";
+import { takeRecords } from "./legacy-dwg-records.mjs";
 import { newStreams, encodeFields } from "../src/write/dwg/encode-fields.ts";
 import { joinStreams, CRC16_SEED } from "../src/write/dwg/object-frame.ts";
 import { modularChar, modularShort } from "../src/write/dwg/bits.ts";
@@ -13,6 +14,20 @@ import { HEADER_FIELDS } from "../src/read/dwg/header-schema.ts";
 import { holds, R2000, R2007, R2010 } from "../src/read/dwg/schema.ts";
 import { FIELDS_BY_CLASS } from "../src/read/dwg/schemas.ts";
 import { crc16 } from "../src/read/dwg/checksum.ts";
+
+// This copy of the database module hands its records to the fixture. The
+// writer's own copy still encodes them.
+const hooks = registerHooks({
+  resolve(specifier, context, next) {
+    return specifier === "./object-frame.ts" && context.parentURL?.endsWith("/database.ts?records")
+      ? next("./legacy-dwg-records.mjs", { ...context, parentURL: import.meta.url })
+      : next(specifier, context);
+  },
+});
+
+const { buildDatabase } = await import("../src/write/dwg/database.ts?records");
+
+hooks.deregister();
 
 function streams(version, fixed) {
   const s = newStreams();
@@ -529,22 +544,28 @@ export function legacyDrawing(
   version,
   { maintenance = 0, corrupt, template = true, decorate, extraClasses = [], pdfAlias = false } = {},
 ) {
-  const records = [];
+  const db = buildDatabase(drawing);
+  const first = db.map.reduce((least, { offset }) => Math.min(least, offset), Infinity);
+  const records = takeRecords();
+  assert.equal(records.length, db.map.length);
 
-  const db = buildDatabase(drawing, undefined, (emit) => ({
-    record(handle, type, fields, rec) {
-      records.push({ handle, type, fields, rec: { ...rec } });
-    },
-    flush() {
-      decorate?.(records, version);
+  for (const { handle, offset } of db.map) records[offset - first].handle = handle;
+  decorate?.(records, version);
 
-      if (version === R2000) chains(records, corrupt === "chain");
+  if (version === R2000) chains(records, corrupt === "chain");
+  const objects = [db.objects.subarray(0, first)];
+  db.map = [];
+  let offset = first;
 
-      for (const { handle, type, fields, rec } of records)
-        emit(handle, frame(version, type, fields, rec));
-    },
-  }));
+  for (const { handle, type, fields, rec } of records) {
+    const bytes = frame(version, type, fields, rec);
+    objects.push(bytes);
+    db.map.push({ handle, offset });
+    offset += bytes.length;
+  }
 
+  db.objects = Buffer.concat(objects);
+  db.map.sort((a, b) => a.handle - b.handle);
   assert.ok(db.map.length > 0);
   const wide = version >= R2010 && maintenance > 3;
   const header = fixed(version, wide, HEADER_START, [[HEADER_FIELDS, db.header]]);
