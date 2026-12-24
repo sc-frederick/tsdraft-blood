@@ -41,6 +41,8 @@ priv struct AuthorSpace {
     priv tags: Map<str, bool> = Map.new()
     priv ids: Map<str, str> = Map.new()
     priv claimed: Vec<str> = []
+    // The layers of xrefs that this sheet's viewports freeze, by their AUDIT names.
+    priv dependent: Vec<str> = []
     priv handles: Vec<u64> = []
     // Whether a text takes its size from a role, so an insert needs a view.
     priv roles: bool = false
@@ -88,28 +90,25 @@ priv struct EditSpace {
 pub fn xy(x: f64, y: f64) -> Point { Point { x, y } }
 
 priv fn blank_drawing(options: DrawingOptions = DrawingOptions {}) -> DrawingBuilder fails { DrawingError } {
-    author_choice("units", options.units, ["in", "ft", "mm", "cm", "m"])?
-    author_choice("dxf", options.dxf, ["R2018", "R12"])?
+    if !lint_has(VIEW_UNITS, options.units) { fail refusal("units", "Unknown units: ${std.json.encode(options.units)}") }
+    if options.dxf != "R2018" && options.dxf != "R12" { fail refusal("dxf", "Unsupported DXF version: ${std.json.encode(options.dxf)}") }
     let d = DrawingBuilder {
         units: options.units.clone(), dxf: options.dxf.clone(),
         scale: author_size(options.linetype_scale, "linetypeScale")?
     }
-    if options.linetype_scale != 1.0 { author_modern(d, "linetypeScale")? }
+    if options.linetype_scale != 1.0 { author_modern(d, "linetype", "linetypeScale: $RULE_R12_LINETYPES")? }
     if options.point_style is .Some(style) {
-        author_modern(d, "pointStyle")?
-        author_choice("figure", style.figure, ["dot", "none", "plus", "cross", "tick"])?
+        author_modern(d, "point-style", "pointStyle: $RULE_R12_POINTS")?
+        if !lint_has(["dot", "none", "plus", "cross", "tick"], style.figure) { fail refusal("point-style", capitalized(RULE_POINT_FIGURE)) }
         d.point_style = author_point_style(d, style)?
     }
     if options.image_frame is .Some(flag) {
-        author_modern(d, "imageFrame")?
         d.image_frame = std.json.encode(flag)
     }
     if options.wipeout_frame is .Some(flag) {
-        author_modern(d, "wipeoutFrame")?
         d.wipeout_frame = std.json.encode(flag)
     }
     if options.underlay_frame is .Some(frame) {
-        author_modern(d, "underlayFrame")?
         d.underlay_frame = match frame { .On => "true", .Off => "false", .Screen => "\"screen\"" }
     }
     let _ = put_layer(mut d, "0")?
@@ -117,13 +116,9 @@ priv fn blank_drawing(options: DrawingOptions = DrawingOptions {}) -> DrawingBui
     move d
 }
 
-priv fn author_modern(d: DrawingBuilder, feature: str) fails { DrawingError } {
-    if d.dxf == "R12" { fail drawing_error("$feature requires R2018") }
-}
-
 priv fn author_outside_block(d: DrawingBuilder, feature: str) fails { DrawingError } {
     if !d.space.name.is_empty() && d.space.paper.is_empty() {
-        fail drawing_error("Cannot draw $feature inside a block")
+        fail refusal(feature, capitalized(if feature == "table" { RULE_TABLE_IN_BLOCK } else if feature == "leader" { RULE_LEADER_IN_BLOCK } else { RULE_DIMENSION_IN_BLOCK }))
     }
 }
 
@@ -171,48 +166,52 @@ priv fn author_audit_slot(group: str, audit: str) -> str {
     "audit/$group/$audit"
 }
 
+/// The folded forms of a name that may be defined in the group.
 priv fn author_definition_name(group: str, name: str, r12: bool) -> RuleName fails { DrawingError } {
+    let rule = author_group_rule(group)
+    let problem = author_name_issue(group, name, r12)
+    if !problem.is_empty() { fail author_named(group, name, rule, problem) }
     let log = LintLog { diagnostics:[] }
     let k = rule_name(name,mut log)
-    if !log.complete { fail drawing_error("Name in $group exceeds 255 characters") }
-    let problem = match group {
-        "layers" => rule_name_problem(name,k,RULE_LAYER_NAME,r12),
-        "linetypes" => rule_name_problem(name,k,RULE_LINE_NAME,false),
-        "textStyles" => rule_name_problem(name,k,RULE_TEXT_NAME,false),
-        "leaderStyles" => rule_name_problem(name,k,RULE_LEADER_NAME,false),
-        "tableStyles" => rule_name_problem(name,k,RULE_TABLE_NAME,false),
-        "dimensionStyles" => rule_name_problem(name,k,RULE_DIM_NAME,false),
-        "patterns" => rule_name_problem(name,k,RULE_HATCH_NAME,false),
-        _ => rule_name_problem(name,k,RULE_BLOCK_NAME,false),
+    if (group == "blocks" || group == "xrefs") && lint_has(RULE_RESERVED,k.key) { fail author_named(group, name, rule, RULE_ARROW_BLOCK) }
+    if group == "linetypes" {
+        if rule_builtin(k.key) { fail author_named(group, name, rule, RULE_BUILTIN) }
+        if rule_builtin(k.audit) {
+            let first = if k.audit == "continuous" { "Continuous" } else if k.audit == "bylayer" { "ByLayer" } else { "ByBlock" }
+            fail author_named(group, name, author_twin_rule(group), author_twin(group, name, first, false))
+        }
     }
-    if !problem.is_empty() { fail drawing_error(problem) }
-    if (group == "blocks" || group == "xrefs") && lint_has(RULE_RESERVED,k.key) { fail drawing_error(RULE_ARROW_BLOCK) }
-    if group == "linetypes" && (rule_builtin(k.key) || rule_builtin(k.audit)) { fail drawing_error(RULE_BUILTIN) }
-    if group.ends_with("Styles") && (k.key == "standard" || group == "textStyles" && k.audit == "standard") {
-        fail drawing_error("Built-in style $name")
+    if group.ends_with("Styles") {
+        if k.key == "standard" {
+            fail author_named(group, name, rule, match group {
+                "textStyles" => RULE_STANDARD, "dimensionStyles" => RULE_DIM_STANDARD, "leaderStyles" => RULE_LEADER_STANDARD, _ => RULE_TABLE_STANDARD
+            })
+        }
+        if group == "textStyles" && k.audit == "standard" { fail author_named(group, name, author_twin_rule(group), author_twin(group, name, "Standard", false)) }
     }
     move k
 }
 
+/// Check a new name against the names the drawing has, and return the one to store it by.
 priv fn author_definition(d: DrawingBuilder, group: str, name: str, replace: bool) -> str fails { DrawingError } {
     let k = author_definition_name(group,name,d.dxf == "R12")?
     let slot = author_audit_slot(group,k.audit)
     if !slot.is_empty() {
         if d.names.lookup(slot) is .Some(first) {
-            if !replace || author_key(first) != k.key { fail drawing_error("CAD reports $name and $first as one name in $group") }
+            let same = author_key(first) == k.key
+            if !replace || !same {
+                fail author_named(group, name, author_twin_rule(group), author_twin(if group == "blocks" && d.names.contains("xrefs/${author_key(first)}") { "xrefs" } else { group },
+                    name, first, same, d.names.contains("xrefs/${author_key(first)}")))
+            }
         }
     }
-    if group == "blocks" || group == "xrefs" {
-        if d.names.contains("blocks/${k.key}") || d.names.contains("xrefs/${k.key}") {
-            fail drawing_error("Duplicate block or xref $name")
-        }
-        if !d.space.name.is_empty() && d.space.paper.is_empty() {
-            let open = author_definition_name("blocks",d.space.name,false)?
-            if open.key == k.key || open.audit == k.audit { fail drawing_error("Duplicate block or xref $name") }
-        }
+    if group == "xrefs" && !d.space.name.is_empty() && d.space.paper.is_empty() {
+        // The block being drawn has its name already.
+        let open = author_definition_name("blocks",d.space.name,false)?
+        if open.audit == k.audit { fail author_named(group, name, "duplicate-block", author_twin(group, name, d.space.name, false)) }
     }
     if d.names.lookup("$group/${k.key}") is .Some(first) {
-        if !replace { fail drawing_error("Duplicate definition in $group for $name") }
+        if !replace { fail author_named(group, name, author_twin_rule(group), author_twin(group, name, first, true)) }
         return first
     }
     name.clone()
@@ -230,27 +229,42 @@ priv fn author_store_record(mut d: DrawingBuilder, group: str, name: str, move r
     d.records.insert(move key, move record)
 }
 
-priv fn author_reference(d: DrawingBuilder, group: str, name: str) -> str fails { DrawingError } {
-    let .Some(found) = d.names.lookup(author_record_key(group, name)) else {
-        fail drawing_error("Define $name in $group first")
+/// The spelling of a definition the drawing has. `about` tells the message who names it.
+priv fn author_reference(d: DrawingBuilder, group: str, name: str, about: str = "") -> str fails { DrawingError } {
+    if d.names.lookup(author_record_key(group, name)) is .Some(found) { return found }
+    let known = author_undefined(group, name, about)
+    if group != "patterns" {
+        if name.is_empty() && group.ends_with("Styles") { fail refusal(known.rule, "A ${std.text.ascii_lower_str(author_kind(group))}'s name must be a string") }
+        if group.ends_with("Styles") && author_key(name) == "standard" {
+            fail refusal(known.rule, if group == "dimensionStyles" { RULE_DIM_USED } else if group == "leaderStyles" { RULE_LEADER_USED } else { RULE_TABLE_USED })
+        }
+        let issue = author_name_issue(group, name)
+        if !issue.is_empty() { fail refusal(known.rule, if group == "dimensionStyles" || group == "leaderStyles" || group == "tableStyles" { issue } else { author_about(group, name, issue) }) }
     }
-    found
+    fail known
 }
 
 priv fn author_block_reference(d: DrawingBuilder, name: str, allow_xref: bool) -> str fails { DrawingError } {
+    if d.names.lookup(author_record_key("blocks", name)) is .Some(found) { return found }
     if allow_xref {
         if d.names.lookup(author_record_key("xrefs", name)) is .Some(found) { return found }
+        if !d.space.name.is_empty() && d.space.paper.is_empty() && author_name_issue("blocks", name).is_empty() {
+            let log = LintLog { diagnostics: [] }
+            if rule_name(name, mut log).audit == rule_name(d.space.name, mut log).audit {
+                fail refusal("block-cycle", "Block ${std.json.encode(d.space.name)} holds an insert of itself. The leading CAD app's AUDIT reports such blocks as self referencing")
+            }
+        }
     }
-    author_reference(d, "blocks", name)?
+    author_reference(d, "blocks", name, if allow_xref { "" } else { "leader" })?
 }
 
+/// The linetype a layer or an entity names. The library's are known without a definition.
 priv fn author_layer_type(d: DrawingBuilder, name: str) -> str fails { DrawingError } {
-    if author_key(name) == "continuous" { return "Continuous" }
-    author_modern(d, "Layer linetype")?
     let key = author_key(name)
+    if key == "continuous" { return "Continuous" }
     if d.names.lookup("linetypes/$key") is .Some(known) { return known }
     if author_library(key) is .Some(line) { return line.name.clone() }
-    fail drawing_error("Define linetype $name first")
+    author_reference(d, "linetypes", name)?
 }
 
 // Resolve library names without changing the drawing until all the other
@@ -269,41 +283,59 @@ priv fn put_layer(mut d: DrawingBuilder, name: str, options: LayerState = LayerS
     let first = author_definition(d, "layers", name, true)?
     let key = author_key(first)
     let layer = d.layers.lookup(key) ?? LayerState {}
-    if options.color is .Some(c) { layer.color = .Some(c) }
-    if options.off is .Some(flag) { layer.off = .Some(flag) }
-    if options.frozen is .Some(flag) { layer.frozen = .Some(flag) }
-    if options.locked is .Some(flag) { layer.locked = .Some(flag) }
-    if options.plot is .Some(flag) { layer.plot = .Some(flag) }
-    if options.linetype is .Some(line) { layer.linetype = .Some(author_layer_type(d, line)?) }
-    if options.lineweight is .Some(weight) { layer.lineweight = .Some(weight) }
-    let color = layer.color ?? 7
-    if color == 0 { fail drawing_error("Layer color must be 1 through 255") }
-    let out = "{"
-    author_field(mut out, "color", std.json.encode(color))
-    if layer.frozen ?? false {
-        if name == "0" { fail drawing_error("Layer 0 cannot be frozen") }
-        author_modern(d, "Frozen layers")?
-        author_field(mut out, "frozen", "true")
+    let out = layer_record(d, first, options, mut layer) catch {
+        DrawingError { message, rule, .. } => { fail author_named("layers", name, rule, message) }
     }
-    if layer.linetype is .Some(line) {
-        if line != "Continuous" { author_field(mut out, "linetype", std.json.encode(line)) }
-    }
-    if layer.lineweight is .Some(weight) {
-        match weight {
-            .Default => {}
-            .Mm(mm) => { author_modern(d, "Lineweight")?; author_field(mut out, "lineweight", author_weight(mm)?) }
-            _ => { fail drawing_error("Use Default or a lineweight in millimetres for a layer") }
-        }
-    }
-    if layer.locked ?? false { author_modern(d, "Locked layers")?; author_field(mut out, "locked", "true") }
-    author_field(mut out, "name", std.json.encode(first))
-    if layer.off ?? false { author_modern(d, "Off layers")?; author_field(mut out, "off", "true") }
-    if !(layer.plot ?? true) { author_modern(d, "Non-plotting layers")?; author_field(mut out, "plot", "false") }
-    out.push("}")
     author_keep_line(mut d, options.linetype)?
     d.layers.insert(move key, move layer)
     author_store_record(mut d, "layers", first, move out)
     move first
+}
+
+// Merge what a call says of a layer into what the layer has, and write it.
+priv fn layer_record(d: DrawingBuilder, name: str, options: LayerState, mut layer: LayerState) -> str fails { DrawingError } {
+    let r12 = d.dxf == "R12"
+    if options.color is .Some(c) { layer.color = .Some(c) }
+    let color = layer.color ?? 7
+    if color == 0 { fail refusal("layer-color", RULE_COLOR) }
+    if options.linetype is .Some(line) {
+        let key = author_key(line)
+        if r12 && key != "continuous" { fail refusal("linetype", RULE_R12_LINETYPES) }
+        if key == "bylayer" || key == "byblock" { fail refusal("linetype", RULE_LAYER_LINETYPE) }
+        layer.linetype = .Some(author_layer_type(d, line)?)
+    }
+    let weight = ""
+    if options.lineweight is .Some(given) { layer.lineweight = .Some(given) }
+    if layer.lineweight is .Some(given) {
+        match given {
+            .Default => {}
+            .Mm(mm) => {
+                weight = author_weight(mm, RULE_LAYER_WEIGHT)?
+                if r12 { fail refusal("lineweight", RULE_R12_LINEWEIGHTS) }
+            }
+            _ => { fail refusal("lineweight", RULE_LAYER_WEIGHT) }
+        }
+    }
+    if options.off is .Some(flag) { layer.off = .Some(flag) }
+    if options.frozen is .Some(flag) { layer.frozen = .Some(flag) }
+    if options.locked is .Some(flag) { layer.locked = .Some(flag) }
+    if options.plot is .Some(flag) { layer.plot = .Some(flag) }
+    let (off, frozen, locked, plot) = (layer.off ?? false, layer.frozen ?? false, layer.locked ?? false, layer.plot ?? true)
+    if r12 && (off || frozen || locked || !plot) { fail refusal("layer-state", RULE_R12_LAYER_STATES) }
+    if frozen && name == "0" { fail refusal("layer-state", RULE_FROZEN) }
+    let out = "{"
+    author_field(mut out, "color", std.json.encode(color))
+    if frozen { author_field(mut out, "frozen", "true") }
+    if layer.linetype is .Some(line) {
+        if line != "Continuous" { author_field(mut out, "linetype", std.json.encode(line)) }
+    }
+    author_field(mut out, "lineweight", weight)
+    if locked { author_field(mut out, "locked", "true") }
+    author_field(mut out, "name", std.json.encode(name))
+    if off { author_field(mut out, "off", "true") }
+    if !plot { author_field(mut out, "plot", "false") }
+    out.push("}")
+    move out
 }
 
 /// Select a defined layer for subsequent entities, attributes and viewports.
@@ -316,9 +348,9 @@ priv fn author_place(mut d: DrawingBuilder, id: Option<str>, move record: str, v
     let view_id = false
     if id is .Some(name) {
         let issue = rule_id(name)
-        if !issue.is_empty() { fail drawing_error(issue) }
+        if !issue.is_empty() { fail refusal("id", issue) }
         let key = author_key(name)
-        if d.ids.contains(key) { fail drawing_error("Duplicate id $name") }
+        if d.ids.contains(key) { fail author_twin_id(d, name) }
         view_id = viewport && d.names.contains("views/$key")
     }
     let taken = author_entity_handles(mut d, id, owner, view_id)?
@@ -361,13 +393,21 @@ priv fn author_discard_space(mut d: DrawingBuilder) {
     if d.space.name.is_empty() { return }
     for key in d.space.claimed { let _ = d.ids.remove(key) }
     for h in d.space.handles { let _ = d.handles.remove(h) }
+    for slot in d.space.dependent { let _ = d.names.remove(slot) }
     d.current = d.space.previous.clone()
     d.space = AuthorSpace {}
 }
 
 priv fn put_begin_block(mut d: DrawingBuilder, name: str, base: Point = Point { x: 0.0, y: 0.0 }) fails { DrawingError } {
-    author_modern(d, "Blocks")?
-    if !d.space.name.is_empty() { fail drawing_error("Close the current block or layout first") }
+    author_modern(d, "block", author_about("blocks", name, RULE_R12_BLOCKS))?
+    let problem = author_name_issue("blocks", name)
+    if !problem.is_empty() { fail author_named("blocks", name, "block", problem) }
+    if !d.space.name.is_empty() {
+        let open = std.json.encode(d.space.name)
+        fail author_named("blocks", name, "block", if d.space.paper.is_empty() {
+            "a block cannot be defined inside another, and block $open is being drawn. Define this one first, and insert it"
+        } else { "a block belongs to the drawing and cannot be defined on a layout, and layout $open is being drawn. Define this one first, and insert it" })
+    }
     let first = author_definition(d, "blocks", name, false)?
     let _ = author_point(base)?
     let handles = author_space_handles(mut d, first, false)?
@@ -392,36 +432,30 @@ priv fn put_end_block(mut d: DrawingBuilder) fails { DrawingError } {
 }
 
 priv fn author_check_tag(d: DrawingBuilder, tag: str, prompt: Option<str>) fails { DrawingError } {
-    if d.space.name.is_empty() || !d.space.paper.is_empty() { fail drawing_error("Attributes belong in a block") }
+    if d.space.name.is_empty() || !d.space.paper.is_empty() { 
+        fail refusal("attribute", "An attribute definition belongs to a block. Call attribute() inside the draw of block()")
+    }
     let problem = rule_attribute_tag(tag)
-    if !problem.is_empty() { fail drawing_error(problem) }
-    if d.space.tags.contains(tag) { fail drawing_error("Duplicate attribute tag $tag") }
+    author_sound("attribute", problem)?
+    if d.space.tags.contains(tag) { 
+        fail refusal("duplicate-attribute", "The block already has an attribute with the tag ${std.json.encode(tag)}. An insert sets an attribute by its tag, and the tag gives the definition its handle: the leading CAD app discards a drawing in which two objects have one handle")
+    }
     if prompt is .Some(value) {
         let why = rule_text(value)
-        if !why.is_empty() { fail drawing_error("prompt: $why") }
+        if !why.is_empty() { fail refusal("text", "prompt: $why") }
     }
 }
 
 priv fn author_check_attribute(d: DrawingBuilder, o: Attribute) fails { DrawingError } {
     author_check_tag(d,o.tag,o.prompt)?
-    if (o.align ?? "")=="middle" && (o.valign ?? "baseline")!="baseline" {
-        fail drawing_error(RULE_MIDDLE_VERTICAL)
-    }
+    author_check_align(d, o.align ?? "left", o.valign ?? "baseline")?
 }
 
 priv fn author_check_paragraph_attribute(d: DrawingBuilder, o: ParagraphAttribute) fails { DrawingError } {
     author_check_tag(d,o.tag,o.prompt)?
     if o.line_spacing is .Some(v) {
-        if !(v>=0.25 && v<=4.0) { fail drawing_error(RULE_SPACING) }
+        if !(v>=0.25 && v<=4.0) { fail refusal("paragraph", RULE_SPACING) }
     }
-    let shx = true
-    if o.style is .Some(name) {
-        let key = author_record_key("textStyles",name)
-        if d.records.get_view(key) is .Some(json) {
-            shx = cad_str(read_json(json)?.root(),"font").ends_with(".shx")
-        }
-    }
-    let _ = abtxt_value(o.value,shx)?
 }
 
 priv fn author_store_tag(mut d: DrawingBuilder, tag: str, paragraph: bool, move record: str) fails { DrawingError } {
@@ -440,23 +474,32 @@ priv fn author_attributes(d: DrawingBuilder, block: str, values: Map<str, str>, 
     tags.sort()
     let defined = d.tags.get_view(key)
     for tag in tags {
-        let .Some(group) = defined else { fail drawing_error("No attribute $tag in $block") }
-        let .Some(paragraph) = group.lookup(tag) else { fail drawing_error("No attribute $tag in $block") }
+        let lacks = "Block ${std.json.encode(d.names.lookup("blocks/$key") ?? block)} has no attribute with the tag ${std.json.encode(tag)}. An attribute's place, height and style come from its definition, so this value would not be written"
+        let .Some(group) = defined else { fail refusal("undefined-attribute", lacks) }
+        let .Some(paragraph) = group.lookup(tag) else { fail refusal("undefined-attribute", lacks) }
         let s = values.lookup(tag) ?? ""
-        author_field(mut out, tag, author_text(s, paragraph && !leader)?)
+        let about = "attribute ${std.json.encode(tag)}: "
+        if paragraph && !leader {
+            author_field(mut out, tag, std.json.encode(author_paragraph_value(s, author_tag_shx(d, block, tag)?, "paragraph", about)?))
+            continue
+        }
+        let issue = rule_text(s)
+        if !issue.is_empty() { fail refusal("text", "$about$issue") }
+        author_field(mut out, tag, std.json.encode(s))
     }
     out.push("}")
     move out
 }
 
 priv fn put_begin_layout(mut d: DrawingBuilder, name: str, paper: str, plot_style: Option<str> = .None) fails { DrawingError } {
-    author_modern(d, "Layouts")?
-    if !d.space.name.is_empty() { fail drawing_error("Close the current block or layout first") }
-    let k = author_layout_name(name)?
-    if d.names.contains("layouts/${k.layout}") { fail drawing_error("Duplicate definition in layouts for $name") }
+    author_modern(d, "layout", author_about("layouts", name, RULE_R12_LAYOUTS))?
+    let k = author_layout_open(d, name)?
+    if d.names.lookup("layouts/${k.layout}") is .Some(other) { fail author_named("layouts", name, "duplicate-layout", author_twin("layouts", name, other, false)) }
     let first = name.clone()
-    let _ = author_paper(paper)?
-    if plot_style is .Some(plot) { author_plot(plot)? }
+    try {
+        let _ = author_paper(paper)?
+        if plot_style is .Some(plot) { author_plot(plot)? }
+    } catch { DrawingError { message, rule, .. } => { fail author_named("layouts", name, rule, message) } }
     let handles = author_space_handles(mut d, first, true)?
     d.space = AuthorSpace { name: move first, previous: d.current.clone(), paper: paper.clone(), plot: plot_style.clone(), handles: move handles }
     d.current = "0"
@@ -484,21 +527,56 @@ priv fn put_end_layout(mut d: DrawingBuilder) fails { DrawingError } {
     d.space = AuthorSpace {}
 }
 
-priv fn author_prepare_viewport(d: DrawingBuilder, mut o: Viewport) fails { DrawingError } {
+// The frozen layers as the drawing spells them. One of an xref, NAME|LAYER, need not be
+// defined, and stands in the table of layers from then on.
+priv fn author_prepare_viewport(d: DrawingBuilder, mut o: Viewport) -> Vec<(str, str)> fails { DrawingError } {
     author_require_sheet(d)?
-    if o.frozen_layers is .Some(names) {
-        let seen = Set.new<str>()
-        let layers: Vec<str> = []
-        for name in names {
-            if !seen.insert(author_key(name)) { continue }
-            if (try name.find("|")) is .Ok(i) {
-                let xref = author_reference(d, "xrefs", name[0..i])?
-                let local = name[i+1..name.len()].clone()
-                layers.push("$xref|$local")
-            } else { layers.push(author_reference(d, "layers", name)?) }
+    author_check_view(d, o)?
+    let dependent: Vec<(str, str)> = []
+    let names = o.frozen_layers ?? return move dependent
+    let seen = Set.new<str>()
+    let layers: Vec<str> = []
+    let log = LintLog { diagnostics: [] }
+    for name in names {
+        let k = rule_name(name, mut log)
+        if !seen.insert(k.key.clone()) { continue }
+        let absent = refusal("undefined-layer", "it freezes layer ${std.json.encode(name)}, which is not defined. Define the layer before the viewport that freezes it")
+        let layer = ""
+        if (try name.find("|")) is .Ok(i) {
+            let local = name[i+1..name.len()].clone()
+            if i > 0 && k.count <= 255 && author_name_issue("layers", local).is_empty() {
+                if d.names.lookup(author_record_key("xrefs", name[0..i])) is .Some(xref) { layer = "$xref|$local" }
+            }
+            if layer.is_empty() { fail absent }
+            let first = d.names.lookup("audit/layers/${k.audit}") ?? ""
+            for (audit, other) in dependent { if audit == k.audit { first = other.clone() } }
+            if first.is_empty() { dependent.push((k.audit.clone(), layer.clone())) }
+            else if author_key(first) != k.key { fail refusal("duplicate-layer", author_twin("layers", name, first, false)) }
+        } else {
+            layer = d.names.lookup(author_record_key("layers", name)) ?? { fail absent }
         }
-        o.frozen_layers = .Some(move layers)
+        layers.push(move layer)
     }
+    o.frozen_layers = .Some(move layers)
+    move dependent
+}
+
+// What a viewport shows, checked by the function that places it in every output.
+priv fn author_check_view(d: DrawingBuilder, o: Viewport) fails { DrawingError } {
+    let (paper, _, _) = rule_paper(d.space.paper)
+    let ask = "{"
+    author_name_field(mut ask, "paper", paper)
+    author_name_field(mut ask, "units", d.units)
+    if o.twist is .Some(turn) { author_loose_field(mut ask, "twist", turn, "its twist must be a number of degrees more than -360 and less than 360")? }
+    author_loose_point(mut ask, "corner", o.corner, "its corner must be a point of finite numbers, [x, y]")?
+    author_loose_point(mut ask, "center", o.center, "its center must be a point of finite numbers, [x, y]")?
+    author_loose_field(mut ask, "width", o.width, "width must be a finite number")?
+    author_loose_field(mut ask, "height", o.height, "height must be a finite number")?
+    author_loose_field(mut ask, "ratio", o.ratio, "The ratio must be a finite number")?
+    ask.push("}")
+    let doc = read_json(ask)?
+    let checked = read_json(lya_view(doc.root(), false)?)?
+    if checked.root().get("problem").is_some() { fail refusal("viewport", cad_str(checked.root(), "problem")) }
 }
 
 priv fn author_table_into(mut out: str, d: DrawingBuilder, group: str) {
@@ -546,4 +624,55 @@ pub fn DrawingBuilder.build(d: DrawingBuilder) -> str fails { DrawingError } {
     author_table_into(mut out, d, "xrefs")
     out.push("}")
     move out
+}
+
+// Whether a paragraph attribute is set in an SHX font, which draws %%c its own way.
+priv fn author_tag_shx(d: DrawingBuilder, block: str, tag: str) -> bool fails { DrawingError } {
+    let doc = read_json(author_saved(d, "blocks", block)?)?
+    let list = cad_field(doc.root(), "attributes")
+    let it = list.elems()
+    while it.next(list) is .Some(item) {
+        if cad_str(item, "tag") == tag { return author_shx(d, cad_str(item, "style"))? }
+    }
+    true
+}
+
+/// Whether a text style's font is SHX, as Standard's is.
+priv fn author_shx(d: DrawingBuilder, style: str) -> bool fails { DrawingError } {
+    if style.is_empty() { return true }
+    let record = d.records.get_view(author_record_key("textStyles", style)) ?? return true
+    cad_str(read_json(record)?.root(), "font").ends_with(".shx")
+}
+
+/// A paragraph's value as it is stored, with every formatting code checked.
+priv fn author_paragraph_value(given: str, shx: bool, rule: str, about: str = "") -> str fails { DrawingError } {
+    // Most paragraphs hold no code, which a look at the bytes tells.
+    let plain = true
+    let bytes: [u8] = given
+    for b in bytes { if b < 32 && b != 10 || b == 92 || b == 123 || b == 125 || b == 37 || b > 126 { plain = false; break } }
+    if plain { return if given.contains("\n") { given.replace("\n", "\\P") } else { given.clone() } }
+    let escaped = false
+    for c in given.chars() {
+        if c == 10 && escaped { fail refusal(rule, "${about}The paragraph code \\\n is not one tsdraft knows. Write \\\\ for a backslash") }
+        escaped = c == 92 && !escaped
+    }
+    let value = given.replace("\n", "\\P")
+    let log = LintLog { diagnostics: [] }
+    let (issue, flags) = lint_para_flags(value, mut log)
+    if !issue.is_empty() { fail refusal(rule, "$about$issue") }
+    if !log.complete { fail refusal(rule, "${about}This paragraph is too long to check") }
+    if shx && flags & 256 != 0 { fail refusal(rule, "$about${RULE_PARAGRAPH[21]}") }
+    value
+}
+
+// A layout is drawn by itself, under a name of its own.
+priv fn author_layout_open(d: DrawingBuilder, name: str) -> RuleName fails { DrawingError } {
+    let problem = author_name_issue("layouts", name)
+    if !problem.is_empty() { fail author_named("layouts", name, "layout", problem) }
+    if !d.space.name.is_empty() {
+        let within = "${if d.space.paper.is_empty() { "block" } else { "layout" }} ${std.json.encode(d.space.name)}"
+        fail author_named("layouts", name, "layout", "a layout belongs to the drawing and cannot be defined inside a block or another layout, and $within is being drawn")
+    }
+    let log = LintLog { diagnostics: [] }
+    rule_name(name, mut log)
 }

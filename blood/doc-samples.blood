@@ -1,0 +1,254 @@
+// Compile every Blood sample in the text that people and agents read, and draw
+// the ones that draw. From blood/, name pages to check those alone:
+//
+//   blood build tsdraft.doc_samples.main --dev -o dist/doc-samples
+//   dist/doc-samples ../docs/leaders.md
+namespace tsdraft
+
+priv const DOC_FOLDERS: [str; 5] = ["..","../docs","../docs/agents","../examples","."]
+priv const DOC_PAGES: [str; 3] = ["../cli/assets/skills/draw/SKILL.md","../plugins/tsdraft/README.md","../plugins/tsdraft/skills/draw/SKILL.md"]
+// History keeps the code of its time.
+priv const DOC_PAST: [str; 2] = ["CHANGELOG.md","COMPILER-NOTES.md"]
+
+priv struct DocSample {
+    page: str
+    // The line of the opening fence.
+    line: u64
+    code: str
+}
+
+priv enum DocKind { Drawing, Edit, Program, Items, Lines }
+
+pub fn doc_pages() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pages: Vec<str> = []
+    for folder in DOC_FOLDERS {
+        for item in std.sys.Fs.list(folder)? {
+            if item.name.ends_with(".md") && !lint_has(DOC_PAST,item.name) { pages.push(std.path.join(folder,item.name)) }
+        }
+    }
+    for page in DOC_PAGES { pages.push(page.clone()) }
+    pages.sort()
+    move pages
+}
+
+/// A page's Blood samples, and the lines of its fences in the language Blood replaced.
+priv fn doc_samples(page: str, text: str) -> (Vec<DocSample>,Vec<u64>) {
+    let found: Vec<DocSample> = []
+    let old: Vec<u64> = []
+    let lines = text.split("\n")
+    let i = 0u64
+    while i < lines.len() {
+        let row = def_trim(lines[i])
+        if !row.starts_with("```") { i += 1; continue }
+        let indent = lines[i].len()-lines[i].trim_start().len()
+        let start = i+1
+        let code: Vec<str> = []
+        i += 1
+        while i < lines.len() && !def_trim(lines[i]).starts_with("```") {
+            let line = lines[i]
+            code.push(if line.len() >= indent { line[indent..line.len()].clone() } else { "" })
+            i += 1
+        }
+        i += 1
+        if row == "```blood" { found.push(DocSample { page:page.clone(),line:start,code:std.text.join(code,"\n") }) }
+        if lint_has(["```ts","```tsx","```js","```mjs","```typescript","```javascript"],row) { old.push(start) }
+    }
+    (move found,move old)
+}
+
+// A name declared at the start of a line.
+priv fn doc_declared(line: str) -> str {
+    let rest = line.clone()
+    for word in ["pub ","priv "] { if rest.starts_with(word) { rest = rest[word.len()..rest.len()].clone() } }
+    for word in ["fn ","const ","struct ","enum "] {
+        if !rest.starts_with(word) { continue }
+        let name = rest[word.len()..rest.len()].clone()
+        let end = 0u64
+        while end < name.len() && doc_letter(name.byte(end)) { end += 1 }
+        // A method belongs to its type, and that is what gets the new name.
+        return name[0..end].clone()
+    }
+    ""
+}
+
+priv fn doc_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+
+priv fn doc_kind(code: str) -> DocKind {
+    let items = false
+    for line in code.split("\n") {
+        if line.starts_with("pub fn drawing(") { return .Drawing }
+        if line.starts_with("pub fn edit(") { return .Edit }
+        if line.starts_with("pub fn run(") { return .Program }
+        if !doc_declared(line).is_empty() { items = true }
+    }
+    if items { .Items } else { .Lines }
+}
+
+// Every sample is in one package, so each one's own names get its number. A
+// sample also sees what the ones before it on its page declare.
+priv fn doc_renamed(samples: [DocSample], number: u64) -> str {
+    let code = samples[number].code
+    let names: Map<str,u64> = Map.new()
+    for i in 0..number+1 {
+        if samples[i].page != samples[number].page { continue }
+        for line in samples[i].code.split("\n") {
+            let name = doc_declared(line)
+            if name.is_empty() || (i < number && lint_has(["drawing","source","edit","run","intent","xrefs","standard"],name)) { continue }
+            names.insert(name,i)
+        }
+    }
+    if names.len() == 0 { return code.clone() }
+    let out = ""
+    let i = 0u64
+    while i < code.len() {
+        if !doc_letter(code.byte(i)) {
+            let start = i
+            while i < code.len() && !doc_letter(code.byte(i)) { i += 1 }
+            out.push(code[start..i])
+            continue
+        }
+        let start = i
+        while i < code.len() && doc_letter(code.byte(i)) { i += 1 }
+        let word = code[start..i].clone()
+        out.push(word)
+        // `name:` is a label and `.name` a field, whatever else has that name.
+        let label = i < code.len() && code.byte(i) == ':'
+        let field = start > 0 && code.byte(start-1) == '.'
+        if !label && !field && names.get_cloned(word) is .Some(owner) { out.push("_$owner") }
+    }
+    move out
+}
+
+priv fn doc_uses(code: str, name: str) -> bool {
+    let at = 0u64
+    while (try code[at..code.len()].find(name)) is .Ok(found) {
+        let start = at+found
+        at = start+name.len()
+        let before = start == 0 || !doc_letter(code.byte(start-1)) && code.byte(start-1) != '.' && code.byte(start-1) != '"'
+        let after = at >= code.len() || !doc_letter(code.byte(at)) && code.byte(at) != ':'
+        if before && after { return true }
+    }
+    false
+}
+
+// The file for one sample, with its code from the second line on, and the lines
+// of the program that draw it.
+priv fn doc_file(samples: [DocSample], number: u64) -> (str,str) {
+    let sample = samples[number]
+    let code = doc_renamed(samples,number)
+    let place = "${sample.page}:${sample.line}"
+    let head = "namespace tsdraft"
+    match doc_kind(sample.code) {
+        .Drawing => ("$head\n$code","drew(\"$place\", try { tsdraft.drawing_$number()?.into_model()?.lint() })\n"),
+        .Edit | .Program | .Items => ("$head\n$code",""),
+        .Lines => {
+            let name = "sample_$number"
+            let needs = doc_given(sample.page,sample.code)
+            if doc_uses(code,"e") {
+                return ("$head; pub fn $name(mut e: EditBuilder, read: ReadDrawing, xrefs: ReadReferences) fails { DrawingError } { ${needs.before}\n$code\n}","")
+            }
+            if doc_uses(code,"read") || doc_uses(code,"xrefs") {
+                return ("$head; pub fn $name(read: ReadDrawing, xrefs: ReadReferences) fails { DrawingError } { ${needs.before}\n$code\n}","")
+            }
+            if needs.alone || code.contains("let d = ") {
+                return ("$head; pub fn $name() fails { DrawingError } { ${needs.before}\n$code\n}","ran(\"$place\", try { tsdraft.$name()? })\n")
+            }
+            let open = if doc_uses(code,"sheet") && !code.contains("sheet =>") { "d.layout(\"SAMPLE\"${needs.paper}) { d, sheet =>" } else { "" }
+            let close = if open.is_empty() { "" } else { "}" }
+            ("$head; pub fn $name(mut d: DrawingBuilder) fails { DrawingError } { ${needs.before} $open\n$code\n$close }",
+                "drew(\"$place\", try { let d = ${needs.start}; tsdraft.$name(mut d)?; d.into_model()?.lint() })\n")
+        }
+    }
+}
+
+priv fn doc_entry(calls: str) -> str {
+    """
+    namespace tsdraft_run
+
+    // A sample may leave a warning. An error is a fault in the page.
+    fn drew(place: str, made: Result<tsdraft.LintResult, tsdraft.DrawingError>) needs { std.sys.Stdio } {
+        match made {
+            .Err(problem) => { std.sys.Stdio.write_out("$$place: $${problem.message}\\n") ?? () },
+            .Ok(found) => {
+                for item in found.diagnostics {
+                    if item.severity == "error" { std.sys.Stdio.write_out("$$place: $${item.message}\\n") ?? () }
+                }
+            }
+        }
+    }
+
+    fn ran(place: str, made: Result<(), tsdraft.DrawingError>) needs { std.sys.Stdio } {
+        if made is .Err(problem) { std.sys.Stdio.write_out("$$place: $${problem.message}\\n") ?? () }
+    }
+
+    pub fn main() -> u8 {
+        provide { std.sys.SystemStdio } {
+    $calls
+        }
+        0
+    }
+    """
+}
+
+// "drawing/s3.blood:7:2" is line 7 of a file whose second line follows the fence.
+priv fn doc_places(text: str, samples: [DocSample]) -> str {
+    let parts = text.split("drawing/s")
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let part = parts[i]
+        let dot = part.find(".blood") ?? 0
+        let number = std.num.parse_u64(part[0..dot]) ?? samples.len()
+        if number >= samples.len() { out.push("drawing/s$part"); continue }
+        let sample = samples[number]
+        let rest = part[dot+6..part.len()].clone()
+        out.push(sample.page)
+        let end = 1u64
+        while end < rest.len() && rest.byte(end) >= '0' && rest.byte(end) <= '9' { end += 1 }
+        if end > 1 && rest.byte(0) == ':' {
+            out.push(":${sample.line+(std.num.parse_u64(rest[1..end]) ?? 1)-1}")
+            rest = rest[end..rest.len()].clone()
+        }
+        out.push(rest)
+    }
+    move out
+}
+
+/// What is wrong with the samples of these pages, and how many there are.
+pub fn doc_check(pages: [str], work: str) -> (Vec<str>,u64)
+    needs { std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio,std.os.Libc } fails { DrawingError,std.sys.IoError } {
+    let samples: Vec<DocSample> = []
+    let faults: Vec<str> = []
+    for page in pages {
+        let (found,old) = doc_samples(page,blood_text(page)?)
+        for sample in found { samples.push(sample.clone()) }
+        for line in old { faults.push("$page:$line: write this sample in Blood") }
+    }
+    if samples.is_empty() { return (move faults,0) }
+    let sources: Vec<BloodSource> = []
+    let calls = ""
+    for i in 0..samples.len() {
+        let (text,call) = doc_file(samples,i)
+        sources.push(BloodSource { path:"",text:move text,shift:0,space:"tsdraft" })
+        calls.push(call)
+    }
+    std.sys.Fs.make_dir_all(work)?
+    let library = std.sys.Fs.resolve(".")?
+    blood_install(library,work,blood_library_mark(library)?)?
+    blood_stage(work,sources,doc_entry(calls))?
+    let exe = std.path.join(work,"samples")
+    let input = MctInput {}
+    let reply = blood_compile(blood_compiler()?,work,exe,false,mut input)?
+    if !reply.ok {
+        for text in blood_diagnostics(reply.text) { faults.push(doc_places(text,samples)) }
+        return (move faults,samples.len())
+    }
+    let cmd = std.sys.command(exe)
+    cmd.timeout_ns = 60000000000
+    // One program draws them all. A trap ends it, and the last lines say where.
+    let said = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output, .. } => { faults.push("The samples stopped: ${std.text.from_utf8_lossy(output.stderr)}"); output }
+        _ => ?
+    }
+    for line in std.text.from_utf8_lossy(said.stdout).split("\n") { if !line.is_empty() { faults.push(line.clone()) } }
+    (move faults,samples.len())
+}

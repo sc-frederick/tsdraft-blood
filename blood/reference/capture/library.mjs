@@ -19,7 +19,12 @@ async function record(file) {
   if (given && existsSync(out)) return;
   await promisify(execFile)(
     process.execPath,
-    ["--max-old-space-size=3000", "--import", "./blood/reference/library-tests/record.mjs", `test/${file}.test.ts`],
+    [
+      "--max-old-space-size=3000",
+      "--import",
+      "./blood/reference/library-tests/record.mjs",
+      `test/${file}.test.ts`,
+    ],
     { cwd: root, env: { ...process.env, TSDRAFT_RECORD: out }, maxBuffer: 1 << 28 },
   ).catch((error) => {
     // A test that looks at its own place in the file fails here. What it asked is recorded.

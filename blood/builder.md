@@ -1,960 +1,833 @@
-## createDrawing(options?)
+## create_drawing()
 
-Starts a drawing. With `standard`, the drawing is drawn to it: see `DrawingOptions.standard`.
+Starts a drawing without a standard.
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `units` | allowed | allowed | Defaults to `"in"`. `"cm"`, `"ft"`, `"in"`, `"m"`, `"mm"` |
-| `dxf` | allowed | allowed | The DXF version to check the drawing against and export. Defaults to `"R2018"`, which a drawing drawn to a standard is. `"R12"`, `"R2018"` **With a standard** The DXF version to check the drawing against and export. Defaults to `"R2018"`, which a drawing drawn to a standard is. |
-| `linetypes` | allowed | — | Define these linetypes in order. Pass a literal list to let the compiler check their names on layers and entities. R2018 without a standard only. |
-| `linetypeScale` | allowed | — | The global linetype scale, which multiplies every linetype's pattern. Defaults to 1. Under a standard it is the standard's, and may not be given. |
-| `recordCalls` | allowed | allowed | Whether to record the call that draws each entity, so that a `lint` diagnostic names it in `call`. It more than doubles the time the builder takes. Defaults to `false`, or to `true` when `globalThis.TSDRAFT_RECORD_CALLS` is `true`, which a tool that runs drawing files sets before it runs them. |
-| `pointStyle` | allowed | allowed | What figure every point plots as, and how big. Defaults to a dot. R2018 only. |
-| `standard` | — | allowed | The standard the drawing is drawn to, which `defineStandard` returns. `layer()` then names a layer of the standard, which gives its color, linetype, lineweight and plot flag, an entity's `pen` names a pen of it, and the linetype scale is the standard's. |
-| `discipline` | — | allowed | The drawing's discipline, a discipline of the standard: a model drawing's, or a sheet's, under `sheetFiles` `"sheet-per-file"`. An entry of the standard with `byDiscipline` takes that discipline's fields. |
-| `fields` | — | allowed | The values the drawing's sheets share in their title blocks, by what a field fills, such as `project`, and by its tag for a field that fills none of them. `titleBlock()` gives a sheet's own, which take their place. Under `sheetFiles` `"one-drawing"` a sheet's number is its layout's name, and `fields` gives none. |
+| Option | Meaning |
+| --- | --- |
+| `units` | `"in"`, the default, `"ft"`, `"mm"`, `"cm"` or `"m"`. |
+| `dxf` | The DXF version it is checked against and written as: `"R2018"`, the default, or `"R12"`. |
+| `linetype_scale` | Multiplies every linetype's pattern. Defaults to 1.0. |
+| `point_style` | The figure every point plots as. Defaults to a dot. With it come `point_circle` and `point_square`, true to draw either around the figure, and its size as `point_size` in drawing units or `point_percent` of the screen. R2018 only. |
 
-## d.linetype(linetype)
+## ModelStandard.drawing()
 
-Defines a linetype, or updates the one of the same name. `dashed` and
-`DASHED` are the same linetype, as in CAD, and keep the first spelling.
-tsdraft exports the linetypes plans use, such as `DASHED` and `HIDDEN`.
-Chain this call or keep its return value to use the name in a literal.
-A drawing drawn to a standard defines none: its linetypes are the standard's.
+Starts a drawing to a standard, which gives its layers, pens, styles, scales and sheets.
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `name` | required | — | `string` |
-| `description` | allowed | — | Shown beside the name in CAD's linetype lists. Defaults to `""`. |
-| `pattern` | required | — | A dash is a positive length, a gap a negative one, and a dot 0. Empty for a solid line. |
-| `marks` | allowed | — | Texts and shapes the pattern draws, each at the end of a length of it, in order: see `Linetype.marks`. A text's style is one of the drawing's. |
+```blood
+pub fn drawing() -> DrawingBuilder fails { DrawingError } {
+    let standard = ModelStandard.named("tsdraft/standard.json")?
+    let d = standard.drawing(units: "ft", fields: [("project", "OAK STREET")])
+    let plan = d.view("plan", scale: "1in-10ft")
+    d.on("C-PROP") { d => d.rect((0.0, 0.0), 100.0, 140.0) }
+    d.layout("C-101") { d, _ =>
+        d.on("G-ANNO-NPLT") { d => d.viewport((2.0, 2.0), 20.0, 18.0, center: (50.0, 70.0), view: plan) }
+        d.title_block(title: "SITE PLAN")
+    }
+    d
+}
+```
+
+`ModelStandard.define(json)?` takes a standard of your own as JSON.
+
+| Option | Meaning |
+| --- | --- |
+| `units` | As `create_drawing` takes it. |
+| `discipline` | The discipline of a model drawing, or of a sheet under `sheetFiles` `"sheet-per-file"`. An entry of the standard with `byDiscipline` takes that discipline's fields. |
+| `fields` | What the drawing's sheets share in their title blocks, as `(name, value)`: what a field fills, such as `project`, or its tag. `title_block()` gives a sheet's own. Under `sheetFiles` `"one-drawing"` a sheet's number is its layout's name, and `fields` gives none. |
+| `point_style` | With `point_circle`, `point_square`, `point_size` and `point_percent`, as `create_drawing` takes them. |
+
+## Options of every entity
+
+`line`, `polyline`, `rect`, `cloud`, `donut`, `circle`, `arc`, `ellipse`, `spline`, `control_spline`, `point`,
+`text`, `paragraph`, `hatch`, `wipeout`, `image` and `underlay` take these after their own.
+Dimensions, leaders and inserts take `id`, `color`, `rgb`, `transparency` and `view`.
+
+| Option | Meaning |
+| --- | --- |
+| `id` | A name that stays the same when the code around it changes: 1 to 64 letters, digits, `.`, `-` and `_`. No two entities share one, whatever its case. |
+| `color` | 1 to 255 in CAD's color index, or `BY_BLOCK`. Defaults to `BY_LAYER`. R2018 only. |
+| `rgb` | A true color in its place, such as `(128, 0, 0)`. R2018 only. |
+| `transparency` | A percent from 0 to 90, or `BY_BLOCK`. Defaults to `BY_LAYER`. R2018 only. |
+| `linetype` | A linetype's name, such as `"DASHED"`. Defaults to `"ByLayer"`. R2018 only. |
+| `lineweight` | In millimeters, `LINEWEIGHT_DEFAULT` or `LINEWEIGHT_BY_BLOCK`. Defaults to the layer's. Without a standard, R2018 only. |
+| `pen` | With a standard, a pen of it in place of a lineweight. |
+| `linetype_scale` | Multiplies its linetype's pattern. Defaults to 1.0. R2018 only. |
+| `view` | With a standard, the view it belongs to, which `view()` returns. Leave it out for geometry that views share. It scales no linework. |
+
+## d.linetype(name, pattern)
+
+Defines a linetype. In `pattern` a dash is a positive length, a gap a negative one and a dot 0.
+An empty list is a solid line. `dashed` and `DASHED` are one linetype, as in CAD, and
+keep the first spelling. `"DASHED"`, `"HIDDEN"`, `"CENTER"`, `"PHANTOM"`, `"DOT"` and `"DASHDOT"` need no
+definition. A drawing to a standard defines none.
+
+```blood
+d.linetype("FENCE", [0.5, -0.25, 0.0, -0.25], description: "Fence line")
+d.linetype("GAS", [0.5, -0.2], marks: [linetype_text("GAS", after: 1.0, height: 0.1, offset: (-0.1, -0.05))])
+```
+
+| Option | Meaning |
+| --- | --- |
+| `description` | Shown beside the name in CAD. |
+| `marks` | Texts and shapes in the pattern, from `linetype_text(text, after:, height:)` and `linetype_shape(file, after:, scale:)`. Each follows the length of the pattern at index `after`, from 0. |
 
 ## d.patterns(file)
 
-Adds hatch patterns, which a hatch names in its `pattern`: the text of a pattern file, which
-`parsePatterns` reads, or definitions. tsdraft has no patterns of its own, so pass the firm's
-file. A pattern of a name the drawing has replaces it and keeps the first spelling, as
-`linetype()` does, and of two of one name in one call the first is added, as CAD programs read
-a pattern file. Nothing is added when one is refused. A hatch is checked against its pattern
-when it is drawn; one a later pattern of its name makes too dense is left to `lint`.
+Adds the hatch patterns in the text of a pattern file. tsdraft has none of its own, so paste the
+firm's in a `const`. A pattern replaces one of the same name. Nothing is added when one is refused.
 
-```ts
-d.patterns(readFileSync("firm.pat", "utf8"));
-d.hatch(slab, { pattern: { name: "AR-CONC", scale: 0.5 } });
+```blood
+d.patterns("*CONC, Concrete\n45, 0,0, 0,0.25\n")
+d.hatch([(0.0, 0.0), (8.0, 0.0), (8.0, 2.0)], pattern: "CONC", scale: 0.5)
 ```
 
-## d.textStyle(style)
+## d.pattern(name, lines)
 
-Defines a text style, or updates the one of the same name. `notes` and `NOTES` are the
-same style, and keep the first spelling. `Standard` is in every drawing, with the font
-`txt.shx`. A drawing drawn to a standard defines none: its texts' styles are its roles'.
+Adds one hatch pattern from its lines.
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `name` | required | — | `string` |
-| `font` | required | — | One of `FONTS`: an SHX font by its file name, a TrueType font by its typeface. |
-| `widthFactor` | allowed | — | How wide each character is drawn, as a share of the font's own width, from 0.01 to 100. Defaults to 1. |
-| `obliqueAngle` | allowed | — | The slant of each character, in degrees to the right, from -85 to 85. Defaults to 0. |
-
-## d.layer(name, options?, draw?)
-
-Defines or updates a layer. With `draw`, entities drawn inside it go on this layer, as
-`layer(name, draw)` or `layer(name, options, draw)`.
-`wall` and `WALL` are the same layer, as in CAD, and keep the first spelling.
-Options left out keep the values the layer has.
-
-Drawn to a standard, `name` is a layer of the standard, which gives its color, linetype,
-lineweight and plot flag, and `options` sets only its states: `off`, `frozen` and `locked`.
-
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `color` | allowed | — | A number from 1 to 255 in the color index CAD programs share. |
-| `linetype` | allowed | — | Defaults to `"Continuous"`. It cannot be ByLayer or ByBlock. A name, as `LinetypeChoice` takes one, or a definition. R2018 only. |
-| `lineweight` | allowed | — | In millimetres, or `"Default"`, which is 0.25 mm. Defaults to `"Default"`. R2018 only. |
-| `off` | allowed | allowed | Hides the layer. R2018 only. **With a standard** Hides the layer. |
-| `frozen` | allowed | allowed | Hides the layer and leaves it out of regeneration. Layer "0" cannot be frozen. R2018 only. **With a standard** Hides the layer and leaves it out of regeneration. |
-| `locked` | allowed | allowed | Keeps the layer's entities from being edited in CAD. R2018 only. **With a standard** Keeps the layer's entities from being edited in CAD. |
-| `plot` | allowed | — | Whether the layer plots. Defaults to `true`. R2018 only. |
-
-## d.view(id, options)
-
-Declares a view: a scale of the standard, by its id, under an id of the drawing's, which
-`view()` takes. Any number of viewports can show it at its scale's ratio, and annotation
-in model space names the view it is read in. `view.paper(length)` is a length on paper in
-drawing units at the view's ratio.
-
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `scale` | — | required | A scale of the drawing's standard, by its id, such as `"1in-10ft"`. |
-
-## d.line(from, to, options?)
-
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `id` | allowed | allowed | A name for the entity that no other entity of the drawing has: 1 to 64 letters A to Z or a to z, digits, `.`, `-` and `_`. Diagnostics and `toSVG` carry it. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `linetype` | allowed | — | A linetype as `LinetypeChoice` takes one: `"Continuous"`, `"ByBlock"`, `"ByLayer"`, one of the library's by name, or a definition. R2018 only. Under a standard, a linetype of the standard by name, which the drawing then has. |
-| `lineweight` | allowed | allowed | In millimetres, or `"ByLayer"`, `"ByBlock"` or `"Default"`. R2018 only. Under a standard, `"ByLayer"` or `"ByBlock"`, and a pen gives a lineweight. |
-| `linetypeScale` | allowed | allowed | Its own linetype scale, a positive number. Defaults to 1. R2018 only. |
-| `pen` | — | allowed | A pen of the drawing's standard, whose lineweight the entity takes. |
-| `view` | — | allowed | The model view this linework belongs to, as returned by `view()`. Leave it out for geometry shared across views. It does not scale the linework. |
-
-## d.polyline(points, closed?, options?)
-
-A polyline through `points`, and back to the first when `closed`. `bulges` makes a side an
-arc, `width` or `widths` draws the sides wide, and `radius` rounds every corner with an arc,
-as a bar's hook is bent: `d.polyline(hook, false, { radius: bend, width: bar })`.
-
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `bulges` | allowed | allowed | The bulge of each side, one for each: 0 for a straight side, and for an arc the tangent of a quarter of the angle it turns through, greater than 0 when it turns counterclockwise. `bulgeThrough` gives the bulge of the arc through a third point. R2018 only. |
-| `widths` | allowed | allowed | The width of each side at its start and at its end, one pair for each side. R2018 only. |
-| `linetypeGeneration` | allowed | allowed | Runs the linetype's pattern on past each vertex: see `Polyline.linetypeGeneration`. R2018 only. |
-| `radius` | allowed | allowed | Rounds every corner with an arc of this radius, tangent to both sides, as a bar's bend or a duct's turn is drawn. The polyline then holds the arcs' ends in place of its corners. With `width` only, not `bulges` or `widths`. R2018 only. |
-| `id` | allowed | allowed | A name for the entity that no other entity of the drawing has: 1 to 64 letters A to Z or a to z, digits, `.`, `-` and `_`. Diagnostics and `toSVG` carry it. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `linetype` | allowed | — | A linetype as `LinetypeChoice` takes one: `"Continuous"`, `"ByBlock"`, `"ByLayer"`, one of the library's by name, or a definition. R2018 only. Under a standard, a linetype of the standard by name, which the drawing then has. |
-| `lineweight` | allowed | allowed | In millimetres, or `"ByLayer"`, `"ByBlock"` or `"Default"`. R2018 only. Under a standard, `"ByLayer"` or `"ByBlock"`, and a pen gives a lineweight. |
-| `linetypeScale` | allowed | allowed | Its own linetype scale, a positive number. Defaults to 1. R2018 only. |
-| `width` | allowed | allowed | `number` |
-| `pen` | — | allowed | A pen of the drawing's standard, whose lineweight the entity takes. |
-| `view` | — | allowed | The model view this linework belongs to, as returned by `view()`. Leave it out for geometry shared across views. It does not scale the linework. |
-
-## d.rect(corner, width, height, options?)
-
-A closed rectangle from its lower-left corner, `width` along X and `height` along Y. `radius`
-rounds its corners.
-
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `radius` | allowed | allowed | Quarter circles up to half the shorter side. A radius of 0 leaves square corners. R2018 only. |
-| `id` | allowed | allowed | A name for the entity that no other entity of the drawing has: 1 to 64 letters A to Z or a to z, digits, `.`, `-` and `_`. Diagnostics and `toSVG` carry it. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `linetype` | allowed | — | A linetype as `LinetypeChoice` takes one: `"Continuous"`, `"ByBlock"`, `"ByLayer"`, one of the library's by name, or a definition. R2018 only. Under a standard, a linetype of the standard by name, which the drawing then has. |
-| `lineweight` | allowed | allowed | In millimetres, or `"ByLayer"`, `"ByBlock"` or `"Default"`. R2018 only. Under a standard, `"ByLayer"` or `"ByBlock"`, and a pen gives a lineweight. |
-| `linetypeScale` | allowed | allowed | Its own linetype scale, a positive number. Defaults to 1. R2018 only. |
-| `pen` | — | allowed | A pen of the drawing's standard, whose lineweight the entity takes. |
-| `view` | — | allowed | The model view this linework belongs to, as returned by `view()`. Leave it out for geometry shared across views. It does not scale the linework. |
-
-## d.cloud(outline, options)
-
-A revision cloud along a closed outline: the corners of a rectangle, or an outline drawn
-around what changed. It is one closed polyline of arcs from point to point along each side,
-each bulging out of the outline, so the cloud crosses nothing inside it. `arc` is about how
-far apart each arc's ends are, and `width` draws it wide. An arc that would reach across the
-outline, in a notch narrower than it bulges, is refused. R2018 only.
-
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `arc` | required | required | About how far apart the ends of each arc are, in drawing units: each side of the outline holds the whole number of arcs nearest its length over this, and at least one. |
-| `id` | allowed | allowed | A name for the entity that no other entity of the drawing has: 1 to 64 letters A to Z or a to z, digits, `.`, `-` and `_`. Diagnostics and `toSVG` carry it. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `linetype` | allowed | — | A linetype as `LinetypeChoice` takes one: `"Continuous"`, `"ByBlock"`, `"ByLayer"`, one of the library's by name, or a definition. R2018 only. Under a standard, a linetype of the standard by name, which the drawing then has. |
-| `lineweight` | allowed | allowed | In millimetres, or `"ByLayer"`, `"ByBlock"` or `"Default"`. R2018 only. Under a standard, `"ByLayer"` or `"ByBlock"`, and a pen gives a lineweight. |
-| `linetypeScale` | allowed | allowed | Its own linetype scale, a positive number. Defaults to 1. R2018 only. |
-| `width` | allowed | allowed | `number` |
-| `pen` | — | allowed | A pen of the drawing's standard, whose lineweight the entity takes. |
-| `view` | — | allowed | The model view this linework belongs to, as returned by `view()`. Leave it out for geometry shared across views. It does not scale the linework. |
-
-## d.donut(center, outside, options?)
-
-A donut: a filled ring `outside` across about `center`, with a hole `inside` across, which
-defaults to 0 for a filled dot, such as a bar cut in a section. It is one closed polyline of
-two half circles, as wide as the ring. R2018 only.
-
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `inside` | allowed | allowed | The diameter of its hole, less than the outside diameter. Defaults to 0: a filled dot. |
-| `id` | allowed | allowed | A name for the entity that no other entity of the drawing has: 1 to 64 letters A to Z or a to z, digits, `.`, `-` and `_`. Diagnostics and `toSVG` carry it. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `linetype` | allowed | — | A linetype as `LinetypeChoice` takes one: `"Continuous"`, `"ByBlock"`, `"ByLayer"`, one of the library's by name, or a definition. R2018 only. Under a standard, a linetype of the standard by name, which the drawing then has. |
-| `lineweight` | allowed | allowed | In millimetres, or `"ByLayer"`, `"ByBlock"` or `"Default"`. R2018 only. Under a standard, `"ByLayer"` or `"ByBlock"`, and a pen gives a lineweight. |
-| `linetypeScale` | allowed | allowed | Its own linetype scale, a positive number. Defaults to 1. R2018 only. |
-| `pen` | — | allowed | A pen of the drawing's standard, whose lineweight the entity takes. |
-| `view` | — | allowed | The model view this linework belongs to, as returned by `view()`. Leave it out for geometry shared across views. It does not scale the linework. |
-
-## d.hatch(boundary, options?)
-
-A hatch, filled solid in the current layer's color: one outline's points, or a list of loops.
-The area inside an odd number of loops is filled, so a loop inside another is a hole and one
-inside a hole fills again, whichever way each runs. A loop's `bulges` make its sides arcs, as
-a polyline's do. R2018 only.
-
-With `pattern`, it draws a pattern's lines in its pen instead: a pattern `patterns()` added,
-by its name, or lines of its own `spacing` apart, crossed by as many square to them when
-`crossed`. A pattern that would draw more than 1,000,000 lines across the loops is refused.
-
-```ts
-d.hatch([
-  { points: [[0, 0], [8, 0], [8, 0.5], [0, 0.5]] },
-  { points: [[3, 0], [3.5, 0], [3.5, 0.5]] },
-]);
-d.patterns(readFileSync("firm.pat", "utf8"));
-d.hatch([[0, 1], [8, 1], [8, 3], [0, 3]], {
-  pattern: { name: "AR-CONC", scale: 0.25, angle: 45, origin: [0, 1] },
-});
-d.hatch([[10, 1], [12, 1], [12, 3], [10, 3]], { pattern: { spacing: 0.125, crossed: true } });
+```blood
+d.pattern("BRICK", [pattern_line(0.0, (0.0, 2.25)), pattern_line(90.0, (2.25, 4.0), dashes: [2.25, -2.25])])
 ```
 
-With `gradient`, it is filled from one color to another: two colors, or one color and its
-tint, `linear` across the loops or in one of the other kinds, turned by `angle`.
+| Option | Meaning |
+| --- | --- |
+| `description` | Shown beside the name in CAD. |
 
-```ts
-d.hatch([[0, 4], [8, 4], [8, 6], [0, 6]], {
-  gradient: { name: "linear", angle: 90, colors: [[30, 120, 200], [255, 255, 255]] },
-});
+`pattern_line(angle, offset)` is a family of lines, each `offset` from the last, along and across it. Its options are
+`base`, a point the first passes through, and `dashes`, as a linetype's pattern.
+
+## d.text_style(name, font)
+
+Defines a text style. `font` is an SHX font by its file name, such as `"romans.shx"`, or a TrueType font by
+its typeface, such as `"Arial"`. `"Standard"` is in every drawing, with `txt.shx`. A drawing
+to a standard defines none: its texts name roles.
+
+| Option | Meaning |
+| --- | --- |
+| `width_factor` | How wide a character is drawn, as a share of the font's own, from 0.01 to 100.0. Defaults to 1.0. |
+| `oblique_angle` | The slant of a character in degrees to the right, from -85.0 to 85.0. Defaults to 0.0. |
+
+## d.layer(name)
+
+Defines a layer, or changes one. Options left out keep the values the layer has. `wall` and `WALL` are
+one layer, as in CAD, and keep the first spelling. To a standard, `name` is a layer of the
+standard, and only `off`, `frozen` and `locked` can be given.
+
+| Option | Meaning |
+| --- | --- |
+| `color` | 1 to 255 in CAD's color index. |
+| `linetype` | Defaults to `"Continuous"`. R2018 only. |
+| `lineweight` | In millimeters. Defaults to `LINEWEIGHT_DEFAULT`, which is 0.25 mm. R2018 only. |
+| `off` | Hides the layer. R2018 only. |
+| `frozen` | Hides it and leaves it out of regeneration. Layer `0` can't be. R2018 only. |
+| `locked` | Keeps its entities from being edited in CAD. R2018 only. |
+| `plot` | False for a layer that doesn't plot. R2018 only. |
+| `reset` | True to give the options left out their defaults, in place of the values the layer has. |
+
+## d.on(name) { d => ... }
+
+Draws on a layer and goes back to the one before. It defines a layer the drawing doesn't have, and takes
+the options of `layer()`.
+
+```blood
+d.on("A-WALL", color: 1, lineweight: 0.5) { d =>
+    d.line((0.0, 0.0), (12.0, 0.0))
+    d.on("A-DOOR", color: 3) { d => d.line((2.0, 0.0), (5.0, 0.0)) }
+}
 ```
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `id` | allowed | allowed | A name for the entity that no other entity of the drawing has: 1 to 64 letters A to Z or a to z, digits, `.`, `-` and `_`. Diagnostics and `toSVG` carry it. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `linetype` | allowed | — | A linetype as `LinetypeChoice` takes one: `"Continuous"`, `"ByBlock"`, `"ByLayer"`, one of the library's by name, or a definition. R2018 only. Under a standard, a linetype of the standard by name, which the drawing then has. |
-| `lineweight` | allowed | allowed | In millimetres, or `"ByLayer"`, `"ByBlock"` or `"Default"`. R2018 only. Under a standard, `"ByLayer"` or `"ByBlock"`, and a pen gives a lineweight. |
-| `linetypeScale` | allowed | allowed | Its own linetype scale, a positive number. Defaults to 1. R2018 only. |
-| `pattern` | allowed | allowed | The lines it is drawn with in its pen: a pattern that `patterns()` added, by its name, with its `scale`, `angle` and `origin`, or lines of its own, `spacing` apart. Solid when left out. |
-| `gradient` | allowed | allowed | Its gradient: two colors, or one color and its tint, never with a pattern. Each color is `[red, green, blue]`, each a whole number from 0 to 255. |
-| `pen` | — | allowed | A pen of the drawing's standard, whose lineweight the entity takes. |
-| `view` | — | allowed | The model view this linework belongs to, as returned by `view()`. Leave it out for geometry shared across views. It does not scale the linework. |
+## d.use_layer(name)
 
-## d.wipeout(points, options?)
+Draws on a layer from here on. It takes the options of `layer()`.
 
-A wipeout: a polygon filled with the paper's color, which hides what is drawn before it, such
-as the lines behind a note. Its frame shows as `Drawing.wipeoutFrame` says. R2018 only.
+## d.view(id)
 
-```ts
-d.wipeout([[2, 2], [5, 2], [5, 3], [2, 3]]);
+Declares a view of the model at a scale of the standard, and returns it. Viewports show it, and annotation in
+model space names it so that it plots at its size. `plan.paper(0.125)` is that length on paper in drawing
+units, and `d.scale_label(plan)` is its scale as a title writes it. With a standard only.
+
+| Option | Meaning |
+| --- | --- |
+| `scale` | **Required.** A scale of the standard by its id, such as `"1in-10ft"`. |
+
+## d.scale_label(view)
+
+The scale of a view as its standard writes it, such as `1" = 10'-0"`.
+
+## d.text_role(role)
+
+A text role of the standard, to lay text out by: `role.height`, `role.length("TEXT")` on paper, and
+`role.baselines(text, width)`.
+
+## d.line(from, to)
+
+A line between two points. It also takes the [options of every entity](#options-of-every-entity).
+
+## d.polyline(points)
+
+Straight and curved sides through the points. Also takes the options of every entity.
+
+```blood
+d.polyline([(0.0, 0.0), (6.0, 0.0), (6.0, 4.0)], radius: 1.5, width: 0.625)
+d.polyline([(0.0, 8.0), (4.0, 8.0), (4.0, 10.0)], closed: true, bulges: [0.0, 1.0, 0.0])
 ```
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `id` | allowed | allowed | A name for the entity that no other entity of the drawing has: 1 to 64 letters A to Z or a to z, digits, `.`, `-` and `_`. Diagnostics and `toSVG` carry it. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `linetype` | allowed | — | A linetype as `LinetypeChoice` takes one: `"Continuous"`, `"ByBlock"`, `"ByLayer"`, one of the library's by name, or a definition. R2018 only. Under a standard, a linetype of the standard by name, which the drawing then has. |
-| `lineweight` | allowed | allowed | In millimetres, or `"ByLayer"`, `"ByBlock"` or `"Default"`. R2018 only. Under a standard, `"ByLayer"` or `"ByBlock"`, and a pen gives a lineweight. |
-| `linetypeScale` | allowed | allowed | Its own linetype scale, a positive number. Defaults to 1. R2018 only. |
-| `pen` | — | allowed | A pen of the drawing's standard, whose lineweight the entity takes. |
-| `view` | — | allowed | The model view this linework belongs to, as returned by `view()`. Leave it out for geometry shared across views. It does not scale the linework. |
+| Option | Meaning |
+| --- | --- |
+| `closed` | True to run back to the first point. |
+| `bulges` | One for each side: 0.0 for a straight one, and for an arc the tangent of a quarter of the angle it turns through, above 0 when counterclockwise. `bulge_through(from, through, to)?` gives the bulge of the arc through a third point. R2018 only. |
+| `width` | How wide every side is drawn. |
+| `widths` | A `(start, end)` width for each side. R2018 only. |
+| `radius` | Rounds every corner with an arc, as a bar's bend is drawn. With `width`, and not `bulges` or `widths`. R2018 only. |
+| `linetype_generation` | True to run the linetype's pattern on past each vertex. R2018 only. |
 
-## d.image(path, at, options)
+## d.rect(corner, across, up)
 
-A raster image: the PNG or JPEG file at `path`, from the folder of this drawing's file, with
-its lower-left corner at `at`, `width` drawing units wide. `pixels` are the file's own, which
-`rasterSize` reads, and its height defaults to the width times the file's height over its
-width. `clip` hides what lies outside two corners of a rectangle along its sides or a
-polygon, in the drawing's coordinates. R2018 only.
+A closed rectangle from its lower left corner. Also takes the options of every entity.
 
-```ts
-d.image("aerial.png", [0, 0], { pixels: [4000, 3000], width: 400 });
+| Option | Meaning |
+| --- | --- |
+| `radius` | Rounds the corners, up to half the shorter side. R2018 only. |
+| `width` | How wide its sides are drawn. |
+| `linetype_generation` | As `polyline` takes it. |
+
+## d.cloud(outline)
+
+A revision cloud along a closed outline. It is one polyline of arcs that bulge out, so it crosses nothing
+inside. An arc that would reach across a narrow notch is refused. Also takes the options of
+every entity. R2018 only.
+
+| Option | Meaning |
+| --- | --- |
+| `arc` | **Required.** About how far apart the ends of an arc are. A side holds the whole number of arcs nearest its length over this, and at least one. |
+| `width` | How wide it is drawn. |
+| `linetype_generation` | As `polyline` takes it. |
+
+## d.donut(center, outside)
+
+A filled ring `outside` across. Also takes the options of every entity. R2018 only.
+
+| Option | Meaning |
+| --- | --- |
+| `inside` | The diameter of its hole. Defaults to 0.0, a filled dot. |
+
+## d.circle(center, radius)
+
+A circle. It takes the options of every entity.
+
+## d.arc(center, radius, start_angle, end_angle)
+
+An arc counterclockwise from `start_angle` to `end_angle`, in degrees. It takes the options of every
+entity. An arc within 0.000001 degrees of a full turn is refused: draw a circle.
+
+## d.ellipse(center, major_axis, ratio)
+
+An ellipse. `major_axis` runs from the center to one end of the longer axis, and `ratio` is the shorter over
+the longer, above 0.0 and at most 1.0. Also takes the options of every entity. R2018 only.
+
+```blood
+d.ellipse((10.0, 5.0), (4.0, 0.0), 0.5)
+d.ellipse((10.0, 5.0), (0.0, 3.0), 0.6, start_parameter: 0.0, end_parameter: 180.0)
 ```
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `pixels` | required | required | The file's width and height in pixels, which `rasterSize` reads from its bytes. |
-| `width` | required | required | How wide the image is along its bottom edge, in drawing units. |
-| `height` | allowed | allowed | How high it is. Defaults to the width times the file's height over its width. |
-| `rotation` | allowed | allowed | Degrees counterclockwise. Defaults to 0. |
-| `clip` | allowed | allowed | The outline that clips it, in the drawing's coordinates: two opposite corners of a rectangle along its sides, or the points of a polygon, three or more. |
-| `invertClip` | allowed | allowed | True to show the image outside its clip and hide what the clip holds. |
-| `transparent` | allowed | allowed | True to show what is behind the transparent pixels of a PNG. |
-| `id` | allowed | allowed | A name for the entity that no other entity of the drawing has: 1 to 64 letters A to Z or a to z, digits, `.`, `-` and `_`. Diagnostics and `toSVG` carry it. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `linetype` | allowed | — | A linetype as `LinetypeChoice` takes one: `"Continuous"`, `"ByBlock"`, `"ByLayer"`, one of the library's by name, or a definition. R2018 only. Under a standard, a linetype of the standard by name, which the drawing then has. |
-| `lineweight` | allowed | allowed | In millimetres, or `"ByLayer"`, `"ByBlock"` or `"Default"`. R2018 only. Under a standard, `"ByLayer"` or `"ByBlock"`, and a pen gives a lineweight. |
-| `linetypeScale` | allowed | allowed | Its own linetype scale, a positive number. Defaults to 1. R2018 only. |
-| `pen` | — | allowed | A pen of the drawing's standard, whose lineweight the entity takes. |
-| `view` | — | allowed | The model view this linework belongs to, as returned by `view()`. Leave it out for geometry shared across views. It does not scale the linework. |
+| Option | Meaning |
+| --- | --- |
+| `start_parameter` | Where an arc of it starts, in degrees counterclockwise from the end of the major axis. It is the point's angle only at multiples of 90. Give both or neither. |
+| `end_parameter` | Where the arc ends. |
 
-## d.underlay(path, at, options)
+## d.spline(points)
 
-A page of the PDF file at `path`, from the folder of this drawing's file, with its lower-left
-corner at `at` and one drawing unit to an inch of the page, times `scale`. `pageSize` is the
-page's own, which `pdfPageSize` reads. `clip` hides what lies outside two corners of a
-rectangle along its sides or a polygon, in the drawing's coordinates. R2018 only.
+The cubic curve CAD's `SPLINE` fits through the points. Also takes the options of every entity. R2018 only.
 
-```ts
-d.underlay("arch.pdf", [0, 0], { page: "2", pageSize: [36, 24], scale: 48 });
+```blood
+d.spline([(0.0, 0.0), (10.0, 4.0), (20.0, 2.0)], start_tangent: (0.0, 1.0))
 ```
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `page` | allowed | allowed | The page's number from 1, as a string. Defaults to `"1"`. |
-| `pageSize` | required | required | The page's width and height in inches, which `pdfPageSize` reads from the file. |
-| `scale` | allowed | allowed | Drawing units to an inch of the page. Defaults to 1. |
-| `rotation` | allowed | allowed | Degrees counterclockwise. Defaults to 0. |
-| `clip` | allowed | allowed | The outline that clips it, in the drawing's coordinates: two opposite corners of a rectangle along the page's sides, or the points of a polygon, three or more. |
-| `invertClip` | allowed | allowed | True to show the page outside its clip and hide what the clip holds. |
-| `fade` | allowed | allowed | How far its colors are mixed toward white, a whole number from 0 to 80. Defaults to 0. |
-| `contrast` | allowed | allowed | How far its lightness keeps from a middle gray, a whole number from 20 to 100. Defaults to 100. |
-| `monochrome` | allowed | allowed | True to plot it in grays. |
-| `on` | allowed | allowed | False to show its frame alone. Defaults to true. |
-| `id` | allowed | allowed | A name for the entity that no other entity of the drawing has: 1 to 64 letters A to Z or a to z, digits, `.`, `-` and `_`. Diagnostics and `toSVG` carry it. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `linetype` | allowed | — | A linetype as `LinetypeChoice` takes one: `"Continuous"`, `"ByBlock"`, `"ByLayer"`, one of the library's by name, or a definition. R2018 only. Under a standard, a linetype of the standard by name, which the drawing then has. |
-| `lineweight` | allowed | allowed | In millimetres, or `"ByLayer"`, `"ByBlock"` or `"Default"`. R2018 only. Under a standard, `"ByLayer"` or `"ByBlock"`, and a pen gives a lineweight. |
-| `linetypeScale` | allowed | allowed | Its own linetype scale, a positive number. Defaults to 1. R2018 only. |
-| `pen` | — | allowed | A pen of the drawing's standard, whose lineweight the entity takes. |
-| `view` | — | allowed | The model view this linework belongs to, as returned by `view()`. Leave it out for geometry shared across views. It does not scale the linework. |
+| Option | Meaning |
+| --- | --- |
+| `start_tangent` | The direction it leaves the first point in. Worked out from the points when left out. |
+| `end_tangent` | The direction it arrives at the last point in. |
+| `closed` | True to run back to the first point, smooth through it. |
 
-## d.circle(center, radius, options?)
+## d.control_spline(points)
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `id` | allowed | allowed | A name for the entity that no other entity of the drawing has: 1 to 64 letters A to Z or a to z, digits, `.`, `-` and `_`. Diagnostics and `toSVG` carry it. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `linetype` | allowed | — | A linetype as `LinetypeChoice` takes one: `"Continuous"`, `"ByBlock"`, `"ByLayer"`, one of the library's by name, or a definition. R2018 only. Under a standard, a linetype of the standard by name, which the drawing then has. |
-| `lineweight` | allowed | allowed | In millimetres, or `"ByLayer"`, `"ByBlock"` or `"Default"`. R2018 only. Under a standard, `"ByLayer"` or `"ByBlock"`, and a pen gives a lineweight. |
-| `linetypeScale` | allowed | allowed | Its own linetype scale, a positive number. Defaults to 1. R2018 only. |
-| `pen` | — | allowed | A pen of the drawing's standard, whose lineweight the entity takes. |
-| `view` | — | allowed | The model view this linework belongs to, as returned by `view()`. Leave it out for geometry shared across views. It does not scale the linework. |
+A B-spline by its control points. Also takes the options of every entity. R2018 only.
 
-## d.point(at, options?)
-
-A point at `at`, which plots as the figure the drawing's `pointStyle` gives, turned by
-`rotation` degrees counterclockwise. R2018 only.
-
-```ts
-const d = createDrawing({ pointStyle: { figure: "cross", circle: true, size: 0.25 } });
-d.point([10, 5]);
-d.point([12, 5], { rotation: 30 });
+```blood
+d.control_spline([(0.0, 0.0), (0.0, 5.0), (5.0, 5.0)], degree: 2.0, weights: [1.0, 0.7071, 1.0])
 ```
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `rotation` | allowed | allowed | How far the figure is turned, in degrees counterclockwise. Brought into 0 up to 360. |
-| `id` | allowed | allowed | A name for the entity that no other entity of the drawing has: 1 to 64 letters A to Z or a to z, digits, `.`, `-` and `_`. Diagnostics and `toSVG` carry it. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `linetype` | allowed | — | A linetype as `LinetypeChoice` takes one: `"Continuous"`, `"ByBlock"`, `"ByLayer"`, one of the library's by name, or a definition. R2018 only. Under a standard, a linetype of the standard by name, which the drawing then has. |
-| `lineweight` | allowed | allowed | In millimetres, or `"ByLayer"`, `"ByBlock"` or `"Default"`. R2018 only. Under a standard, `"ByLayer"` or `"ByBlock"`, and a pen gives a lineweight. |
-| `linetypeScale` | allowed | allowed | Its own linetype scale, a positive number. Defaults to 1. R2018 only. |
-| `pen` | — | allowed | A pen of the drawing's standard, whose lineweight the entity takes. |
-| `view` | — | allowed | The model view this linework belongs to, as returned by `view()`. Leave it out for geometry shared across views. It does not scale the linework. |
+| Option | Meaning |
+| --- | --- |
+| `degree` | 1.0 to 11.0. Defaults to 3.0. |
+| `knots` | As many as the control points and the degree together, and one more, none below the one before. Defaults to clamped uniform knots. |
+| `weights` | One above 0 for each control point, for a rational spline. |
+| `closed` | True for a periodic spline, smooth where it joins. |
 
-## d.arc(center, radius, startAngle, endAngle, options?)
+## d.point(at)
 
-Arc from `startAngle` counterclockwise to `endAngle`. Angles are stored
-from 0 up to 360, so -90 becomes 270, because the leading CAD app's AUDIT rejects
-angles outside that range.
+A point, which plots as the figure `create_drawing`'s `point_style` gives. Also takes the options of
+every entity. R2018 only.
 
-Angles are written with 6 decimals. An arc within 0.000001 degrees of a
-full turn would be written with equal angles, which that app holds as an
-arc of no length, so it throws: draw a circle instead.
-
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `id` | allowed | allowed | A name for the entity that no other entity of the drawing has: 1 to 64 letters A to Z or a to z, digits, `.`, `-` and `_`. Diagnostics and `toSVG` carry it. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `linetype` | allowed | — | A linetype as `LinetypeChoice` takes one: `"Continuous"`, `"ByBlock"`, `"ByLayer"`, one of the library's by name, or a definition. R2018 only. Under a standard, a linetype of the standard by name, which the drawing then has. |
-| `lineweight` | allowed | allowed | In millimetres, or `"ByLayer"`, `"ByBlock"` or `"Default"`. R2018 only. Under a standard, `"ByLayer"` or `"ByBlock"`, and a pen gives a lineweight. |
-| `linetypeScale` | allowed | allowed | Its own linetype scale, a positive number. Defaults to 1. R2018 only. |
-| `pen` | — | allowed | A pen of the drawing's standard, whose lineweight the entity takes. |
-| `view` | — | allowed | The model view this linework belongs to, as returned by `view()`. Leave it out for geometry shared across views. It does not scale the linework. |
-
-## d.ellipse(center, majorAxis, ratio, options?)
-
-An ellipse about `center`, with `majorAxis` from the center to one end of its major axis and
-`ratio` its minor radius over its major, above 0 and at most 1. With `startParameter` and
-`endParameter`, an arc of it, counterclockwise from one to the other. A parameter is not the
-angle a point is at, except at multiples of 90 degrees: see `Ellipse`. R2018 only.
-
-```ts
-d.ellipse([10, 5], [4, 0], 0.5);
-d.ellipse([10, 5], [0, 3], 0.6, { startParameter: 0, endParameter: 180 });
+```blood
+let d = create_drawing(point_style: "cross", point_circle: true, point_size: 0.25)
+d.point((12.0, 5.0), rotation: 30.0)
 ```
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `startParameter` | allowed | allowed | For an arc of the ellipse, the parameter it starts at, in degrees counterclockwise from the end of the major axis. Given with `endParameter` or not at all. Brought into 0 up to 360. |
-| `endParameter` | allowed | allowed | For an arc of the ellipse, the parameter it ends at, in degrees. |
-| `id` | allowed | allowed | A name for the entity that no other entity of the drawing has: 1 to 64 letters A to Z or a to z, digits, `.`, `-` and `_`. Diagnostics and `toSVG` carry it. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `linetype` | allowed | — | A linetype as `LinetypeChoice` takes one: `"Continuous"`, `"ByBlock"`, `"ByLayer"`, one of the library's by name, or a definition. R2018 only. Under a standard, a linetype of the standard by name, which the drawing then has. |
-| `lineweight` | allowed | allowed | In millimetres, or `"ByLayer"`, `"ByBlock"` or `"Default"`. R2018 only. Under a standard, `"ByLayer"` or `"ByBlock"`, and a pen gives a lineweight. |
-| `linetypeScale` | allowed | allowed | Its own linetype scale, a positive number. Defaults to 1. R2018 only. |
-| `pen` | — | allowed | A pen of the drawing's standard, whose lineweight the entity takes. |
-| `view` | — | allowed | The model view this linework belongs to, as returned by `view()`. Leave it out for geometry shared across views. It does not scale the linework. |
+| Option | Meaning |
+| --- | --- |
+| `rotation` | How far the figure is turned, in degrees counterclockwise. |
 
-## d.spline(fitPoints, options?)
+## d.hatch(outline)
 
-A spline through `fitPoints`: the cubic the leading CAD app's `SPLINE` fits through them, its
-knots spaced by the chords, with the tangents given at its ends or worked out from the points. `closed` runs it from the last
-point back to the first, smooth through it. R2018 only.
+Fills an outline: solid, with a pattern's lines, or with a gradient. `hatch_loops([outline(...), ...])` takes
+several outlines and fills what is inside an odd number of them, so one inside another is a
+hole. A pattern that would draw more than 1,000,000 lines is refused. Also takes the options of
+every entity. R2018 only.
 
-```ts
-d.spline([[0, 0], [10, 4], [20, 2], [30, 6]]);
-d.spline([[0, 0], [10, 4], [20, 2]], { startTangent: [0, 1] });
+```blood
+d.hatch([(0.0, 1.0), (8.0, 1.0), (8.0, 3.0), (0.0, 3.0)], spacing: 0.125, angle: 45.0)
+d.hatch([(0.0, 4.0), (8.0, 4.0), (8.0, 6.0)], gradient: "linear", rgb1: (30, 120, 200), rgb2: (255, 255, 255))
+d.hatch_loops([
+    outline([(0.0, 7.0), (8.0, 7.0), (8.0, 9.0), (0.0, 9.0)]),
+    outline([(3.0, 7.5), (5.0, 7.5), (5.0, 8.5), (3.0, 8.5)]),
+])
 ```
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `startTangent` | allowed | allowed | The direction it leaves the first point in. Worked out from the points when left out. |
-| `endTangent` | allowed | allowed | The direction it arrives at the last point in. Worked out from the points when left out. |
-| `closed` | allowed | allowed | True to run from the last point back to the first, smooth through it. |
-| `id` | allowed | allowed | A name for the entity that no other entity of the drawing has: 1 to 64 letters A to Z or a to z, digits, `.`, `-` and `_`. Diagnostics and `toSVG` carry it. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `linetype` | allowed | — | A linetype as `LinetypeChoice` takes one: `"Continuous"`, `"ByBlock"`, `"ByLayer"`, one of the library's by name, or a definition. R2018 only. Under a standard, a linetype of the standard by name, which the drawing then has. |
-| `lineweight` | allowed | allowed | In millimetres, or `"ByLayer"`, `"ByBlock"` or `"Default"`. R2018 only. Under a standard, `"ByLayer"` or `"ByBlock"`, and a pen gives a lineweight. |
-| `linetypeScale` | allowed | allowed | Its own linetype scale, a positive number. Defaults to 1. R2018 only. |
-| `pen` | — | allowed | A pen of the drawing's standard, whose lineweight the entity takes. |
-| `view` | — | allowed | The model view this linework belongs to, as returned by `view()`. Leave it out for geometry shared across views. It does not scale the linework. |
+| Option | Meaning |
+| --- | --- |
+| `bulges` | Makes sides of the outline arcs, as a polyline's do. `outline(points, bulges: [...])` does for one of several. |
+| `pattern` | A pattern that `patterns()` or `pattern()` added, by its name. |
+| `scale` | The pattern's scale. Defaults to 1.0. |
+| `spacing` | In place of a pattern, lines this far apart. |
+| `crossed` | True to cross them with as many square to them. |
+| `angle` | Turns the pattern, the lines or the gradient, in degrees. |
+| `origin` | A point the pattern or the lines start from. |
+| `gradient` | A gradient's kind: `"linear"`, `"cylinder"`, `"invcylinder"`, `"spherical"`, `"invspherical"`, `"hemispherical"`, `"invhemispherical"`, `"curved"` or `"invcurved"`. |
+| `rgb1` | The gradient's first color, as `(red, green, blue)`. |
+| `rgb2` | Its second color. |
+| `tint` | In place of a second color, how light the first becomes, from 0.0 to 1.0. |
+| `centered` | True to center the gradient. |
 
-## d.controlSpline(controlPoints, options?)
+## d.hatch_loops(loops)
 
-A spline by its control points: a B-spline of `degree`, 3 unless given, with clamped uniform
-knots unless `knots` are given, rational with `weights`. `closed` makes it periodic: without
-`knots`, its first `degree` control points are added again at the end, with uniform knots, so
-it closes smooth on them. R2018 only.
+A hatch of several outlines, each from `outline(points)`. It takes the options of [`hatch`](#dhatchoutline).
 
-```ts
-d.controlSpline([[0, 0], [5, 8], [10, 0], [15, 8]]);
-d.controlSpline([[0, 0], [0, 5], [5, 5]], { degree: 2, weights: [1, Math.SQRT1_2, 1] });
+## d.wipeout(points)
+
+A polygon of the paper's color, which hides what is drawn before it. It takes the options of every
+entity. R2018 only.
+
+## d.text(at, value)
+
+One line of text. Also takes the options of every entity.
+
+| Option | Meaning |
+| --- | --- |
+| `height` | The height of its capitals. Defaults to 0.125. Not with a standard. |
+| `style` | A text style of the drawing. Defaults to `"Standard"`. Not with a standard. R2018 only. |
+| `role` | With a standard, the text role that gives its style and the height it plots at. In model space give `view` too. |
+| `rotation` | In degrees counterclockwise. |
+| `align` | Where `at` is along the line: `"left"`, the default, `"center"`, `"middle"` or `"right"`. R2018 only. |
+| `valign` | Where `at` is up the line: `"baseline"`, the default, `"bottom"`, `"middle"` or `"top"`. R2018 only. |
+
+## d.paragraph(value)
+
+Text whose lines wrap at `width` and break at each line feed, held as CAD's multi-line text. Its value
+can hold that app's inline codes, which `paragraph_underline`, `paragraph_bold`, `paragraph_stack`,
+`paragraph_superscript`, `paragraph_subscript`, `paragraph_list` and `paragraph_plain` write. Also takes the options of every
+entity. R2018 only.
+
+```blood
+d.paragraph("GENERAL NOTES\n1. ALL WORK SHALL COMPLY WITH ${paragraph_underline("THE CODES")}.", at: (1.0, 10.0),
+    width: 4.0, height: 0.1)
 ```
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `degree` | allowed | allowed | From 1 up to `SPLINE_DEGREE_MOST`. Defaults to 3. |
-| `knots` | allowed | allowed | As many as the control points and the degree together, and one more, none less than the one before. Defaults to clamped uniform knots: the degree and one more of 0, then 1, 2 and on, and the degree and one more of the last. |
-| `weights` | allowed | allowed | One for each control point, each above 0, for a rational spline. |
-| `closed` | allowed | allowed | True for a periodic spline, smooth where it joins. Without `knots`, the first `degree` control points are added again at the end, with uniform knots, so the curve closes on them. |
-| `id` | allowed | allowed | A name for the entity that no other entity of the drawing has: 1 to 64 letters A to Z or a to z, digits, `.`, `-` and `_`. Diagnostics and `toSVG` carry it. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `linetype` | allowed | — | A linetype as `LinetypeChoice` takes one: `"Continuous"`, `"ByBlock"`, `"ByLayer"`, one of the library's by name, or a definition. R2018 only. Under a standard, a linetype of the standard by name, which the drawing then has. |
-| `lineweight` | allowed | allowed | In millimetres, or `"ByLayer"`, `"ByBlock"` or `"Default"`. R2018 only. Under a standard, `"ByLayer"` or `"ByBlock"`, and a pen gives a lineweight. |
-| `linetypeScale` | allowed | allowed | Its own linetype scale, a positive number. Defaults to 1. R2018 only. |
-| `pen` | — | allowed | A pen of the drawing's standard, whose lineweight the entity takes. |
-| `view` | — | allowed | The model view this linework belongs to, as returned by `view()`. Leave it out for geometry shared across views. It does not scale the linework. |
+| Option | Meaning |
+| --- | --- |
+| `at` | **Required.** The point of its box that `align` and `valign` name, the upper left corner by default. |
+| `width` | Where its lines wrap. Without it they break only at a line feed. |
+| `height` | As `text` takes it. |
+| `style` | As `text` takes it. |
+| `role` | As `text` takes it. |
+| `rotation` | In degrees counterclockwise. |
+| `align` | `"left"`, the default, `"center"` or `"right"`: where `at` is across the box, and how its lines are set. |
+| `valign` | `"top"`, the default, `"middle"` or `"bottom"`. |
+| `line_spacing` | Multiplies the spacing of its lines, from 0.25 to 4.0. |
+| `line_spacing_style` | `"at-least"`, the default, or `"exactly"`. |
+| `columns` | The height of each column its lines flow through, each `width` wide. |
+| `column_count` | In place of `columns`, how many columns of one `column_height`. |
+| `column_height` | Their height. Without a count, as many columns as the text takes. |
+| `column_gutter` | The room between columns. |
+| `mask` | True to hide what is drawn before it behind its box. |
+| `mask_color` | A color index for the mask, in place of the background. |
+| `mask_offset` | How far the mask reaches, from 1.0 to 5.0 times the text's height. Defaults to 1.5. |
 
-## d.text(at, value, options?)
+## d.block(name) { d => ... }
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `id` | allowed | allowed | A name for the entity that no other entity of the drawing has: 1 to 64 letters A to Z or a to z, digits, `.`, `-` and `_`. Diagnostics and `toSVG` carry it. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `linetype` | allowed | — | A linetype as `LinetypeChoice` takes one: `"Continuous"`, `"ByBlock"`, `"ByLayer"`, one of the library's by name, or a definition. R2018 only. Under a standard, a linetype of the standard by name, which the drawing then has. |
-| `lineweight` | allowed | allowed | In millimetres, or `"ByLayer"`, `"ByBlock"` or `"Default"`. R2018 only. Under a standard, `"ByLayer"` or `"ByBlock"`, and a pen gives a lineweight. |
-| `linetypeScale` | allowed | allowed | Its own linetype scale, a positive number. Defaults to 1. R2018 only. |
-| `rotation` | allowed | allowed | Degrees counterclockwise. |
-| `align` | allowed | allowed | Where `at` is along the text's line. Defaults to `"left"`. R2018 only. `"center"`, `"left"`, `"middle"`, `"right"` |
-| `valign` | allowed | allowed | Where `at` is up and down the text's line. Defaults to `"baseline"`. R2018 only. `"baseline"`, `"bottom"`, `"middle"`, `"top"` |
-| `height` | allowed | — | Defaults to 0.125. A text with a role takes the role's. |
-| `style` | allowed | — | A text style of the drawing, or a definition of one. Defaults to `"Standard"`. R2018 only. A text with a role is in the role's text style. |
-| `pen` | — | allowed | A pen of the drawing's standard, whose lineweight the entity takes. |
-| `view` | — | allowed | The model view this linework belongs to, as returned by `view()`. Leave it out for geometry shared across views. It does not scale the linework. In model space, the view a text with a role is read in, which `view()` returns. |
-| `role` | — | allowed | A text role of the drawing's standard, which gives the text its text style and the height it plots at: that height on a layout and in a block, and `view.paper` of it in model space. |
+Defines a block, which `insert` then places. What it draws is in the block's own coordinates, and starts on
+layer `0`, which takes the layer of each insert. A block is defined once, and not inside
+another. `begin_block(name)` and `end_block()` do the same for one drawn over several functions.
 
-## d.paragraph(value, options)
-
-Paragraph text: one entity whose lines wrap at `width` and break at each line feed, held as
-the leading CAD app's multi-line text. Its box is placed by `at`, which `align` and `valign`
-name a point of, its upper left corner by default. The value may hold that app's inline
-codes, which `underline`, `bold`, `stack`, `superscript`, `subscript` and `plain` write, and
-a line feed in it is written as `\P`. R2018 only.
-
-```ts
-d.paragraph(`GENERAL NOTES\n1. ALL WORK SHALL COMPLY WITH ${underline("THE CODES")}.`, {
-  at: [1, 10],
-  width: 4,
-  height: 0.1,
-});
+```blood
+d.block("TREE") { d =>
+    d.circle((0.0, 0.0), 1.0)
+    d.attribute("TAG", (0.0, 1.2), value: "T-0", height: 0.3, align: "center")
+}
+d.on("V-TREE") { d => d.insert("TREE", (15.0, 72.0), scale: 5.0, attributes: [("TAG", "T-1")]) }
 ```
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `id` | allowed | allowed | A name for the entity that no other entity of the drawing has: 1 to 64 letters A to Z or a to z, digits, `.`, `-` and `_`. Diagnostics and `toSVG` carry it. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `linetype` | allowed | — | A linetype as `LinetypeChoice` takes one: `"Continuous"`, `"ByBlock"`, `"ByLayer"`, one of the library's by name, or a definition. R2018 only. Under a standard, a linetype of the standard by name, which the drawing then has. |
-| `lineweight` | allowed | allowed | In millimetres, or `"ByLayer"`, `"ByBlock"` or `"Default"`. R2018 only. Under a standard, `"ByLayer"` or `"ByBlock"`, and a pen gives a lineweight. |
-| `linetypeScale` | allowed | allowed | Its own linetype scale, a positive number. Defaults to 1. R2018 only. |
-| `at` | required | required | The point of the paragraph's box `align` and `valign` name. |
-| `width` | allowed | allowed | The width its lines wrap at. Missing, its lines break only at a line feed. |
-| `rotation` | allowed | allowed | Degrees counterclockwise. |
-| `align` | allowed | allowed | Where `at` is across the box, and how the lines are set in it. Defaults to `"left"`. `"center"`, `"left"`, `"right"` |
-| `valign` | allowed | allowed | Where `at` is up and down the box. Defaults to `"top"`. `"bottom"`, `"middle"`, `"top"` |
-| `lineSpacing` | allowed | allowed | A factor of the spacing of its lines, from 0.25 to 4. Defaults to 1. |
-| `lineSpacingStyle` | allowed | allowed | Defaults to `"at-least"`. `"at-least"`, `"exactly"` |
-| `columns` | allowed | allowed | Columns its lines flow through, each `width` wide, in drawing units: `{ count, height }` for that many, `{ height }` for as many as it takes, or `{ heights }` for one of each height. |
-| `mask` | allowed | allowed | A mask behind it, which hides what is drawn before it there: `true` for the drawing's background, or `{ color, offsetFactor }`, over its box grown by the factor less one times its height, 1.5 unless given. |
-| `height` | allowed | — | Defaults to 0.125. A text with a role takes the role's. |
-| `style` | allowed | — | A text style of the drawing, or a definition of one. Defaults to `"Standard"`. R2018 only. A text with a role is in the role's text style. |
-| `pen` | — | allowed | A pen of the drawing's standard, whose lineweight the entity takes. |
-| `view` | — | allowed | The model view this linework belongs to, as returned by `view()`. Leave it out for geometry shared across views. It does not scale the linework. In model space, the view a paragraph with a role is read in, which `view()` returns. |
-| `role` | — | allowed | A text role of the drawing's standard, which gives the text its text style and the height it plots at: that height on a layout and in a block, and `view.paper` of it in model space. |
+| Option | Meaning |
+| --- | --- |
+| `base` | The point of the block that an insert puts at its `at`. Defaults to `ORIGIN`. |
 
-## d.block(name, options, draw)
+## d.begin_block(name)
 
-Defines a block: what `draw` draws goes in the block and not in the drawing, in the
-block's own coordinates, and `insert` then places it. Inside `draw` the current layer
-starts as `"0"`, which in a block stands for the layer of each insert, and `layer()` puts
-entities on a layer of their own. A block is defined once, and not inside another.
+Opens a block that a later `end_block()` closes. It takes the options of `block`.
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `base` | allowed | allowed | The point of the block that an insert puts at its `at`. Defaults to `[0, 0]`. |
+## d.end_block()
 
-## d.xref(name, path, options?)
+Closes the block that `begin_block()` opened.
 
-References another drawing's DWG file as an xref, under a name that no block and no other
-xref has. `insert(name, at)` then places it, as it places a block, and the leading CAD app
-loads the file and draws it there each time it opens this drawing. `path` leads from the folder
-of this drawing's file to the DWG file, such as `"base.dwg"` or `"../survey/base.dwg"`.
-The xref is an overlay unless `attach` is true: a drawing that references this one draws an
-attachment too, and never an overlay.
+## d.attribute(tag, at)
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `attach` | allowed | allowed | `boolean` |
+Adds to the block being drawn a text that each insert carries with a value of its own.
 
-## d.attribute(tag, at, options?)
+| Option | Meaning |
+| --- | --- |
+| `value` | What an insert that doesn't set it shows. Defaults to `""`. |
+| `prompt` | What CAD asks for when the block is inserted by hand. Defaults to the tag. |
+| `kind` | `"text"`, the default, or `"paragraph"`. |
+| `height` | As `text` takes it. |
+| `style` | As `text` takes it. |
+| `role` | As `text` takes it. |
+| `rotation` | In degrees counterclockwise. |
+| `align` | As `text` or `paragraph` takes it, by its kind. |
+| `valign` | As `text` or `paragraph` takes it, by its kind. |
+| `width` | For a paragraph, where its lines wrap. |
+| `line_spacing` | For a paragraph, as `paragraph` takes it. |
+| `line_spacing_style` | For a paragraph, as `paragraph` takes it. |
 
-Adds an attribute definition to the block being drawn: a text that each insert of the
-block carries with a value of its own, under `tag`. It is placed and justified as `text()`
-places a text, or with `kind: "paragraph"` as `paragraph()` places a paragraph, whose value
-and each insert's hold a paragraph's codes, and goes on the current layer.
+## d.insert(block, at)
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `kind` | allowed | allowed | `"paragraph"` Defaults to `"text"`. |
-| `value` | allowed | allowed | The value of an insert that does not set the attribute, with a paragraph's codes: a line feed in it is written as `\P`. Defaults to `""`. The value of an insert that does not set the attribute. Defaults to `""`. |
-| `width` | allowed | allowed | The width its lines wrap at. Missing, its lines break only at a line feed. |
-| `align` | allowed | allowed | Where `at` is across the box, and how the lines are set in it. Defaults to `"left"`. `"center"`, `"left"`, `"right"` Where `at` is along the text's line. Defaults to `"left"`. `"center"`, `"left"`, `"middle"`, `"right"` |
-| `valign` | allowed | allowed | Where `at` is up and down the box. Defaults to `"top"`. `"bottom"`, `"middle"`, `"top"` Where `at` is up and down the text's line. Defaults to `"baseline"`. `"baseline"`, `"bottom"`, `"middle"`, `"top"` |
-| `lineSpacing` | allowed | allowed | A factor of the spacing of its lines, from 0.25 to 4. Defaults to 1. |
-| `lineSpacingStyle` | allowed | allowed | Defaults to `"at-least"`. `"at-least"`, `"exactly"` |
-| `prompt` | allowed | allowed | What CAD asks for when the block is inserted by hand. Defaults to the tag. |
-| `rotation` | allowed | allowed | Degrees counterclockwise. |
-| `height` | allowed | — | Defaults to 0.125. A text with a role takes the role's. |
-| `style` | allowed | — | A text style of the drawing, or a definition of one. Defaults to `"Standard"`. R2018 only. A text with a role is in the role's text style. |
-| `role` | — | allowed | A text role of the drawing's standard, which gives the text its text style and the height it plots at: that height on a layout and in a block, and `view.paper` of it in model space. |
+Places a block or an xref on the current layer. Also takes `id`, `color`, `rgb` and `transparency`, as every
+entity does.
 
-## d.insert(block, at, options?)
+| Option | Meaning |
+| --- | --- |
+| `scale` | One number for both axes. A negative one mirrors the block. Defaults to 1.0. |
+| `scale_xy` | One for each axis, such as `(-1.0, 1.0)`. |
+| `rotation` | In degrees counterclockwise about `at`. |
+| `attributes` | `(tag, value)` for each attribute to set. The others keep their defaults. |
+| `view` | With a standard and in model space, the view it is read in, in place of a scale. A block drawn in paper units then plots at its size. A block that holds texts with roles needs one. |
 
-Places a block or an xref of the drawing with its base point at `at`, on the current
-layer. Inside `block()`, it places it in the block being drawn. In model space under a
-standard, `view` scales it by `view.paper(1)`, so a block drawn in paper units plots at its
-size.
+## d.xref(name, path)
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `id` | allowed | allowed | A name for the insert that no other entity of the drawing has. The insert's attributes keep their handles with it. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `rotation` | allowed | allowed | Degrees counterclockwise, about the insert's point. Defaults to 0. |
-| `attributes` | allowed | allowed | A value for each attribute to set, by its tag. The others have their default values. |
-| `scale` | allowed | allowed | One number for both axes, or `[x, y]`. Defaults to 1. A negative scale mirrors the block, and no scale may be 0. An insert with a view takes the view's. |
-| `view` | — | allowed | In model space, the view the insert is read in, which `view()` returns. The insert's scale is then `view.paper(1)`, so a block drawn in paper units plots at its size. An insert in model space of a block that holds texts with roles names one. |
+References another drawing's DWG, which `insert(name, at)` then places. CAD loads the file each time it opens
+this drawing. `path` is from this drawing's folder, such as `"../survey/base.dwg"`. No block or other
+xref can have the name.
 
-## d.dimensionStyle(style)
+| Option | Meaning |
+| --- | --- |
+| `attach` | True for an attachment, which a drawing that references this one draws too. Defaults to an overlay. |
 
-Defines a dimension style: the text style and height of its dimensions' text, their
-arrowheads, how far the extension lines start from the points and run past the dimension
-line, the gap under the text, and how a measurement is written. The sizes are the sizes a
-dimension plots at, and `scale` multiplies each: `fromPaper(1, "in", view)` for dimensions
-in model space that a viewport shows at the view's ratio, and 1, the default, for
-dimensions on a layout. A style is defined once, under a name no other has. A drawing drawn
-to a standard defines none: its dimensions name the standard's styles by their ids.
+## d.image(path, at)
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `name` | required | — | `string` |
-| `textStyle` | allowed | — | A text style of the drawing. Defaults to `"Standard"`. |
-| `textHeight` | required | — | The height of the text, greater than 0. |
-| `arrowhead` | allowed | — | One of `ARROWHEADS`. Defaults to `"closed-filled"`. |
-| `arrowSize` | required | — | The length of an arrowhead, or 0 for none. |
-| `extensionOffset` | required | — | How far from its point an extension line starts. |
-| `extensionBeyond` | required | — | How far an extension line runs past the dimension line. |
-| `textGap` | required | — | The gap between the dimension line and the text above it. |
-| `scale` | allowed | — | What every size is multiplied by, greater than 0. Defaults to 1. |
-| `units` | allowed | — | `"decimal"`, the default, or `"architectural"`, which writes feet and inches with a fraction, such as `4'-1 7/16"`, taking a length times the measurement scale as inches. |
-| `precision` | required | — | From 0 to 8: the decimals of a measurement in decimal units, and in architectural units the least fraction of an inch, 1 over 2 to this power: 0 for whole inches, 4 for 1/16". |
-| `prefix` | allowed | — | Written before each measurement. |
-| `suffix` | allowed | — | Written after each measurement, such as `"'"` for feet. |
-| `suppressZeros` | allowed | — | The zeros a measurement in decimal units leaves out. Defaults to none. `"both"`, `"leading"`, `"trailing"` |
-| `feetInchZeros` | allowed | — | The zeros a measurement in architectural units writes: `"inches"`, the default, writes `4'-0"` and `6"`, `"feet"` writes `4'` and `0'-6"`, `"both"` writes `4'-0"` and `0'-6"`, and `"neither"` writes `4'` and `6"`. |
-| `measurementScale` | allowed | — | What a length is multiplied by before it is written, greater than 0. Defaults to 1. |
-| `fraction` | allowed | — | In architectural units, how the fraction of an inch is written: `"inline"`, the default, as `4'-1 7/16"`, `"stacked"` over a bar, or `"diagonal"` beside a slash. |
-| `fractionScale` | allowed | — | A stacked fraction's height as a share of the text's, from 0.25 to 1. Defaults to 1. |
-| `textPlacement` | allowed | — | The text `"above"` the dimension line, the default, or `"centered"` in a break of it. |
-| `textFit` | allowed | — | Keep a tight measurement inside, or let it move outside. "leader" is shorthand for outside on a leader. `"inside"`, `"leader"`, `"outside"` |
-| `textMove` | allowed | — | How linear and aligned dimensions move text. Defaults to "line", or "leader" for the shorthand. `"free"`, `"leader"`, `"line"` |
-| `dimensionLineweight` | allowed | — | The lineweight of the dimension line and its arrowheads, in millimetres, one of `Lineweight`. |
-| `extensionLineweight` | allowed | — | The lineweight of the extension lines, in millimetres, one of `Lineweight`. |
-| `radialText` | allowed | — | A radial dimension's text `"aligned"` along its line, the default, or `"horizontal"`. |
-| `jogAngle` | allowed | — | The angle of a jogged radius dimension's jog to its line, in degrees from 5 to 90. Defaults to 45. |
-| `angleUnits` | allowed | — | The units an angular dimension writes its angle in: `"degrees"`, the default, as `45.5°`, `"degrees-minutes-seconds"`, as `45°30'`, `"grads"`, as `50.56g`, or `"radians"`, as `0.79r`. |
-| `anglePrecision` | allowed | — | How many decimals an angle takes, from 0, the default, to 8. In degrees, minutes and seconds, 0 writes the degrees, 1 and 2 the minutes too, 3 and 4 the seconds, and more the seconds' decimals. |
-| `suppressAngleZeros` | allowed | — | The zeros an angle leaves out, as `suppressZeros` does for a length. `"both"`, `"leading"`, `"trailing"` |
-| `textMask` | allowed | — | A mask behind the text: `true` for the drawing's background, or a color index of its own, over the text's box grown by a quarter of its height. Defaults to none. |
-| `arcSymbol` | allowed | — | Where an arc length dimension draws the arc symbol: `"before"` its text, the default, `"above"` it, or `"none"`. |
+A PNG or JPEG file, by its path from this drawing's folder, with its lower left corner at `at`. Also takes the
+options of every entity. R2018 only.
 
-## d.linearDimension(from, to, line, options)
-
-Draws a linear dimension on the current layer: the distance from `from` to `to` along X,
-or along `options.along`, with its dimension line through `line`. The leading CAD app holds it
-as a dimension, which reads its length again when its points move.
-
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `along` | allowed | allowed | The direction it measures along: `"x"`, the default, `"y"`, or an angle in degrees counterclockwise from +X. |
-| `textPlacement` | allowed | allowed | Override the style for this dimension. Draw text above the line or centered in a break. `"above"`, `"centered"` |
-| `textAt` | allowed | allowed | The point held for text placed by the drafter. Omit it for automatic placement. |
-| `textMove` | allowed | allowed | Override the style's movement for this dimension alone. "free" centers the text at textAt. `"free"`, `"leader"`, `"line"` |
-| `style` | required | allowed | A dimension style of the drawing. **With a standard** A dimension style of the standard, by its id. Defaults to its `defaultDimensionStyle`. |
-| `scale` | allowed | — | Its own overall scale, `DIMSCALE`, in place of its style's. |
-| `text` | allowed | allowed | A text to draw in place of the measurement, in which `<>` stands for the measurement: `"<> TYP"`, or `"VARIES"`. |
-| `textBelow` | allowed | allowed | Words under the dimension line, opposite its text: `"WINDOW HEAD HT."`. `<>` in them stands for the measurement where `text` holds none. **With a standard** Words under the dimension line, opposite its text, as `textBelow` of a drawing's own style. |
-| `id` | allowed | allowed | A name for the dimension that no other entity of the drawing has. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `view` | — | allowed | In model space, the view the dimension is read in, which `view()` returns. |
-
-## d.alignedDimension(from, to, offset, options)
-
-Draws an aligned dimension on the current layer: the distance from `from` to `to`, with
-its dimension line `offset` to the left of the way from the first to the second, or to the
-right for an offset less than 0.
-
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `style` | required | allowed | A dimension style of the drawing. **With a standard** A dimension style of the standard, by its id. Defaults to its `defaultDimensionStyle`. |
-| `scale` | allowed | — | Its own overall scale, `DIMSCALE`, in place of its style's. |
-| `text` | allowed | allowed | A text to draw in place of the measurement, in which `<>` stands for the measurement: `"<> TYP"`, or `"VARIES"`. |
-| `textBelow` | allowed | allowed | Words under the dimension line, opposite its text: `"WINDOW HEAD HT."`. `<>` in them stands for the measurement where `text` holds none. **With a standard** Words under the dimension line, opposite its text, as `textBelow` of a drawing's own style. |
-| `id` | allowed | allowed | A name for the dimension that no other entity of the drawing has. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `textPlacement` | allowed | allowed | Override the style for this dimension. Draw text above the line or centered in a break. `"above"`, `"centered"` |
-| `textAt` | allowed | allowed | The point held for text placed by the drafter. Omit it for automatic placement. |
-| `textMove` | allowed | allowed | Override the style's movement for this dimension alone. "free" centers the text at textAt. `"free"`, `"leader"`, `"line"` |
-| `view` | — | allowed | In model space, the view the dimension is read in, which `view()` returns. |
-
-## d.radiusDimension(center, point, options)
-
-Draws a radius dimension on the current layer: the distance from `center` to `point`, a point
-of the circle or arc it measures, read with an R. Its line runs from the center through
-`point`, and its text stands outside the circle unless `options.textFromCenter` places it.
-
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `textFromCenter` | allowed | allowed | How far the middle of its text is from the center, along its line, past the center for less than 0. Left out, the text stands outside the circle, past the arrowhead. **With a standard** How far the middle of its text is from the center, as `RadiusDimensionOptions` says. |
-| `textPlacement` | allowed | allowed | Override the style for this dimension. Draw text above the line or centered in a break. `"above"`, `"centered"` |
-| `style` | required | allowed | A dimension style of the drawing. **With a standard** A dimension style of the standard, by its id. Defaults to its `defaultDimensionStyle`. |
-| `scale` | allowed | — | Its own overall scale, `DIMSCALE`, in place of its style's. |
-| `text` | allowed | allowed | A text to draw in place of the measurement, in which `<>` stands for the measurement: `"<> TYP"`, or `"VARIES"`. |
-| `textBelow` | allowed | allowed | Words under the dimension line, opposite its text: `"WINDOW HEAD HT."`. `<>` in them stands for the measurement where `text` holds none. **With a standard** Words under the dimension line, opposite its text, as `textBelow` of a drawing's own style. |
-| `id` | allowed | allowed | A name for the dimension that no other entity of the drawing has. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `view` | — | allowed | In model space, the view the dimension is read in, which `view()` returns. |
-
-## d.diameterDimension(center, point, options)
-
-Draws a diameter dimension on the current layer: twice the distance from `center` to `point`,
-read with a diameter sign. Its line runs through the center from `point` to the point
-opposite, and its text stands at `point`'s end, outside the circle unless
-`options.textFromCenter` places it.
-
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `textFromCenter` | allowed | allowed | How far the middle of its text is from the center, along its line, past the center for less than 0. Left out, the text stands outside the circle, past the arrowhead. **With a standard** How far the middle of its text is from the center, as `RadiusDimensionOptions` says. |
-| `textPlacement` | allowed | allowed | Override the style for this dimension. Draw text above the line or centered in a break. `"above"`, `"centered"` |
-| `style` | required | allowed | A dimension style of the drawing. **With a standard** A dimension style of the standard, by its id. Defaults to its `defaultDimensionStyle`. |
-| `scale` | allowed | — | Its own overall scale, `DIMSCALE`, in place of its style's. |
-| `text` | allowed | allowed | A text to draw in place of the measurement, in which `<>` stands for the measurement: `"<> TYP"`, or `"VARIES"`. |
-| `textBelow` | allowed | allowed | Words under the dimension line, opposite its text: `"WINDOW HEAD HT."`. `<>` in them stands for the measurement where `text` holds none. **With a standard** Words under the dimension line, opposite its text, as `textBelow` of a drawing's own style. |
-| `id` | allowed | allowed | A name for the dimension that no other entity of the drawing has. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `view` | — | allowed | In model space, the view the dimension is read in, which `view()` returns. |
-
-## d.joggedRadiusDimension(center, point, start, jog, options)
-
-Draws a jogged radius dimension on the current layer: the distance from `center` to `point`,
-for an arc whose center is far off. Its line starts at `start`, jogs across at `jog`, and runs
-on toward the center to `point`, with its text along the last stretch.
-
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `style` | required | allowed | A dimension style of the drawing. **With a standard** A dimension style of the standard, by its id. Defaults to its `defaultDimensionStyle`. |
-| `scale` | allowed | — | Its own overall scale, `DIMSCALE`, in place of its style's. |
-| `text` | allowed | allowed | A text to draw in place of the measurement, in which `<>` stands for the measurement: `"<> TYP"`, or `"VARIES"`. |
-| `textBelow` | allowed | allowed | Words under the dimension line, opposite its text: `"WINDOW HEAD HT."`. `<>` in them stands for the measurement where `text` holds none. **With a standard** Words under the dimension line, opposite its text, as `textBelow` of a drawing's own style. |
-| `id` | allowed | allowed | A name for the dimension that no other entity of the drawing has. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `textPlacement` | allowed | allowed | Override the style for this dimension. Draw text above the line or centered in a break. `"above"`, `"centered"` |
-| `view` | — | allowed | In model space, the view the dimension is read in, which `view()` returns. |
-
-## d.angularDimension(vertex, from, to, at, options)
-
-Draws an angular dimension on the current layer: the angle at `vertex` between the lines to
-`from` and to `to`, with its arc through `at`. The arc's point picks which angle, so the order
-of `from` and `to` means nothing.
-
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `style` | required | allowed | A dimension style of the drawing. **With a standard** A dimension style of the standard, by its id. Defaults to its `defaultDimensionStyle`. |
-| `scale` | allowed | — | Its own overall scale, `DIMSCALE`, in place of its style's. |
-| `text` | allowed | allowed | A text to draw in place of the measurement, in which `<>` stands for the measurement: `"<> TYP"`, or `"VARIES"`. |
-| `textBelow` | allowed | allowed | Words under the dimension line, opposite its text: `"WINDOW HEAD HT."`. `<>` in them stands for the measurement where `text` holds none. **With a standard** Words under the dimension line, opposite its text, as `textBelow` of a drawing's own style. |
-| `id` | allowed | allowed | A name for the dimension that no other entity of the drawing has. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `textPlacement` | allowed | allowed | Override the style for this dimension. Draw text above the line or centered in a break. `"above"`, `"centered"` |
-| `view` | — | allowed | In model space, the view the dimension is read in, which `view()` returns. |
-
-## d.arcLengthDimension(center, radius, startAngle, endAngle, at, options)
-
-Draws an arc length dimension on the current layer: the length of the arc about `center` of
-`radius`, counterclockwise from `startAngle` to `endAngle` in degrees, as `arc` takes them,
-with its own arc through `at`.
-
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `style` | required | allowed | A dimension style of the drawing. **With a standard** A dimension style of the standard, by its id. Defaults to its `defaultDimensionStyle`. |
-| `scale` | allowed | — | Its own overall scale, `DIMSCALE`, in place of its style's. |
-| `text` | allowed | allowed | A text to draw in place of the measurement, in which `<>` stands for the measurement: `"<> TYP"`, or `"VARIES"`. |
-| `textBelow` | allowed | allowed | Words under the dimension line, opposite its text: `"WINDOW HEAD HT."`. `<>` in them stands for the measurement where `text` holds none. **With a standard** Words under the dimension line, opposite its text, as `textBelow` of a drawing's own style. |
-| `id` | allowed | allowed | A name for the dimension that no other entity of the drawing has. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `textPlacement` | allowed | allowed | Override the style for this dimension. Draw text above the line or centered in a break. `"above"`, `"centered"` |
-| `view` | — | allowed | In model space, the view the dimension is read in, which `view()` returns. |
-
-## d.ordinateDimension(feature, leaderEnd, options)
-
-Draws an ordinate dimension on the current layer: the distance from `options.origin`, or from
-`[0, 0]`, to `feature` along `options.axis`, on a leader from near `feature` to `leaderEnd`.
-Give `textAt` to place the text. The leader follows it unless `textMove` is `"free"`.
-
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `axis` | required | required | `"x"` gives the feature's X from the origin, with its leader along Y; `"y"` its Y. |
-| `origin` | allowed | allowed | The point it measures from. Defaults to `[0, 0]`. |
-| `textPlacement` | allowed | allowed | Override the style for this dimension. Draw text above the line or centered in a break. `"above"`, `"centered"` |
-| `textAt` | allowed | allowed | The point held for text placed by the drafter. Omit it for automatic placement. |
-| `textMove` | allowed | allowed | Override the style's movement for this dimension alone. "free" centers the text at textAt. `"free"`, `"leader"`, `"line"` |
-| `style` | required | allowed | A dimension style of the drawing. **With a standard** A dimension style of the standard, by its id. Defaults to its `defaultDimensionStyle`. |
-| `scale` | allowed | — | Its own overall scale, `DIMSCALE`, in place of its style's. |
-| `text` | allowed | allowed | A text to draw in place of the measurement, in which `<>` stands for the measurement: `"<> TYP"`, or `"VARIES"`. |
-| `textBelow` | allowed | allowed | Words under the dimension line, opposite its text: `"WINDOW HEAD HT."`. `<>` in them stands for the measurement where `text` holds none. **With a standard** Words under the dimension line, opposite its text, as `textBelow` of a drawing's own style. |
-| `id` | allowed | allowed | A name for the dimension that no other entity of the drawing has. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `view` | — | allowed | In model space, the view the dimension is read in, which `view()` returns. |
-
-## d.leaderStyle(style)
-
-Defines a leader style: the text style and height of its leaders' notes, their arrowheads,
-the length of the landing, the gap between the landing and the note, and which line of the
-note the landing meets. The sizes are the sizes a leader plots at, and `scale` multiplies
-each: `fromPaper(1, "in", view)` for leaders in model space that a viewport shows at the
-view's ratio, and 1, the default, for leaders on a layout. A style is defined once, under a
-name no other has. A drawing drawn to a standard defines none: its leaders name the
-standard's styles by their ids.
-
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `name` | required | — | `string` |
-| `textStyle` | allowed | — | A text style of the drawing. Defaults to `"Standard"`. |
-| `textHeight` | required | — | The height of the note's capitals, greater than 0. |
-| `arrowhead` | allowed | — | One of `LEADER_ARROWHEADS`. Defaults to `"closed-filled"`. |
-| `arrowSize` | required | — | The length of an arrowhead, or 0 for none. |
-| `landing` | required | — | The length of the landing, or 0 for none. |
-| `gap` | required | — | The gap between the end of the landing and the note. |
-| `attachment` | allowed | — | Where the landing meets the side of the note. Defaults to `"first-line"`. |
-| `direction` | allowed | — | `"horizontal"`, the default, or `"vertical"`: the landing meets the note's top or bottom. |
-| `verticalAttachment` | allowed | — | Where the landing meets a note above or below it. Defaults to `"center"`. `"center"`, `"line"` |
-| `frame` | allowed | — | True for a frame around each note, one gap outside it. Defaults to false. |
-| `shaft` | allowed | — | `"straight"`, the default, or `"curved"`: a curve through the tip, each bend and the landing. |
-| `block` | allowed | — | A block of the drawing its leaders hold in place of a note, as `{ block }` gives one. |
-| `blockConnection` | allowed | — | `"extents"`, the default, or `"insertion"`: how a block meets the landing. |
-| `blockScale` | allowed | — | What the block is scaled by, times `scale`, greater than 0. Defaults to 1. |
-| `scale` | allowed | — | What every size is multiplied by, greater than 0. Defaults to 1. |
-
-## d.tableStyle(style)
-
-Defines a table style: the text height of its cells, its margins, and the cell style of its
-title, its header and its data rows. A table names it by `style`. R2018 only.
-
-```ts
-d.tableStyle({ name: "SCHEDULE", textHeight: 0.1, title: { textHeight: 0.15 } });
+```blood
+d.image("aerial.png", (0.0, 0.0), pixels: (4000.0, 3000.0), width: 400.0, clip: [(20.0, 20.0), (380.0, 260.0)])
 ```
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `name` | required | required | `string` |
-| `textStyle` | allowed | allowed | The text style of its cells. Defaults to `"Standard"`. |
-| `textHeight` | required | required | The height of its text's capitals, for each kind of row that gives none of its own. |
-| `horizontalMargin` | allowed | allowed | The room between a cell's sides and its content. Defaults to a third of `textHeight`. |
-| `verticalMargin` | allowed | allowed | The room between a cell's top and bottom and its content. Defaults to a third of `textHeight`. |
-| `title` | allowed | allowed | `TableCellStyle` |
-| `header` | allowed | allowed | `TableCellStyle` |
-| `data` | allowed | allowed | `TableCellStyle` |
+| Option | Meaning |
+| --- | --- |
+| `pixels` | **Required.** The file's width and height in pixels. `file aerial.png` prints them. |
+| `width` | **Required.** How wide it is, in drawing units. |
+| `height` | How high it is. Defaults to the file's proportion. |
+| `rotation` | In degrees counterclockwise. |
+| `clip` | Two opposite corners of a rectangle, or the points of a polygon, in the drawing's coordinates. What is outside is hidden. |
+| `invert_clip` | True to hide what is inside instead. |
+| `transparent` | True to show what is behind a PNG's transparent pixels. |
 
-## d.table(options)
+## d.underlay(path, at)
 
-Draws a table on the current layer, its upper left corner at `at`: a title in one cell across
-its columns, a header row and data rows, each row a list of cells, one for each column, with
-`null` for a cell that another spans. The leading CAD app holds it as one table a drafter adds
-a row to, resizes and edits cell by cell. R2018 only.
+A page of a PDF file, by its path from this drawing's folder, with its lower left corner at `at` and one drawing unit
+to an inch of the page, times `scale`. Also takes the options of every entity. R2018 only.
 
-```ts
-d.table({
-  style: "SCHEDULE",
-  at: [1, 10],
-  columns: [0.6, 1.2, 2.4],
-  title: "DOOR SCHEDULE",
-  header: ["MARK", "SIZE", "NOTES"],
-  rows: [["D1", "3'-0\" x 7'-0\"", "SOLID CORE"]],
-});
+```blood
+d.underlay("arch.pdf", (0.0, 0.0), page: "2", page_size: (36.0, 24.0), scale: 48.0)
 ```
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `id` | allowed | allowed | A name for this entity that stays the same when the drawing's code changes around it: 1 to 64 letters A to Z or a to z, digits, `.`, `-` and `_`. No two entities of a drawing share one, whatever its case, in model space or in a block. |
-| `style` | required | required | A table style of the drawing. |
-| `rotation` | allowed | allowed | Degrees counterclockwise. Defaults to 0. |
-| `columns` | required | required | The width of each column, from the left. |
-| `title` | allowed | allowed | The title, in one cell across every column. Missing, the table has no title row. |
-| `titleHeight` | allowed | allowed | The least height of the title row. |
-| `header` | allowed | allowed | The header row, a cell for each column. Missing, the table has no header row. A cell that another spans is `null`. |
-| `headerHeight` | allowed | allowed | The least height of the header row. |
-| `rows` | required | required | The data rows, from the top, each with a cell for each column. A cell that another spans is `null`. |
-| `rowHeights` | allowed | allowed | The least height of each data row, or `null` for as tall as its cells need. |
-| `at` | required | required | The upper left corner of the table. |
-| `color` | allowed | allowed | A table has no color of its own: its style and its cells give its colors. |
-| `transparency` | allowed | allowed | A table has no transparency of its own: CAD programs plot its grid opaque. |
+| Option | Meaning |
+| --- | --- |
+| `page_size` | **Required.** The page's width and height in inches. `pdfinfo arch.pdf` prints them in points, 72 to an inch. |
+| `page` | The page's number from 1, as text. Defaults to `"1"`. |
+| `scale` | Drawing units to an inch of the page. Defaults to 1.0. |
+| `rotation` | In degrees counterclockwise. |
+| `clip` | As `image` takes it. |
+| `invert_clip` | As `image` takes it. |
+| `fade` | How far its colors are mixed toward white, from 0.0 to 80.0. |
+| `contrast` | How far its lightness keeps from a middle gray, from 20.0 to 100.0, the default. |
+| `monochrome` | True to plot it in grays. |
+| `on` | False to show its frame alone. |
 
-## d.leader(text, options)
+## d.dimension_style(name)
 
-Draws a leader on the current layer: the note `text`, one line or a list of lines from the
-top, joined by a shaft to each point `options.to` names. The shafts meet at `options.at`,
-where the landing starts, and the note is a gap past the landing's end. The leading CAD app
-holds it as one multileader, which a drafter moves and edits as one.
+Defines a dimension style, once. The sizes are what a dimension plots at, and `scale` multiplies each: for
+dimensions in model space that a viewport shows at 1:120, `scale: from_paper(1.0, "in", 120.0, "ft")?`. A
+drawing to a standard defines none: its dimensions name the standard's.
 
-```ts
-d.leader(["EXISTING WINDOW", "TO BE REPLACED"], { style: "NOTES", at: [40, 30], to: [32, 24] });
-d.leader("2x4 STUDS @ 16\" O.C.", { style: "NOTES", at: [40, 30], to: [[32, 24], [34, 20]] });
+```blood
+d.dimension_style("PLAN", text_height: 0.1, arrow_size: 0.1, extension_offset: 0.06, extension_beyond: 0.1,
+    text_gap: 0.05, precision: 4, units: "architectural", arrowhead: "architectural-tick", scale: 48.0)
 ```
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `style` | required | allowed | A leader style of the drawing. **With a standard** A leader style of the standard, by its id. Defaults to its `defaultLeaderStyle`. |
-| `width` | allowed | allowed | The width the note wraps at, greater than 0, in place of none: times the style's scale. **With a standard** The width the note wraps at on paper, greater than 0. |
-| `textStyle` | allowed | — | A text style of the drawing for the note, in place of its style's. |
-| `textHeight` | allowed | — | The height of the note's capitals, in place of its style's. |
-| `arrowSize` | allowed | allowed | The length of each arrowhead, in place of its style's. **With a standard** The length of each arrowhead on paper, in place of its style's. |
-| `landing` | allowed | allowed | The length of the landing, in place of its style's. **With a standard** The length of the landing on paper, in place of its style's. |
-| `gap` | allowed | allowed | The gap between the landing and the note, in place of its style's. **With a standard** The gap between the landing and the note on paper, in place of its style's. |
-| `id` | allowed | allowed | A name for the leader that no other entity of the drawing has. |
-| `color` | allowed | allowed | Its own color: an index from 1 to 255, `"ByLayer"`, the default, `"ByBlock"`, or a true color. R2018 only. |
-| `transparency` | allowed | allowed | Its own transparency: a whole percent from 0 to 90, `"ByLayer"`, the default, or `"ByBlock"`. R2018 only. |
-| `target` | allowed | allowed | Check each arrow against this entity alone. Give its id in the drawing, or its handle in the file an edit adds to or a plan is drawn over. |
-| `at` | required | required | Where the shafts meet and the landing starts. |
-| `to` | required | required | What the note names: the tip of each shaft, as `LeaderTargets` says, and at least one. |
-| `side` | allowed | allowed | Which side of `at` the note is on. Defaults to the side away from the first shaft: right when `at` is not to the left of the shaft's last point before it, or in a vertical style above when `at` is not below it. `"above"`, `"below"`, `"left"`, `"right"` |
-| `attachment` | allowed | allowed | Where the landing meets the side of the note. Defaults to its style's. |
-| `verticalAttachment` | allowed | allowed | Where the landing meets a note above or below it. Defaults to its style's. `"center"`, `"line"` |
-| `frame` | allowed | allowed | True for a frame around the note. Defaults to its style's. |
-| `mask` | allowed | allowed | A mask behind the note: `true` for the drawing's background, or `{ color, offsetFactor }`. |
-| `shaft` | allowed | allowed | How its shafts run through their points. Defaults to its style's. `"curved"`, `"straight"` |
-| `toFarSide` | allowed | allowed | The shafts of a second root on the note's far side, as `to` gives shafts: its point is worked out from the note, on its other side, or above or below it. |
-| `view` | — | allowed | In model space, the view the leader is read in, which `view()` returns. |
-| `role` | — | allowed | A text role of the standard for the note, in place of its style's. |
+| Option | Meaning |
+| --- | --- |
+| `text_height` | **Required.** The height of the text. |
+| `arrow_size` | **Required.** The length of an arrowhead, or 0.0 for none. |
+| `extension_offset` | **Required.** How far from its point an extension line starts. |
+| `extension_beyond` | **Required.** How far it runs past the dimension line. |
+| `text_gap` | **Required.** The gap between the dimension line and its text. |
+| `precision` | **Required.** 0 to 8: the decimals of a decimal measurement, or in architectural units the least fraction of an inch as a power of 2, so 4 is 1/16". |
+| `text_style` | A text style of the drawing. Defaults to `"Standard"`. |
+| `arrowhead` | Defaults to `"closed-filled"`. [Dimensions](dimensions.md) lists them. |
+| `scale` | Multiplies every size. Defaults to 1.0. |
+| `units` | `"decimal"`, the default, or `"architectural"`, feet and inches from a length in inches. |
+| `measurement_scale` | Multiplies a length before it is written, such as 12.0 for architectural units in a drawing in feet. |
+| `prefix` | Written before each measurement. |
+| `suffix` | Written after each, such as `"'"`. |
+| `suppress_zeros` | The zeros a decimal measurement leaves out: `"leading"`, `"trailing"` or `"both"`. |
+| `feet_inch_zeros` | The zeros an architectural one writes: `"inches"`, the default, as `4'-0"` and `6"`, `"feet"`, as `4'` and `0'-6"`, `"both"` or `"neither"`. |
+| `fraction` | `"inline"`, the default, `"stacked"` or `"diagonal"`. |
+| `fraction_scale` | A stacked fraction's height as a share of the text's, from 0.25 to 1.0. |
+| `text_placement` | `"above"` the line, the default, or `"centered"` in a break of it. |
+| `text_fit` | Text that doesn't fit stays `"inside"`, the default, goes `"outside"`, or goes outside on a `"leader"`. |
+| `text_move` | What follows a text that is moved: `"line"`, the default, `"leader"` or `"free"`. |
+| `dimension_lineweight` | Of the dimension line and arrowheads, in millimeters. |
+| `extension_lineweight` | Of the extension lines, in millimeters. |
+| `radial_text` | A radial dimension's text `"aligned"` along its line, the default, or `"horizontal"`. |
+| `jog_angle` | A jogged radius dimension's jog, from 5.0 to 90.0 degrees. Defaults to 45.0. |
+| `angle_units` | `"degrees"`, the default, `"degrees-minutes-seconds"`, `"grads"` or `"radians"`. |
+| `angle_precision` | An angle's decimals, 0 to 8. In degrees, minutes and seconds, 1 and 2 add the minutes, 3 and 4 the seconds, and more their decimals. |
+| `suppress_angle_zeros` | As `suppress_zeros`, for an angle. |
+| `text_mask` | True to hide what is behind the text. |
+| `mask_color` | A color index for that mask. |
+| `arc_symbol` | An arc length's symbol `"before"` its text, the default, `"above"` it, or `"none"`. |
 
-## d.layout(name, options?, draw)
+## Options of every dimension
 
-Adds a layout: a sheet of `options.paper` that the leading CAD app shows as a tab and plots as
-one page, at 1:1 on `DWG To PDF.pc3`. What `draw` draws goes on the sheet and not in model
-space, in the paper's units from the sheet's lower-left corner, and `sheet.viewport()`
-shows model space on it at a scale. Inside `draw` the current layer starts as `"0"`. A
-layout is defined once, and not inside a block or another layout. That app opens a drawing
-on its first layout.
+Each dimension takes these after its own, and `id`, `color`, `rgb` and `transparency` as every entity does.
 
-Drawn to a standard, a layout is on a sheet format of the standard, which gives its paper,
-its plot style table, its title block and its zones: `layout(name, { sheetFormat }, draw)`,
-or `layout(name, draw)` for the standard's `defaultSheetFormat`. The sheet's `zone()` and
-`drawingArea` lay it out, and `titleBlock()` places its title block.
+| Option | Meaning |
+| --- | --- |
+| `style` | A dimension style of the drawing. **Required** without a standard. With one, a style of it by its id, by default its `defaultDimensionStyle`. |
+| `view` | With a standard and in model space, the view it is read in. |
+| `text` | A text in place of the measurement, in which `<>` stands for it: `"<> TYP"`. |
+| `text_below` | Words under the dimension line. `<>` stands for the measurement where `text` holds none. |
+| `scale` | Its own overall scale in place of its style's. Not with a standard. |
+| `text_placement` | `"above"` or `"centered"`, in place of its style's. |
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `paper` | required | — | One of `PAPERS`, such as `"ARCH D"`. |
-| `plotStyle` | allowed | — | Defaults to `"monochrome.ctb"`, which plots every color in black. `"DWF Virtual Pens.ctb"`, `"Grayscale.ctb"`, `"acad.ctb"`, `"monochrome.ctb"` |
-| `sheetFormat` | — | allowed | A sheet format of the standard, by its id. Defaults to its `defaultSheetFormat`. |
+## d.linear_dimension(from, to, line)
 
-## d.build()
+The distance from `from` to `to` along X, Y or an angle, with its dimension line through the point `line`. Also
+takes the [options of every dimension](#options-of-every-dimension).
 
-## sheet.zone(name)
+| Option | Meaning |
+| --- | --- |
+| `along` | `"x"`, the default, or `"y"`. |
+| `angle` | In place of `along`, a direction in degrees counterclockwise from +X. |
+| `text_at` | Where to hold the text. Leave it out for automatic placement. |
+| `text_move` | What follows a moved text, in place of its style's: `"line"`, `"leader"` or `"free"`. |
 
-A zone of the layout's sheet format, a box of its drawing area that the sheet is laid out by,
-such as `views`. Under a standard alone.
+## d.aligned_dimension(from, to, offset)
 
-## sheet.titleBlock(fields?)
+The distance between two points, with its line `offset` to the left of the way from the first to the
+second, or to the right below 0. Also takes the options of every dimension.
 
-Places the layout's title block: the firm's drawing as an xref at its point, when the title
-block has one, and the block of its fields at `[0, 0]` over it, on the title block's layer. A
-field is filled from `fields`, then from `createDrawing`'s `fields`, then by the builder:
-under `sheetFiles` `"one-drawing"` the number is the layout's name, and the scale is the label
-of the one scale the layout's viewports show, or `AS NOTED` when they show more, which the
-builder writes when the layout's `draw` returns. Under a standard alone, once on a layout.
+| Option | Meaning |
+| --- | --- |
+| `text_at` | Where to hold the text. |
+| `text_move` | What follows a moved text. |
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `number` | — | allowed | The sheet's number. Under `sheetFiles` `"one-drawing"` it is the layout's name. |
-| `title` | — | allowed | `string` |
-| `project` | — | allowed | `string` |
-| `date` | — | allowed | `string` |
-| `scale` | — | allowed | Defaults to the label of the one scale the layout's viewports show, or `AS NOTED`. |
-| `drawnBy` | — | allowed | `string` |
-| `checkedBy` | — | allowed | `string` |
+## d.radius_dimension(center, point)
 
-## sheet.viewport(corner, width, height, view)
+The distance from `center` to a point of the circle, read with an R. Also takes the options of every
+dimension.
 
-Adds a viewport: a rectangle from its lower-left `corner`, in paper units, that shows
-model space about `view.center` at `view.ratio`. Its border is on the current layer, and
-its view is locked against zooming. Under a standard it shows the options' `view`, at the
-view's scale. One viewport of a view may take the view's id; the others give their own
-`id`. `frozenLayers` names the layers frozen here alone, by layer name or as `XREF|LAYER`
-for a declared xref, and `twist` turns the view that many degrees counterclockwise about
-`center`.
+| Option | Meaning |
+| --- | --- |
+| `text_from_center` | How far the middle of its text is from the center, along its line. Without it the text is outside the circle. |
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `center` | required | required | The point of model space shown at the middle of the viewport, in drawing units. |
-| `ratio` | required | — | How many times larger the model is than its plot, as `fromPaper` takes it: 120 for 1" = 10', 96 for 1/8" = 1'-0", 50 for 1:50. |
-| `id` | allowed | allowed | A name for the viewport that no entity and no other viewport of the drawing has. **With a standard** A unique viewport id. One viewport of the view may leave this out to take the view's id. |
-| `frozenLayers` | allowed | allowed | Layers frozen here alone, by layer name or as `XREF\|LAYER` for a declared xref. |
-| `twist` | allowed | allowed | How far the view is turned, in degrees counterclockwise, under a turn. Defaults to 0. |
-| `view` | — | required | The view the viewport shows, which `view()` returns. Its scale gives the ratio. |
+## d.diameter_dimension(center, point)
 
-## sheet.link(at, options)
+Twice the distance from `center` to `point`, read with a diameter sign. It takes the options of
+`radius_dimension`.
 
-Makes a place on the sheet go to a sheet when it is clicked in the PDF `toPDF` plots: the
-rectangle `at`, `[x0, y0, x1, y1]` in paper units, or the box of the entity whose `id` is `at`,
-drawn on this layout before the link. `options.layout` names the sheet it goes to, which may
-be drawn later, `view` a rectangle of that sheet's paper to show in place of the whole, and
-`title` what a viewer shows for the link. `lint` warns of a sheet the drawing lacks and of a
-rectangle off the paper.
+| Option | Meaning |
+| --- | --- |
+| `text_from_center` | As `radius_dimension` takes it. |
 
-| Option | Without a standard | With a standard | Meaning |
-| --- | --- | --- | --- |
-| `layout` | required | required | The name of the layout. |
-| `view` | allowed | allowed | The rectangle of its paper to show, `[x0, y0, x1, y1]` in its paper units. The whole sheet when left out. |
-| `title` | allowed | allowed | What a PDF viewer shows for the link. |
+## d.jogged_radius_dimension(center, point, start, jog)
+
+A radius whose center is far off: its line starts at `start`, jogs across at `jog` and runs on to
+`point`. It takes the options of every dimension.
+
+## d.angular_dimension(vertex, from, to, at)
+
+The angle at `vertex` between the lines to `from` and `to`, with its arc through `at`, which picks the
+angle. It takes the options of every dimension.
+
+## d.arc_length_dimension(center, radius, start_angle, end_angle, at)
+
+The length of an arc, as `arc` takes one, with its own arc through `at`. It takes the options of every
+dimension.
+
+## d.ordinate_dimension(feature, leader_end)
+
+The X or Y of `feature` from an origin, on a leader to `leader_end`. Also takes the options of every dimension.
+
+| Option | Meaning |
+| --- | --- |
+| `axis` | **Required.** `"x"`, with its leader along Y, or `"y"`. |
+| `origin` | The point it measures from. Defaults to `ORIGIN`. |
+| `text_at` | Where to hold the text. Its leader follows unless `text_move` is `"free"`. |
+| `text_move` | What follows a moved text. |
+
+## d.leader_style(name)
+
+Defines a leader style, once. Its sizes plot as a dimension style's do. A drawing to a standard defines none.
+
+```blood
+d.leader_style("NOTES", text_height: 0.1, arrow_size: 0.12, landing: 0.12, gap: 0.05)
+d.leader("EXISTING WINDOW\nTO BE REPLACED", style: "NOTES", at: (4.0, 3.0), to: (3.2, 2.4))
+```
+
+| Option | Meaning |
+| --- | --- |
+| `text_height` | **Required.** The height of the note's capitals. |
+| `arrow_size` | **Required.** The length of an arrowhead, or 0.0 for none. |
+| `landing` | **Required.** The length of the landing, or 0.0 for none. |
+| `gap` | **Required.** The gap between the landing and the note. |
+| `text_style` | A text style of the drawing. Defaults to `"Standard"`. |
+| `arrowhead` | Defaults to `"closed-filled"`. [Leaders](leaders.md) lists them. |
+| `attachment` | Where the landing meets the side of the note. Defaults to `"first-line"`. |
+| `direction` | `"horizontal"`, the default, or `"vertical"`, for a landing that meets the note's top or bottom. |
+| `vertical_attachment` | Where it then meets the note: `"center"`, the default, or `"line"`. |
+| `frame` | True for a frame around each note. |
+| `shaft` | `"straight"`, the default, or `"curved"`. |
+| `block` | A block its leaders hold in place of a note. |
+| `block_connection` | How a block meets the landing: `"extents"`, the default, or `"insertion"`. |
+| `block_scale` | Multiplies the block's size. |
+| `scale` | Multiplies every size. Defaults to 1.0. |
+
+## d.leader(text)
+
+A note joined by an arrow to each thing it names. A line feed in `text` starts a new line. The shafts meet at
+`at`, where the landing starts. CAD holds it as one multileader. Also takes `id`, `color`, `rgb` and
+`transparency`, as every entity does.
+
+| Option | Meaning |
+| --- | --- |
+| `at` | **Required.** Where the shafts meet and the landing starts. |
+| `to` | The tip of its one arrow. A leader needs `to`, `to_all` or `shafts`. |
+| `to_all` | The tips of several. |
+| `shafts` | A path for each arrow, from its tip through its bends: `[[(1.0, 1.0), (2.0, 3.0)]]`. |
+| `to_far_side` | The tips of a second landing, on the note's other side. |
+| `far_shafts` | Its paths, as `shafts` gives them. |
+| `style` | A leader style of the drawing. **Required** without a standard. With one, a style of it, by default its `defaultLeaderStyle`. |
+| `role` | With a standard, a text role for the note in place of its style's. |
+| `view` | With a standard and in model space, the view it is read in. |
+| `target` | The `id` of the entity that every arrow has to reach. The checks then look at that one alone. |
+| `side` | The side of `at` the note is on: `"left"`, `"right"`, `"above"` or `"below"`. Defaults to the side away from the first shaft. |
+| `width` | Where the note wraps. |
+| `attachment` | In place of its style's. |
+| `vertical_attachment` | In place of its style's. |
+| `shaft` | In place of its style's. |
+| `text_style` | In place of its style's. Not with a standard. |
+| `text_height` | In place of its style's. Not with a standard. |
+| `arrow_size` | In place of its style's. |
+| `landing` | In place of its style's. |
+| `gap` | In place of its style's. |
+| `frame` | True for a frame around the note. |
+| `no_frame` | True for none, where its style has one. |
+| `mask` | True to hide what is behind the note. |
+| `no_mask` | True for no mask. |
+| `mask_color` | A color index for the mask. |
+| `mask_offset` | How far the mask reaches, in text heights. |
+
+## d.leader_block(block)
+
+A leader that ends in a block, such as a bubble with a number, in place of a note. Also takes `id`, `color`, `rgb`
+and `transparency`, as every entity does.
+
+```blood
+d.block("BUBBLE") { d =>
+    d.circle((0.0, 0.0), 0.2)
+    d.attribute("NO", (0.0, 0.0), height: 0.15, align: "center", valign: "middle")
+}
+d.leader_style("TAGS", text_height: 0.1, arrow_size: 0.1, landing: 0.1, gap: 0.0)
+d.leader_block("BUBBLE", style: "TAGS", at: (4.0, 3.0), to: (2.0, 2.0), attributes: [("NO", "3")])
+```
+
+| Option | Meaning |
+| --- | --- |
+| `at` | **Required.** As `leader` takes it. |
+| `to` | As `leader` takes it. |
+| `to_all` | As `leader` takes it. |
+| `shafts` | As `leader` takes it. |
+| `to_far_side` | As `leader` takes it. |
+| `far_shafts` | As `leader` takes it. |
+| `attributes` | `(tag, value)` for each attribute of the block to set. |
+| `style` | As `leader` takes it. |
+| `view` | As `leader` takes it. |
+| `target` | As `leader` takes it. |
+| `side` | As `leader` takes it. |
+| `shaft` | In place of its style's. |
+| `arrow_size` | In place of its style's. |
+| `landing` | In place of its style's. |
+| `gap` | In place of its style's. |
+
+## d.table_style(name)
+
+Defines a table style. `title`, `header` and `data` each take a `CellStyle { ... }` of `text_style`, `text_height`,
+`align`, `valign`, `color`, `fill` and `lineweight`. R2018 only.
+
+| Option | Meaning |
+| --- | --- |
+| `text_height` | **Required.** The height of a cell's capitals, where its kind of row gives none. |
+| `text_style` | Defaults to `"Standard"`. |
+| `horizontal_margin` | The room at a cell's sides. Defaults to a third of `text_height`. |
+| `vertical_margin` | The room above and below its content. Defaults to the same. |
+| `title` | How the title's cell looks. |
+| `header` | How the header's cells look. |
+| `data` | How the other cells look. |
+
+## d.table()
+
+A table with its upper left corner at `at`, held as CAD's own table. R2018 only.
+
+```blood
+d.table_style("SCHEDULE", text_height: 0.1, title: CellStyle { text_height: 0.15 })
+d.table(style: "SCHEDULE", at: (1.0, 10.0), columns: [0.6, 1.2, 2.4], title: "DOOR SCHEDULE",
+    header: ["MARK", "SIZE", "NOTES"], rows: [["D1", "3'-0\" x 7'-0\"", "SOLID CORE"]])
+d.table(style: "SCHEDULE", at: (1.0, 6.0), columns: [1.0, 1.0],
+    cells: [[cell("SPANS BOTH", columns: 2, align: "center"), covered()], [cell("RED", color: 1), cell("PLAIN")]])
+```
+
+| Option | Meaning |
+| --- | --- |
+| `style` | **Required.** A table style of the drawing. |
+| `at` | **Required.** Its upper left corner. |
+| `columns` | **Required.** The width of each column. |
+| `rows` | Rows of text, a text for each column. |
+| `cells` | Rows of cells, for more than text: `cell(text)` with `columns` and `rows` to span, `align`, `valign`, `text_height`, `color`, `fill`, `block` and `block_scale`, and `covered()` for each cell another spans. They follow `rows`. |
+| `title` | The title, in one cell across every column. |
+| `title_cell` | The title as a list of one `cell()`. |
+| `title_height` | The least height of the title's row. |
+| `header` | The header row's texts. |
+| `header_cells` | The header row as cells. |
+| `header_height` | Its least height. |
+| `row_heights` | The least height of each row, or 0.0 for as tall as its cells need. |
+| `rotation` | In degrees counterclockwise. |
+| `id` | As every entity takes it. |
+
+## d.layout(name) { d, sheet => ... }
+
+Adds a sheet, which CAD shows as a tab and plots as one page at 1:1. What it draws is in the paper's units
+from the sheet's lower left corner, and starts on layer `0`. `sheet` has `width`, `height`, `name`, `paper`, `units` and, with a
+standard, `drawing_area`. A layout is defined once, and not inside a block or another layout.
+`begin_layout(name)`, `d.sheet()` and `end_layout()` do the same for one drawn over several functions.
+
+```blood
+d.layout("A-101", paper: "ARCH D") { d, sheet =>
+    d.rect((0.5, 0.5), sheet.width - 1.0, sheet.height - 1.0)
+    d.on("VIEWPORTS", plot: false) { d => d.viewport((1.0, 1.0), 20.0, 20.0, center: (30.0, 20.0), ratio: 48.0) }
+}
+```
+
+| Option | Meaning |
+| --- | --- |
+| `paper` | A size such as `"ARCH D"`, `"ANSI B"` or `"ISO A1"`. **Required** without a standard. |
+| `plot_style` | `"monochrome.ctb"`, the default, which plots every color in black, `"acad.ctb"`, `"Grayscale.ctb"` or `"DWF Virtual Pens.ctb"`. Not with a standard. |
+| `sheet_format` | With a standard, a sheet format of it. Defaults to its `defaultSheetFormat`. |
+
+## d.begin_layout(name)
+
+Opens a sheet that a later `end_layout()` closes. It takes the options of `layout`.
+
+## d.end_layout()
+
+Closes the sheet that `begin_layout()` opened.
+
+## d.sheet()
+
+The sheet being drawn, as `layout` gives it.
+
+## d.zone(name)
+
+A zone of the sheet's format, such as `views`, with `left`, `bottom`, `right`, `top`, `width` and `height`. With a standard only.
+
+| Option | Meaning |
+| --- | --- |
+| `sheet_format` | The format to look in before a layout is open. |
+
+## d.title_block()
+
+Places the sheet's title block, once. A field comes from these, then from the drawing's `fields`, then from the
+builder: the number is the layout's name under `sheetFiles` `"one-drawing"`, and the scale is the one its viewports
+show, or `AS NOTED` for several. With a standard only.
+
+| Option | Meaning |
+| --- | --- |
+| `number` | The sheet's number. Not under `"one-drawing"`. |
+| `title` | The sheet's title. |
+| `project` | The project's name. |
+| `date` | The date of issue. |
+| `scale` | In place of the one worked out. |
+| `drawn_by` | Who drew it. |
+| `checked_by` | Who checked it. |
+| `fields` | `(tag, value)` for the others. |
+
+## d.viewport(corner, across, up)
+
+A window on the model from its lower left corner on the sheet. Its border is on the current layer, so draw it on one
+that doesn't plot.
+
+| Option | Meaning |
+| --- | --- |
+| `center` | **Required.** The model point in its middle. |
+| `ratio` | Model size over paper size in one unit: 120.0 for 1" = 10', 96.0 for 1/8" = 1'-0", 50.0 for 1:50. **Required** without a standard. |
+| `view` | The view it shows, which gives the ratio. **Required** with a standard. |
+| `id` | Its own name. One viewport of a view can take the view's. |
+| `frozen_layers` | Layers hidden here alone, by name or as `XREF\|LAYER`. |
+| `twist` | How far the view is turned, in degrees counterclockwise about `center`. |
+
+## d.link(id)
+
+Makes an entity of this sheet, by its `id`, go to another sheet when it is clicked in the PDF.
+`link_area((left, bottom, right, top), layout: ...)` does the same for a part of the sheet.
+
+| Option | Meaning |
+| --- | --- |
+| `layout` | **Required.** The sheet it goes to, which can be drawn later. |
+| `view` | The part of that sheet to show, as `(left, bottom, right, top)` in its paper units. |
+| `title` | What a viewer shows for the link. |
+
+## d.link_area(area)
+
+Makes a part of this sheet, as `(left, bottom, right, top)`, go to another sheet. It takes the options of `link`.
+
+## d.problem()
+
+The first refused call as an `Option<DrawingError>`, or `.None`. Calls after it did nothing. The command reports
+it, so a drawing file seldom asks.
+
+## d.build()?
+
+The drawing as JSON, or the first problem. A drawing file returns `d` and doesn't call it.
+
+## d.into_model()?
+
+The drawing as a `DrawingModel`, for a program of your own: `to_dxf()?`, `to_dwg()?`, `to_svg()?`, `to_pdf()?` and `lint()`.

@@ -33,8 +33,6 @@ function checkCommand(manifest) {
   assert.equal(existsSync(join(folder, "resvg")), false);
   assert.equal(existsSync(join(folder, "module-host.mjs")), native);
   assert.equal(existsSync(join(folder, "reader-host.mjs")), native);
-  assert.equal(existsSync(join(folder, "execute-host.mjs")), native);
-  assert.equal(existsSync(join(folder, "execute-program.mjs")), native);
 
   if (!native) {
     assert.equal(manifest.bin["tsdraft-blood"], undefined);
@@ -57,15 +55,8 @@ function checkCommand(manifest) {
     assert.ok(readFileSync(join(folder, file)).equals(source), file);
   }
 
-  // Only the trusted program test here gives its child a path to Node.
-  // Confirm the installed runtime can load inside node_modules.
-  execFileSync(process.execPath, [join(root, "blood/check-mcp-execute.mjs"), executable], {
-    cwd: project,
-    stdio: "inherit",
-  });
-
   // Start the data commands from outside the build tree with an empty path.
-  for (const name of ["command", "render-command", "mcp-transport", "dev-command"]) {
+  for (const name of ["command", "render-command", "dev-command"]) {
     execFileSync(process.execPath, [join(root, "blood", "check-" + name + ".mjs"), executable], {
       cwd: project,
       env: { ...process.env, PATH: "" },
