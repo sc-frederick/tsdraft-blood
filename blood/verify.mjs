@@ -179,8 +179,8 @@ const words = (text) => text.split(" ");
 
 function unit() {
   for (const script of generated) run("node", words(script));
-  run("blood", ["test"]);
-  run("blood", ["test", "--engine", "native"]);
+  run("blood", ["test", "--timeout", "120"]);
+  run("blood", ["test", "--engine", "native", "--timeout", "120"]);
   run("blood", ["check"]);
   run("blood", ["lint"]);
 }
