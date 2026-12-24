@@ -85,9 +85,8 @@ measured within 5% from run to run in a sandbox.
 
 Each limit is about 1.3 times the ratio when it was set. It catches a job that
 gets clearly slower, such as the builder going back through Blood, and not a
-few percent. For those, compare the ratios in the logs of two runs. `toSVG`,
-`lintEdit`, `checkDrawingRead` and `checkEditedCopy` are measured but have no
-limit yet.
+few percent. For those, compare the ratios in the logs of two runs. `lintEdit`,
+`checkDrawingRead` and `checkEditedCopy` are measured but have no limit yet.
 
 A change that makes a job faster should lower its limit in the same PR, or the
 gain can be lost without anyone noticing. This takes the result of that PR's
