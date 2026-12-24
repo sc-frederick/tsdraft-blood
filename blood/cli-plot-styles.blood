@@ -1,0 +1,107 @@
+// An edit's drawing can name a plot style table from another machine. Only
+// its file name is matched with the project's files. The folder in the
+// drawing is never followed, and neither is a link.
+namespace tsdraft
+
+priv const CPS_FILE: u64 = 1048576
+
+priv struct CpsFound {
+    path: str
+    /// 0 beside the source, 1 in the project's own folder, 2 elsewhere.
+    rank: u64
+    ambiguous: bool = false
+}
+
+priv struct CpsSearch {
+    beside: str
+    project: str
+    wanted: Set<str> = Set.new()
+    found: std.BTreeMap<str,CpsFound> = std.BTreeMap.new()
+    visited: Set<str> = Set.new()
+    left: u64 = 4096
+    capped: bool = false
+}
+
+priv fn CpsSearch.visit(mut s: CpsSearch, folder: str, depth: u64) needs { std.sys.Fs } {
+    if s.capped || depth > 4 || !s.visited.insert(folder.clone()) { return }
+    let rank: u64 = if folder == s.beside { 0 } else if folder == s.project { 1 } else { 2 }
+    let list = std.sys.Fs.list(folder) ?? return
+    let children: Vec<str> = []
+    for entry in list {
+        if s.left == 0 { s.capped = true; break }
+        s.left -= 1
+        let path = std.path.join(folder,entry.name)
+        if entry.kind == .Dir {
+            if entry.name != "node_modules" && !entry.name.starts_with(".") { children.push(move path) }
+            continue
+        }
+        let key = std.text.lower(entry.name)
+        if entry.kind != .File || !s.wanted.contains(key) { continue }
+        let old = s.found.get_cloned(key)
+        if old is .Some(had) && rank > had.rank { continue }
+        let ambiguous = if old is .Some(had) { rank == had.rank && had.path != path } else { false }
+        s.found.insert(move key,CpsFound { path:move path,rank,ambiguous })
+    }
+    for child in children { s.visit(child,depth+1) }
+}
+
+/// The tables the layouts name, as base64 by their lower-case file names. One
+/// beside the source wins, then one in the project's folder. Elsewhere a name
+/// must be found once. An empty value is a file that is there and can't be used.
+priv fn cli_plot_styles(root: str, source: str, layouts: std.json.DocNode, mut watched: DevFiles) -> Map<str,str>
+    needs { std.sys.Fs } fails { DrawingError } {
+    let files: Map<str,str> = Map.new()
+    let project = std.sys.Fs.resolve(root) ?? return files
+    let real = std.sys.Fs.resolve(source) ?? return files
+    let s = CpsSearch { beside:std.path.parent(real) ?? return files,project }
+    let it = layouts.elems()
+    while it.next(layouts) is .Some(layout) {
+        let name = std.text.lower(le_table_name(cad_str(layout,"plotStyleTable")))
+        if !cad_str(layout,"plotStyleTable").is_empty() && name.ends_with(".ctb") { s.wanted.insert(move name) }
+    }
+    if s.wanted.is_empty() { return files }
+    // A source may sit deep in a job, below where the search of the project stops.
+    let beside = s.beside.clone()
+    if pm_inside(s.project,beside) { s.visit(beside,0) }
+    let top = s.project.clone()
+    s.visit(top,0)
+    let room = 16*CPS_FILE
+    for (name,found) in s.found.entries_cloned() {
+        files.insert(name.clone(),"")
+        if found.ambiguous || (found.rank == 2 && s.capped) { continue }
+        dev_files_record(mut watched,found.path,dev_version(found.path))?
+        let data = std.sys.Fs.read_regular_bounded_nofollow(found.path,CPS_FILE) ?? continue
+        if data.len() > room { continue }
+        room -= data.len()
+        files.insert(name.clone(),std.enc.base64_str(data,.Standard))
+    }
+    files
+}
+
+test "a table beside the source wins over the project's own and one elsewhere" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-ctb")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(tmp.path())?
+        for folder in ["a","b","input"] { std.sys.Fs.make_dir_all(std.path.join(dir,folder))? }
+        let source = std.path.join(dir,"input/plan.dxf")
+        std.sys.Fs.write(source,b"")?
+        let sheets = read_json("[{\"plotStyleTable\":\"..\\\\elsewhere\\\\Test.ctb\"},{}]")?
+        let watched = DevFiles {}
+        assert cli_plot_styles(dir,source,sheets.root(),mut watched)?.len() == 0
+        std.sys.Fs.write(std.path.join(dir,"a/Test.ctb"),b"dark")?
+        assert cli_plot_styles(dir,source,sheets.root(),mut watched)?.get_cloned("test.ctb") == .Some("ZGFyaw==")
+        // Two of one name are neither.
+        std.sys.Fs.write(std.path.join(dir,"b/test.ctb"),b"light")?
+        assert cli_plot_styles(dir,source,sheets.root(),mut watched)?.get_cloned("test.ctb") == .Some("")
+        std.sys.Fs.write(std.path.join(dir,"Test.ctb"),b"dark")?
+        assert cli_plot_styles(dir,source,sheets.root(),mut watched)?.get_cloned("test.ctb") == .Some("ZGFyaw==")
+        std.sys.Fs.write(std.path.join(dir,"input/test.ctb"),b"light")?
+        assert cli_plot_styles(dir,source,sheets.root(),mut watched)?.get_cloned("test.ctb") == .Some("bGlnaHQ=")
+        // One too large to read stands in the way of the others.
+        let large: Vec<u8> = []
+        for _ in 0..CPS_FILE+1 { large.push(0) }
+        std.sys.Fs.write(std.path.join(dir,"input/test.ctb"),large)?
+        assert cli_plot_styles(dir,source,sheets.root(),mut watched)?.get_cloned("test.ctb") == .Some("")
+    }
+}

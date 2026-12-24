@@ -173,27 +173,9 @@ alone. Attach references with `--xref NAME=FILE`. The built-in reader opens
 only the files you name. The original `shows REQUEST.json READ.json` form also
 works with a saved read.
 
-For a trusted third-party reader, run `"$cli" shows plan.dwg --reader ./my-reader`
-or name an installed package instead of a directory. The package declares
-`tsdraft.readers` in its manifest and exports `readDrawingFile` for each
-supported extension. The command starts the reader in a separate Node process
-with restricted file access and a two-minute time limit. Only select code
-you trust. DXF always uses the built-in reader. Only the operator can choose
-a reader package.
-
-`render` and `dev` accept the same `--reader PACKAGE|DIR` option with a local
-CAD file or an explicit `--input edit-module`. The reader also applies to
-the project's CAD references. For example, to preview the host and its DWG
-reference together, run
-
-```sh
-"$cli" render host.dxf --xref Part=plan.dwg --reader ./my-reader --out preview
-```
-
 ### Preview and write a checked copy
 
-Use an edit plan from the [edit builder](reader-sdk-edit.blood) or the npm
-API. Its SHA-256 must match the source. Preview it before saving the copy.
+Use an edit plan from the [edit builder](reader-sdk-edit.blood). Its SHA-256 must match the source. Preview it before saving the copy.
 
 ```sh
 "$cli" render source.dwg --edit plan.json --changes --out preview
@@ -217,14 +199,13 @@ For a saved JSON plan, only the command line selects the source file.
 
 ### Run a project’s edit programs
 
-Run `write` with one or more trusted TypeScript or JavaScript edit programs.
-The command uses the same module host as `render --input edit-module`. Install
-Node and keep the renderer beside the command. Only run programs you trust.
+Run `write` with one or more [edit files](DRAWING-FILES.md). Each is compiled and run with your
+permissions, so only write with files you trust.
 For a JSON drawing, `write drawing.json` still writes DXF to stdout.
 
 ```sh
-"$cli" write job/revise.ts job/host.ts --root plans --out revisions/r2
-"$cli" write job/revise.ts --in-place --out revisions/proofs
+"$cli" write job/revise.blood job/host.blood --root plans --out revisions/r2
+"$cli" write job/revise.blood --in-place --out revisions/proofs
 ```
 
 The first form writes checked copies, rendered sheets and a record for
@@ -233,14 +214,7 @@ sources and named sheets. Output defaults to `out` under the common folder
 of the edit programs. Use `--timeout MS` to change the five-minute job limit.
 The JSON result gives the resolved `root`, `out` and a `files` entry for each
 program. A refusal exits with status 2. Blood checks the whole job before
-publishing any copy. The npm command can still publish independent copies
-when a different edit fails.
-
-To use a trusted reader for a DWG edit, pass `--reader PACKAGE|DIR` to `write`.
-The reader must provide a matching DWG editor. Blood must be able to read
-the file independently. It compares both readers' results, validates the
-edited copy and checks the sheets that show it. A matching file hash alone
-cannot establish that the geometry matches.
+publishing any copy.
 
 **With `--in-place` the command replaces the original drawings.** For each
 file it moves the previous version to a sibling `.bak` with the same stem,
@@ -261,7 +235,7 @@ trusted edit program as described below. Both forms can appear together.
 
 ```sh
 "$cli" write-job --project-dir plans --out revisions/r1 \
-  --module plans/floor.edit.ts \
+  --module plans/floor.blood \
   --edit plans/sheets/A101.dxf plans/host.json
 ```
 
@@ -354,12 +328,10 @@ Choose one source for CAD references per command.
 
 These commands **execute code with your account’s permissions**. Only use
 them for programs you trust. Saved JSON and CAD inputs never select a program.
-The standalone MCP server accepts data files by default. An operator can
-[register trusted modules](#register-a-trusted-module-with-mcp) at startup.
 
 ```sh
 "$cli" render --input program ./blood/dist/author --out figures --pdf
-"$cli" dev --input module examples/plan-set/set.ts --port 0
+"$cli" dev ../examples/shower/shower.blood --port 0
 ```
 
 Use `--input program` for an executable built with Blood. It runs from the
@@ -368,35 +340,16 @@ format 0 drawing to stdout, or an object containing `drawing` and optional
 `xrefs`, `intent` and `standard`. Send logs to stderr. The command checks and
 renders the result in Blood. Rebuild the executable to update a live preview.
 
-Use `--input module` for TypeScript or JavaScript. Keep `module-host.mjs` and
-`module-guards.mjs` next to the executable and make Node 22.18 or newer available on `PATH`. The module
-can export a drawing or a zero-argument function returning one, including an
-async function. Named exports `xrefs`, `intent` and `standard` supply the same
-inputs as the program form. Export plain data. Explicit maps and checks on
-the command line take precedence. Preview tracks local module imports,
-including missing files. For drawings built with `tsdraft` it also serves
-source locations for entities, layouts and viewports at `/calls.json`. The
-locations and the pictures always refer to the same displayed build.
-
-For trusted modules, `render --check` runs the project's TypeScript compiler
-with `--noEmit`. The report includes `typescript.ok` and either diagnostics
-or a setup error. The compiler has its own 60 second limit. A type error
-doesn't prevent a preview. Only use this option with a project you trust,
-including its installed dependencies.
-
-For a trusted TypeScript file exporting `editDrawing(...)`, use the same
-Node setup. The source path is relative to the module. Blood reads that
-DXF or DWG and passes its geometry to the edit callback, runs the checks
-and produces the previews or verified copy. The module runs once per build.
+A [drawing file or an edit file](DRAWING-FILES.md) needs no `--input`. The command compiles it with
+the library beside it, and `dev` also serves the line that drew each entity at `/calls.json`.
 
 ```sh
-"$cli" render --input edit-module job/revise.ts --changes --out preview
-"$cli" render --input edit-module job/revise.ts --changes --dwg job/checked.dwg
-"$cli" dev --input edit-module job/revise.ts --project-dir job --project-xrefs
-"$cli" write-edit --module job/revise.ts --out job/revised.dwg
+"$cli" render job/revise.blood --changes --out preview
+"$cli" render job/revise.blood --changes --dwg job/checked.dwg
+"$cli" write-edit --module job/revise.blood --out job/revised.dwg
 ```
 
-Use `--dxf NEW.dxf` or `--dwg NEW.dwg` with `render --input edit-module` to
+Use `--dxf NEW.dxf` or `--dwg NEW.dwg` on an edit file to
 save a copy in the source format. Blood uses the exact plan it previewed.
 It runs the five write checks, including proof of the affected sheets, before
 publishing the copy. A refused copy leaves
@@ -406,9 +359,9 @@ Use `write` to keep the proof sheets and their record.
 For a callback that uses its third argument, the same `--xref`, `--xrefs`
 and `--project-dir DIR --project-xrefs` options also work on `write-edit
 --module`. Its output must have a new name. A stale source hash prevents
-publication. The standalone MCP server never runs modules.
+publication.
 
-The program has 120 seconds for `render` and `write-edit` or 10 seconds for `dev` by default.
+The program has 10 seconds in `render` and `dev`, and 120 in `write-edit`, by default.
 Set `--timeout MS` from 1 to 600000 to change the budget. A timed-out program
 is terminated with its process group. Blood rejects output over 64 MiB,
 including the drawing or edit plan, which must fit in 16 MiB.
@@ -454,7 +407,7 @@ request and discards the cache when a new drawing replaces the old one.
 
 The endpoints follow the npm dev protocol, including `/events`,
 `/state.json?after=1` and build-specific picture URLs. Saved models have no
-JavaScript call sites. A build or plot runs synchronously. Use `--timeout MS`
+lines of source to name. A build or plot runs synchronously. Use `--timeout MS`
 to reject late renders before display. The limit does not interrupt an active
 drawing computation. Stop with Ctrl+C.
 
@@ -488,67 +441,9 @@ reference maps, edits and export destinations. The server processes tool calls
 one at a time, checks the render time limit before writing and can cancel a
 queued call in the same input batch. It cannot interrupt an active build.
 
-### Register a trusted module with MCP
-
-By default, the standalone server never runs project code. To let clients
-run particular drawing or edit files, name them at startup. Only do this
-for a trusted project and trusted clients. The Node process can access your
-files and environment. Registration trusts the current code at each path,
-including changes and imports, for the life of the server.
-
-```sh
-blood/dist/tsdraft mcp --module plan.ts --edit-module revision.mjs --check
-```
-
-Each `render` request must give both `file` and the registered `input` kind.
-The first example runs the project compiler because the operator also gave
-`--check`. The second saves a new copy of an edited drawing and returns the
-preview. The edit source and output must be in the project.
-
-```json
-{ "file": "plan.ts", "input": "module", "check": true, "pdf": true }
-```
-
-```json
-{ "file": "revision.mjs", "input": "edit-module", "dxf": "result.dxf" }
-```
-
-These calls need the same module host and optional render tools as the CLI.
-
-### Register a trusted reader with MCP
-
-Start the server with `tsdraft mcp --reader ./my-reader` to read DWG
-files and DWG references with that package. The server resolves the package
-once, relative to its working directory. Both `shows` and `render` use it
-automatically. A client can include `"reader": "./my-reader"` to require
-the exact registration. Other names or spellings fail. Clients cannot
-register a package. DWG edits also need a trusted edit module, a paired
-editor and a new output path.
-
-### Run trusted client programs with MCP
-
-**Only start `tsdraft mcp --execute` for fully trusted clients.**
-This flag lets any connected client run arbitrary JavaScript with your OS
-permissions, including access to files outside the project, the network and
-environment variables. The project path checks on the drawing helpers cannot
-restrict what a program itself does. Leave the flag off for data files or
-when you only want to permit specific registered modules.
-
-Each `execute` call runs an async function body in a fresh Node process. The
-native npm archive includes the runtime. From a checkout, build the package
-and the standalone command first. For example, in a project with `plan.dxf`,
-send the tool these arguments.
-
-```json
-{ "code": "const r = await shows('plan.dxf'); return r.entities.length" }
-```
-
-The server handles one call at a time. The time limit defaults to 120 seconds.
-Set `timeout` in milliseconds up to 600000. A program can call the drawing
-helpers up to 256 times. `render` can run a drawing or edit module registered
-at startup. Add `--check` to enable the project's TypeScript `check()` helper.
-Return a JSON value of up to 40,000 characters and use `show` for up to eight
-PNGs. The combined messages must fit the 64 MiB transport limit.
+`execute` compiles and runs the Blood program a client sends. The compiler refuses it files,
+processes and the network, but that is not a sandbox. Start with `--no-execute` for a client you
+don't trust.
 
 ### Manage feedback
 

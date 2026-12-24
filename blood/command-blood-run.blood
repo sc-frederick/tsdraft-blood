@@ -1,13 +1,53 @@
 // Run a compiled drawing as a separate process and read its records.
 namespace tsdraft
 
+// A drawing that never ends must not outlive the command, however that ends.
+// Linux ends it with its parent, which `tsdraft hold` asks for before it turns
+// into the drawing. Elsewhere it may use the seconds of its limit and no more.
 priv fn blood_start(program: BloodProgram, timeout: u64) -> std.sys.IoChild
     needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = std.sys.command(program.exe)
+    let me = std.sys.Process.self_path() ?? ""
+    let cmd = if std.os.target() is .Linux && (std.path.file_name(me) ?? "") == "tsdraft" {
+        let c = std.sys.command(me)
+        c.args = ["hold","${std.sys.Process.pid()}",program.exe.clone()]
+        move c
+    } else if std.os.target() is .MacOs {
+        let c = std.sys.command("/bin/sh")
+        c.args = ["-c","ulimit -t \"$$1\"; exec \"$$0\"",program.exe.clone(),"${timeout/1000000000+5}"]
+        move c
+    } else { std.sys.command(program.exe) }
     cmd.timeout_ns = timeout
     let options = std.sys.SpawnOptions.piped()
     options.stderr = .MergeStdout
     std.sys.spawn_io(cmd,options)?
+}
+
+pub shareable extern service DrawingHold {
+    @target(os = "linux")
+    priv fn prctl(nr: i64, ...option: i64, value: i64) -> i64 fails { std.os.Errno } = "syscall"
+    @target(os = "linux")
+    priv fn parent(nr: i64) -> i64 = "syscall"
+}
+
+/// `tsdraft hold PARENT PROGRAM`: become the drawing's program, and end with the parent.
+priv fn blood_hold(args: [str]) -> u8 needs { std.sys.Env,std.sys.ProcSys,DrawingHold } {
+    let parent = std.num.parse_u64(args[1]) ?? return 2
+    let why = try {
+        if std.os.target() is .Linux {
+            let (option,asked) = match std.os.host_arch_raw() {
+                .Some(.X86_64) => (157i64,110i64)
+                .Some(.Aarch64) => (167i64,173i64)
+                .None => fail std.os.Errno { code:std.os.ENOSYS }
+            }
+            let _ = DrawingHold.prctl(option,1,9)? // PR_SET_PDEATHSIG, SIGKILL
+            // It may have ended before that.
+            if DrawingHold.parent(asked) != parent.to_i64() { return 2 }
+        }
+        std.sys.exec_replace(args[2],[args[2].clone()],std.sys.Env.snapshot())?
+        0i64
+    } catch { std.os.Errno { code } => code.to_i64() }
+    // The command that started this one tells the user the exit code.
+    if why == std.os.ENOENT.to_i64() { 127 } else { 2 }
 }
 
 // Read up to the end of one record, or to the end of the output if the

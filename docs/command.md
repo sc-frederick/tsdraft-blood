@@ -188,6 +188,7 @@ TSDRAFT_SESSION=off tsdraft render lot.blood   # render without starting one
 `tsdraft dev plan.blood` serves the drawing at `http://127.0.0.1:4610`, or the next free port, and
 draws it again on each save. It is for a person watching. An agent uses `render`.
 
+- It prints a line for each build, and ends when what it prints to has closed.
 - Tabs switch between model space and the sheets. Layers can be hidden.
 - Click a problem to find its entity. Click an entity to copy its file and line for the agent.
 - Shift-drag copies a rectangle for `--view`.
@@ -340,7 +341,7 @@ tsdraft render plan.blood --ratio 480 --over inputs/survey.dxf --over-skip TOPO-
 
 With `--ratio`, text needs
 [1/32 in of clearance on paper](text.md#clear-on-paper-under-a-plot-scale). A background never warns
-about itself.
+about itself. For a DXF or DWG, `--ratio` only reports text over lines in model space.
 
 In a warning, `overHandle` names its entity. An edit file gives its `ratio` in
 `source()` and needs neither option.
