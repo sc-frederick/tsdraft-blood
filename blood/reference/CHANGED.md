@@ -213,3 +213,4 @@ everything. All 29 were compared with TypeScript 0.9.1 on the same sheets:
 - `command-feedback` 24, removed: it depends on the time of day. command-feedback-tests.blood tests the limit of reports in an hour
 - `command` 48 49 50 51 52, removed: the pages teach Blood now, and command-docs-tests.blood and docs-loop-tests.blood test them
 - `cli-project-fonts` 1 3 5 14, removed: they ran resvg itself. Blood's PNGs are compared with resvg's in data/png
+- Calls `picture-api` 0 and 10: a hatch loop has no `flags` in the drawing of a read, as in TypeScript 0.9.1. Its `pictureDrawing` was run on the input of both and gives the same loops
