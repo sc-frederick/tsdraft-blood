@@ -905,7 +905,7 @@ The drawing as a `DrawingModel`, for a program of your own: `to_dxf()?`, `to_dwg
 | `paper_size("ARCH D")` | A paper's `units`, `width` and `height`, or `.None`. `PAPERS` lists the names. |
 | `cap_height_of("Arial")` | How tall a TrueType font's capitals are, as a share of its size. `FONTS` lists the fonts. |
 | `measure_text(TextToMeasure { value, height })` | A text's `length` and corners. `measure_paragraph` and `layout_paragraph` do the same for a paragraph. |
-| `TextFace.read(name, bytes)?` | A font file's measurements, for the `face` of a text to measure. |
+| `TextFace.read(name, bytes)?` | A font file's measurements, for the `face` of a text to measure or the `fonts` of `ReadOptions`. |
 | `raster_size(bytes)` | An image file's width and height in pixels, or `.None`. |
 | `sweep(start, end)` | The counterclockwise turn from one angle to another, in degrees. |
 | `bulge_through(from, through, to)?` | The bulge of the arc through three points. |

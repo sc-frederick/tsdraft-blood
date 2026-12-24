@@ -79,7 +79,7 @@ each version, taking turns on one core:
 | `idHandle`, `sweep`, `rasterSize`, `bulgeThrough` | 9 | `id_handle`, `sweep`, `raster_size`, `bulge_through` | ok |
 | `readDXF`, `readDWG`, `sheetShows`, `nearPoint`, `xrefAreas`, `readPicture`, `pictureDrawing` | 25 | `ReadDrawing` | ok |
 | `parseLinetypes`, `parsePatterns` | 3 | `d.linetypes`, `d.patterns`, or `parse_definitions` for JSON | ok |
-| `readTextFont`, `withTextFonts` | 2 | `TextFace`, given to a measuring call | ok |
+| `readTextFont`, `withTextFonts` | 2 | `TextFace`, given to a measuring call or in `fonts` of `ReadOptions` | ok |
 
 The remaining exports of `src/index.ts` read, edit or write files, or are parts of the renderer. They
 belong to the reading, command and tools tracks.

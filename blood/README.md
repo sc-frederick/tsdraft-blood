@@ -128,7 +128,8 @@ model and layout SVGs together with `pictures()`, plot a PDF and write DXF and
 DWG. The DWG writer applies its additional format checks before emitting bytes.
 
 For existing CAD files, [ReadDrawing.open](reader-sdk.blood) takes the filename
-and the bytes. The [reader example](examples/reader/main.blood) shows queries,
+and the bytes, and `fonts` in its options for styles in a font tsdraft doesn't ship.
+The [reader example](examples/reader/main.blood) shows queries,
 sheets, geometry, workbook data, previews and edits. Geometry retention defaults
 to on in the SDK. [Query](reader-sdk-query.blood) or inspect a small region with
 `near` and `shown` before making changes. The [edit builder](reader-sdk-edit.blood)
