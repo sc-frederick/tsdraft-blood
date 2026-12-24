@@ -195,9 +195,12 @@ priv fn render_plot(fonts: CliProjectFonts) -> Plotter fails { DrawingError } {
     move plot
 }
 
+/// Whether every PDF it began was made. A sheet that can't be plotted keeps its pictures, and
+/// costs the other sheets only the set, which would lack a page.
 priv fn render_sheets(mut outputs: DxJson, req: RenderRequest, doc: std.json.Doc,
-    framed: FramedPicture, pictures: DrawingPictures, blocked: str, mut files: RenderQueue) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { DrawingError, std.sys.IoError } {
+    framed: FramedPicture, pictures: DrawingPictures, blocked: str, mut files: RenderQueue) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { DrawingError, std.sys.IoError } {
     let name = req.stem
+    let before = std.mem.replace(mut outputs.fields,"")
     outputs.text("svg",render_queue_text(mut files,std.path.join(req.dir,"$name.svg"),framed.svg)?)
     let sheets: Vec<str> = []
     let taken: Vec<str> = []
@@ -214,6 +217,7 @@ priv fn render_sheets(mut outputs: DxJson, req: RenderRequest, doc: std.json.Doc
     last_picture(mut files.track,"",name,framed.svg)
     let plotting = req.pdf && blocked.is_empty() && !pictures.layouts.is_empty()
     let set = if plotting { render_plot(files.fonts)? } else { Plotter {} }
+    let unplotted = blocked.clone()
     for i in 0..pictures.layouts.len() {
         let item = pictures.layouts[i]
         let stem = plan_stem(name,item.name,prefix,taken)
@@ -230,23 +234,48 @@ priv fn render_sheets(mut outputs: DxJson, req: RenderRequest, doc: std.json.Doc
         entry.text("svg",render_queue_text(mut files,std.path.join(req.dir,"$stem.svg"),item.svg)?)
         render_raster(req,mut files,mut entry,item.svg,stem,rank,true)?
         last_picture(mut files.track,item.name,stem,item.svg)
-        if blocked.is_empty() { entry.put("pdfError","null") } else { entry.text("pdfError",blocked) }
+        let why = blocked.clone()
+        let page = DxJson {}
         if plotting {
             let one = render_plot(files.fonts)?
-            plot_pair(mut one,mut set,item.svg,PLOT_LIMIT)?
-            let pdf = one.finish()?
-            entry.text("pdf",render_queue_add(mut files,std.path.join(req.dir,"$stem.pdf"),std.bytes.Bytes.from_vec(move pdf))?)
-            entry.text("pdfMissing",one.w.missing)
-        } else {
-            entry.put("pdf","null")
-            entry.put("pdfMissing","null")
+            let made: Result<Vec<u8>,DrawingError> = try {
+                if unplotted.is_empty() { plot_pair(mut one,mut set,item.svg,PLOT_LIMIT)? }
+                else { plot_append_sheet(mut one,item.svg,PLOT_LIMIT)? }
+                one.finish()?
+            }
+            match made {
+                .Ok(pdf) => {
+                    page.text("pdf",render_queue_add(mut files,std.path.join(req.dir,"$stem.pdf"),std.bytes.Bytes.from_vec(move pdf))?)
+                    page.text("pdfMissing",one.w.missing)
+                }
+                .Err(e) => {
+                    why = e.message.clone()
+                    if unplotted.is_empty() { unplotted = "The sheet ${std.json.encode(item.name)} could not be plotted, so the set is not" }
+                }
+            }
         }
+        if page.fields.is_empty() { page.put("pdf","null"); page.put("pdfMissing","null") }
+        if why.is_empty() { entry.put("pdfError","null") } else { entry.text("pdfError",why) }
+        entry.fields.push(",${page.fields}")
         sheets.push(entry.json())
     }
-    if plotting {
-        let pdf = set.finish()?
-        outputs.text("pdf",render_queue_add(mut files,std.path.join(req.dir,"$name.pdf"),std.bytes.Bytes.from_vec(move pdf))?)
-    } else { outputs.put("pdf","null") }
+    let bound = false
+    if plotting && unplotted.is_empty() {
+        let made: Result<Vec<u8>,DrawingError> = try { set.finish()? }
+        match made {
+            .Ok(pdf) => {
+                outputs.text("pdf",render_queue_add(mut files,std.path.join(req.dir,"$name.pdf"),std.bytes.Bytes.from_vec(move pdf))?)
+                bound = true
+            }
+            .Err(e) => { unplotted = e.message.clone() }
+        }
+    }
+    if !bound { outputs.put("pdf","null") }
     outputs.array("layouts",sheets)
     outputs.put("view","null")
+    // The reason comes before the pictures, though only the last sheet settles it.
+    let made = std.mem.replace(mut outputs.fields,before)
+    if unplotted.is_empty() { outputs.put("pdfError","null") } else { outputs.text("pdfError",unplotted) }
+    outputs.fields.push(",$made")
+    bound || !plotting
 }

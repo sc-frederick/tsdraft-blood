@@ -382,6 +382,9 @@ says why and where.
 
 When a file is missing, the field beside it says why, such as `pngError`, `pdfError` or `dxfError`.
 
+One file that can't be made doesn't stop the others. A DWG that refuses a text still leaves the
+picture and the DXF, and the exit code is 1.
+
 ### Locate a diagnostic
 
 Each entry of `diagnostics` has a `rule`, a `severity` and a `message`. Errors come first.
