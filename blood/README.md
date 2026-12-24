@@ -55,6 +55,25 @@ for native. Direct internal imports keep using the reference implementation.
 node --import ./blood/reference-tests.mjs --test --test-reporter=./scripts/test-reporter.ts test/*.test.ts
 ```
 
+### Fallbacks to TypeScript
+
+Lint, DXF, DWG, PDF and SVG belong to Blood, but some inputs still go to the
+TypeScript version. [fallbacks.txt](fallbacks.txt) lists them, one line for each
+public call and the function in `src/` it reaches. CI runs the library tests on
+Wasm through [fallbacks.mjs](fallbacks.mjs), prints the list and fails if a line
+is missing from the file. Builders, small calls and the helpers that pack a
+drawing run in TypeScript on purpose, so they are not listed.
+
+When a fallback is gone, CI prints the command that drops its line. It
+downloads the result from that run, so it needs no local build:
+
+```sh
+node blood/fallbacks.mjs lower <run id>
+```
+
+To count here instead, build Wasm and run `pnpm build:lib`, then run
+`node blood/fallbacks.mjs`, followed by `node blood/fallbacks.mjs lower`.
+
 ## Author a drawing in Blood
 
 The [builder](builder.blood) writes the same format-0 JSON that `fromJSON`
