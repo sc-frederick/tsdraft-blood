@@ -98,18 +98,41 @@ export async function auditExample() {
   return { source, read, line, circle, text, edit, written };
 }
 
+// The public call has Blood check a DXF and TypeScript a DWG, each the quicker one there.
+async function checkAuditFormats(engine, asked) {
+  for (const [editor, base, make, answers] of [
+    [engine.dxfEditor, dxfEditor, (d) => encode(toDXF(d)), 1],
+    [engine.dwgEditor, dwgEditor, toDWG, 0],
+  ]) {
+    const source = make(auditDrawing());
+    const read = await base.read(source);
+    const edit = plan(read, [move(read.model.entities[0].handle)]);
+    const written = base.edit(source, edit, read);
+    const before = asked();
+    assert.deepEqual(
+      await engine.checkEditedCopy(editor, source, read, edit, written),
+      await checkEditedCopy(base, source, read, edit, written),
+    );
+    assert.equal(asked() - before, answers);
+  }
+}
+
 export async function checkEditAudit(call) {
   await checkAuditReports(call);
-  const { createAdapters } = await import("./engine.mjs");
+  const { createAdapters, createEngine } = await import("./engine.mjs");
   let native = 0;
 
-  const engine = createAdapters((name, ...args) => {
+  const count = (name, ...args) => {
     const result = call(name, ...args);
 
     if (name === "tsdraft_edit_audit" && result?.length > 4) native++;
 
     return result;
-  });
+  };
+
+  await checkAuditFormats(createEngine(count), () => native);
+  native = 0;
+  const engine = createAdapters(count);
 
   assert.equal(engine.dxfEditor.structure, engine.dxfStructure);
   const { source, read, edit, written } = await auditExample();

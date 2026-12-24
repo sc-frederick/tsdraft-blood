@@ -186,7 +186,6 @@ export const symbols = [
 // can be packed. See owners.md for the timings.
 const bloodCalls = new Set([
   "OlePictures",
-  "checkDrawingRead",
   "checkEditedCopy",
   "drawCallouts",
   "dwgEditor",
@@ -197,7 +196,6 @@ const bloodCalls = new Set([
   "fromJSON",
   "lint",
   "lintDWG",
-  "lintEdit",
   "placeCallouts",
   "readDWG",
   "readDXF",
@@ -214,6 +212,16 @@ export function createEngine(call) {
   for (const name of Object.keys(tsdraft)) {
     if (!bloodCalls.has(name)) engine[name] = tsdraft[name];
   }
+
+  const { checkEditedCopy } = engine;
+
+  // Blood checks a copy of a DXF in half the time, and one of a DWG takes it three times as long.
+  engine.checkEditedCopy = async (editor, source, read, edit, written) => {
+    const dxf = editor === engine.dxfEditor || editor === tsdraft.dxfEditor;
+    const check = dxf ? checkEditedCopy : tsdraft.checkEditedCopy;
+
+    return check(editor, source, read, edit, written);
+  };
 
   return engine;
 }
