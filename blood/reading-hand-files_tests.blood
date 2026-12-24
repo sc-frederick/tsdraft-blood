@@ -1,0 +1,172 @@
+// Cases of the reading tests about the file itself: its records, its handles, its header, and what
+// a reader must refuse. No recording holds them, as they asked steps inside the TypeScript reader.
+namespace tsdraft
+
+/// The bytes a recorded case gave to each call of `fun`.
+priv fn hand_inputs(name: str, fun: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { DrawingError } {
+    let c = rr_open(name)?
+    let out: Vec<Vec<u8>> = []
+    for step in hand_steps(name,fun)? {
+        let line = rr_doc(step)?
+        out.push(rr_bytes(c,rr_arg(cad_field(line.root(),"args"),0)?)?)
+    }
+    move out
+}
+
+test "read: A DXF comes back byte for byte from its document" {
+    provide { std.sys.Host } {
+        let files = hand_inputs("read/52","readDXFDocument")?
+        assert files.len() == 5
+        for bytes in files {
+            let f = xe_open(bytes)
+            assert !f.capped && f.records[0].start == 0 && f.records[f.records.len()-1].end == bytes.len()
+            for i in 0..f.records.len() {
+                let r = f.records[i]
+                if i > 0 { assert r.start == f.records[i-1].end }
+                if i == 0 && r.kind.is_empty() { continue }
+                // Each record starts at the group 0 that names its kind.
+                let (stop,value) = xe_line(bytes,r.start,r.end)
+                let (end,_) = xe_line(bytes,value,r.end)
+                assert xe_text(bytes[r.start..stop]).trim() == "0"
+                assert xe_text(bytes[value..end]) == r.kind
+            }
+            // Each entity the read keeps is a record of the document under its handle.
+            let read = rr_doc(import_dxf(bytes)?)?
+            let texts = cad_field(cad_field(cad_field(read.root(),"model"),"census"),"texts")
+            let it = texts.elems()
+            while it.next(texts) is .Some(e) {
+                let handle = cad_str(e,"handle")
+                if handle.is_empty() { continue }
+                let i = f.at(handle) ?? fail drawing_error("No record $handle")
+                assert f.records[i].kind == cad_str(e,"kind")
+            }
+        }
+        let sheet = xe_open(files[4])
+        let seed = for v in sheet.header { if v.name == "$$HANDSEED" { break xe_text(files[4][v.start..v.end]) } } else { "" }
+        let lines = seed.split("\r\n")
+        assert lines.len() == 5 && lines[0].trim() == "9" && lines[1] == "$$HANDSEED" && lines[2].trim() == "5" && xe_handle(lines[3]).is_some()
+        // A record names its owner, and the handles it refers to with the group that holds each.
+        let layer = for i in 0..sheet.records.len() { if sheet.records[i].kind == "LAYER" { break i } } else { 0u64 }
+        let r = sheet.records[layer]
+        let last = sheet.records[layer+1].first
+        assert r.section == "TABLES" && r.owned
+        let named = false
+        let plotted = false
+        for k in r.first..last {
+            if sheet.references[k].code == 330 && sheet.references[k].handle == r.owner { named = true }
+            if sheet.references[k].code == 390 { plotted = true }
+        }
+        assert named && plotted
+    }
+}
+
+priv fn hand_handle(bytes: [u8]) -> str {
+    if xe_handle_at(bytes,0,bytes.len()) is .Some(h) { std.text.fmt_hex_u64_upper(h,1) } else { "" }
+}
+
+test "read: handleText takes a group's text as a handle past white space at its ends, and nothing else" {
+    assert hand_handle(b" 024f\r\t\x0b\x0c\n") == "24F"
+    assert hand_handle(b"\xa024F\xa0") == "24F"
+    assert hand_handle(b"0") == "0"
+    assert hand_handle(b"123456789ABCDEF0") == "123456789ABCDEF0"
+    assert hand_handle(b"FFFFFFFFFFFFFFFF") == "FFFFFFFFFFFFFFFF"
+    for text in ["\u{2003}24F","24F\u{85}","24 F",""," ","11111111111111111","-1","0x24F"] { assert hand_handle(std.bytes.of_str(text)) == "" }
+    // A DWG holds no handle of 54 bits or more.
+    assert dg_handle_text(b"FFFFFFFFFFFFFFFF",1).is_none()
+    assert dg_handle_text(b"3FFFFFFFFFFFFF",1) == .Some(0x3fffffffffffff)
+    assert dg_handle_text(b" 024f\t",1) == .Some(0x24f)
+}
+
+test "read: handleText reads a value's ends and at most 16 characters between them" {
+    // Texts of a million characters, which would take long if each blank were read again.
+    let gap = " ".repeat(1048576)
+    assert hand_handle(std.bytes.of_str("24F${gap}x")) == ""
+    assert hand_handle(std.bytes.of_str("${gap}24F$gap")) == "24F"
+    assert hand_handle(std.bytes.of_str("${gap}1${"2".repeat(1048576)}")) == ""
+}
+
+test "read-fuzz: a streamed header scan stays linear on one long line" {
+    // Blood reads a file whole. The limit on a line is the same.
+    let line = "x".repeat(2097152)
+    assert hand_refusal(try import_dxf(std.bytes.of_str(line))) == "Line 1 is longer than 1048576 UTF-16 code units"
+}
+
+test "read-fuzz: a streamed header search finds its fields in linear time" {
+    let header = "  9\r\n$$ACADVER\r\n  1\r\nAC1015\r\n  9\r\n$$DWGCODEPAGE\r\n  3\r\nANSI_1252\r\n999\r\nx\r\n  0\r\nEOF\r\n"
+    let (version,codepage) = dx_header_encoding(std.bytes.of_str(header))?
+    assert version == .Some("AC1015") && codepage == .Some("ANSI_1252")
+    // Comments alone give neither, in 2 MB of them.
+    let (none,page) = dx_header_encoding(std.bytes.of_str("999\nxx\n".repeat(299593)))?
+    assert none.is_none() && page.is_none()
+}
+
+test "read-fuzz: a header's end settles the encoding before later chunks" {
+    // The header without a code page ends, so a later one changes nothing, however the file came.
+    let text = "  0\nSECTION\n  2\nHEADER\n  9\n$$ACADVER\n  1\nAC1015\n  0\nENDSEC\n  0\nSECTION\n  2\nHEADER\n  9\n$$DWGCODEPAGE\n  3\nANSI_1251\n  0\nENDSEC\n  0\nSECTION\n  2\nENTITIES\n  0\nTEXT\n  8\n0\n 10\n0\n 20\n0\n 40\n1\n  1\n@\n  0\nENDSEC\n  0\nEOF\n"
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    bytes[text.find("@") ?? 0] = 0xc0
+    let read = rr_doc(import_dxf_geometry(bytes)?)?
+    let entities = cad_field(cad_field(read.root(),"model"),"entities")
+    assert cad_str(entities.at(0) ?? fail drawing_error("No text"),"value") == "À"
+}
+
+test "ole-picture: the allocation table of a large object reaches beyond the header" {
+    provide { std.sys.Host } {
+        let file = reference.bytes("reading-files/ole-large") ?? fail drawing_error("No saved object")
+        let whole = DxJson {}
+        let room = OleRoom {}
+        read_ole(mut whole,file,false,true,mut room)
+        let bitmap = rr_doc(whole.json())?
+        let held = cad_field(bitmap.root(),"bitmap")
+        assert cad_num(held,"width") == 31.0 && cad_num(held,"height") == 45.0
+        // Black, but for a red pixel at the top left and a blue one at the bottom right.
+        let rgb = std.enc.base64_decode_vec(std.bytes.of_str(cad_str(held,"rgb")),.Standard) ?? []
+        assert rgb.len() == 31*45*3 && rgb[0] == 255 && rgb[rgb.len()-1] == 255
+        let lit = 0u64
+        for b in rgb { if b != 0 { lit += 1 } }
+        assert lit == 2
+        // The header says its table goes on past the file.
+        std.bytes.store_u32_le_slice(mut file,98+111,30+112*512)
+        let bad = DxJson {}
+        read_ole(mut bad,file,false,true,mut room)
+        assert !bad.json().contains("bitmap")
+    }
+}
+
+test "read: checkDrawingRead takes no hole or getter for a value" {
+    // JSON has no hole. A null in its place is refused as one was.
+    provide { std.sys.Host } {
+        let input = (hand_inputs("read/39","readDXF")?)[0]
+        let read = import_dxf(input)?
+        let doc = rr_doc(read)?
+        let texts = cad_field(cad_field(cad_field(doc.root(),"model"),"census"),"texts")
+        let text = texts.at(0) ?? fail drawing_error("No text")
+        for at in ["[null,null]","[null,2]","null","[1]","{\"0\":1,\"1\":2}"] {
+            let patch = PvPatch {}
+            patch.put("at",at)
+            let made = rr_doc(read.replace(standard_raw(text),patch.apply(text)))?
+            assert check_drawing_read(made) == ["model.census.texts[0].at must be two finite numbers"]
+        }
+    }
+}
+
+test "write-dwg: nested empty inserts past the walk limit leave the opening view alone" {
+    // More than four million block visits, with only 23 definitions.
+    let views: Vec<str> = []
+    for nested in [true,false] {
+        let d = create_drawing()
+        d.begin_block("B0")
+        d.end_block()
+        for i in 1..=22u64 {
+            d.begin_block("B$i")
+            d.insert("B${i-1}",(1.0,0.0))
+            d.insert("B${i-1}",(0.0,1.0))
+            d.end_block()
+        }
+        if nested { d.insert("B22",(5.0,5.0)) }
+        d.line((0.0,0.0),(3.0,1.0))
+        let read = rr_doc(read_file_with(d.into_model()?.to_dwg()?,rr_doc("{}")?,true)?)?
+        views.push(standard_raw(cad_field(read.root(),"opensAt")))
+    }
+    assert views[0] == views[1] && views[0].contains("[1.5,0.5]")
+}

@@ -1,6 +1,5 @@
 // The audit keeps the source spans untouched. A group's decoded value
-// drives the structure check. The document index uses only record heads,
-// as in DxfDocumentReader, and includes pointers in embedded records.
+// drives the structure check. The records come from the editor's own list.
 namespace tsdraft
 
 priv fn ea_none() -> (u64,u64) { (0,0) }
@@ -22,97 +21,120 @@ priv struct EaFile {
     header:str=""
     retained:str=""
     header_index:u64=LE_GLOBAL
-    mentions:std.BTreeMap<str,u64> = std.BTreeMap.new()
-    plain:u64=0
-    current:EaRecord=EaRecord {}
-    active:bool=false
-    grouped:bool=false
-    in_header:bool=false
-    expect:bool=false
-    after:str=""
     seed:(u64,u64)=ea_none()
     vis:(u64,u64)=ea_none()
-    class_name:Option<str> = .None
-    dictionary:bool=false
 }
 
-pub fn EaFile.close(mut f:EaFile,end:u64) fails { DrawingError } {
-    if !f.active { return }
-    let r=std.mem.replace(mut f.current,EaRecord {})
-    r.end=end
-    if f.in_header { f.header_index=f.records.len() }
-    if r.key.is_empty() && r.kind=="CLASS" {
-        r.key="CLASS:${f.class_name ?? model_number(f.records.len().to_f64())}"
-    } else if r.key.is_empty() {
-        r.key="#${f.plain}"
-        f.plain+=1
-    } else {
-        let n=f.mentions.get_cloned(r.key) ?? 0
-        f.mentions.insert(r.key.clone(),n+1)
-        if n>0 { r.key="${r.key}#$n" }
+// The value line after `at` lines that match in turn: a leading `$` is a name
+// as it stands, and the rest are group codes with white space before them.
+priv fn ea_after(data:[u8],from:u64,to:u64,lines:[str]) -> (u64,u64) {
+    let at=from
+    while at<to {
+        let next=at
+        let all=for w in lines {
+            let (stop,after)=xe_line(data,next,to)
+            let text=dx_ansi(data[next..stop])
+            if after==next || (if w.starts_with("\x24") { text!=w } else { text.trim_start()!=w }) { break false }
+            next=after
+        } else { true }
+        if all && next<=to && next>from && data[next-1]==10 { return (next,ea_line_stop(data,next,to)) }
+        let (_,after)=xe_line(data,at,to)
+        at=after
     }
-    if f.index.get_cloned(r.key) is .Some(i) { f.records[i]=move r }
-    else {
-        f.index.insert(r.key.clone(),f.records.len())
-        f.records.push(move r)
-    }
-    f.active=false
-    f.in_header=false
-    f.after=""
-    f.class_name=.None
-    f.dictionary=false
-    f.grouped=false
+    ea_none()
 }
 
-pub fn EaFile.group(mut f:EaFile,data:[u8],code:i64,value:str,start:u64,at:u64,end:u64) fails { DrawingError } {
-    if code==0 {
-        if !f.active && start>0 { f.active=true }
-        f.close(start)?
-        if f.records.len()>=200000 || value.len()>63 || value.trim()!=value { fail drawing_error("Unsupported DXF record head") }
-        f.active=true
-        f.current=EaRecord { start,kind:value.clone() }
-        f.expect=value=="SECTION"
-        return
+// A value's end is the first of either character of a line end.
+priv fn ea_line_stop(data:[u8],from:u64,to:u64) -> u64 {
+    for i in from..to { if data[i]==10 || data[i]==13 { return i } }
+    to
+}
+
+priv fn ea_is_header(data:[u8],from:u64,to:u64) -> bool {
+    let at=from
+    for w in ["0","SECTION","2","HEADER"] {
+        let (stop,after)=xe_line(data,at,to)
+        if after==at || data[after-1]!=10 || dx_ansi(data[at..stop]).trim_start()!=w { return false }
+        at=after
     }
-    if !f.active { return }
-    let v=value.trim()
-    if f.expect && code==2 {
-        f.expect=false
-        f.in_header=v.ascii_upper_str()=="HEADER"
-        if f.in_header && (value!="HEADER" || f.header_index!=LE_GLOBAL) { fail drawing_error("Ambiguous header") }
-        return
+    true
+}
+
+// A class by its name, so one an addition writes moves no other's key.
+priv fn ea_class(data:[u8],from:u64,end:u64,i:u64) -> str {
+    let to=if end-from>4096 { from+4096 } else { end }
+    let (_,at)=xe_line(data,from,to)
+    while at<to {
+        let (stop,after)=xe_line(data,at,to)
+        if after>stop && data[after-1]==10 && dx_ansi(data[at..stop]).trim_start()=="1" {
+            return "CLASS:${dx_ansi(data[after..ea_line_stop(data,after,to)]).trim()}"
+        }
+        at=after
     }
-    if code==102 { f.grouped=v.starts_with("{"); return }
-    if f.in_header {
-        let (_,seed_end)=f.seed
-        if code==5 && seed_end==0 && f.after=="\x24HANDSEED" { f.seed=(at,end) }
-        let (_,vis_end)=f.vis
-        if code==70 && vis_end==0 && f.after=="\x24VISRETAIN" { f.vis=(at,end) }
-        f.after=if code==9 { value.clone() } else { "" }
-    } else if code==(if f.current.kind=="DIMSTYLE" { 105 } else { 5 }) && f.current.key.is_empty() {
-        if value.len()>63 { fail drawing_error("Ambiguous DXF record handle") }
-        if !dx_handle(v).is_empty() { f.current.key=dx_key(v) }
-        return
+    "CLASS:$i"
+}
+
+// The handle of a dictionary's field, as its last entry of the name gives it.
+priv fn ea_field_entry(data:[u8],from:u64,to:u64) -> str {
+    let lines:Vec<(u64,u64)> = []
+    let at=from
+    while at<to { let (stop,after)=xe_line(data,at,to); lines.push((at,stop)); at=after }
+    if to>from && data[to-1]==10 { lines.push((to,to)) }
+    let out=""
+    let k=0u64
+    while k+3<lines.len() {
+        let (a,b)=lines[k]
+        let (c,d)=lines[k+1]
+        let (e,f)=lines[k+2]
+        let (g,h)=lines[k+3]
+        k+=2
+        if d-c!=10 || !std.bytes.eq(data[c..d],b"ACAD_FIELD") || dx_ansi(data[a..b]).trim()!="3" { continue }
+        let code=dx_ansi(data[e..f]).trim()
+        if code=="350" || code=="360" { out=dx_key(dx_ansi(data[g..h]).trim()) }
     }
-    if f.current.kind=="CLASS" && code==1 && f.class_name.is_none() && end-f.current.start<=4096 {
-        f.class_name=.Some(dx_ansi(data[at..end]).trim().clone())
+    out
+}
+
+// The records of a file as TypeScript's editor lists them, so one that is
+// damaged is compared as well: each by its handle, by the handle and which
+// repeat it is, or by its place among those with none.
+priv fn ea_records(data:[u8],mut f:EaFile) {
+    let x=xe_open(data)
+    let seen:std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    let plain=0u64
+    for i in 0..x.records.len() {
+        let r=x.records[i]
+        let row=EaRecord { kind:r.kind.clone(),start:r.start,end:r.end }
+        if r.handled {
+            let n=seen.get_cloned(r.handle) ?? 0
+            seen.insert(r.handle,n+1)
+            row.key=if n==0 { cad_hex(r.handle) } else { "${cad_hex(r.handle)}#$n" }
+        } else if r.kind=="CLASS" { row.key=ea_class(data,r.start,r.end,i) }
+        else { row.key="#$plain"; plain+=1 }
+        if r.owned { row.owner=cad_hex(r.owner) }
+        let last=if i+1<x.records.len() { x.records[i+1].first } else { x.references.len() }
+        for k in r.first..last { row.refs.push(cad_hex(x.references[k].handle)) }
+        if r.kind=="DICTIONARY" { row.field=ea_field_entry(data,r.start,r.end) }
+        if f.index.get_cloned(row.key) is .Some(old) {
+            if f.header_index==old { f.header_index=LE_GLOBAL }
+            f.records[old]=move row
+            continue
+        }
+        if f.header_index==LE_GLOBAL && ea_is_header(data,r.start,r.end) {
+            f.header_index=f.records.len()
+            f.seed=ea_after(data,r.start,r.end,["9","\x24HANDSEED","5"])
+            f.vis=ea_after(data,r.start,r.end,["9","\x24VISRETAIN","70"])
+        }
+        f.index.insert(row.key.clone(),f.records.len())
+        f.records.push(move row)
     }
-    if f.dictionary && (code==350 || code==360) { f.current.field=dx_key(v) }
-    f.dictionary=f.current.kind=="DICTIONARY" && code==3 && value=="ACAD_FIELD"
-    if !ea_pointer(code) && !(code>=320 && code<=329) && code!=1005 { return }
-    if value.len()>63 { fail drawing_error("Ambiguous DXF record pointer") }
-    if dx_handle(v).is_empty() { return }
-    let h=dx_key(v)
-    if code==330 && !f.grouped && f.current.owner.is_empty() { f.current.owner=h.clone() }
-    f.current.refs.push(move h)
 }
 
 priv fn ea_bad(mut a:EaStructure,why:str) {
     ea_defect(mut a.report,"unreadable","the file's groups do not read: $why")
 }
 
-priv fn ea_scan(data:[u8],mut f:EaFile,ledger:bool) fails { DrawingError } {
-    if data.len()>67108864 { fail drawing_error("DXF audit input exceeds 64 MiB") }
+priv fn ea_scan(data:[u8],mut f:EaFile) fails { DrawingError } {
     let a=EaStructure {}
     if data.len()>=18 && std.bytes.eq(data[0..18],b"AutoCAD Binary DXF") {
         ea_bad(mut a,"This is a binary DXF, which tsdraft does not read. Save it as an ASCII DXF")
@@ -126,9 +148,7 @@ priv fn ea_scan(data:[u8],mut f:EaFile,ledger:bool) fails { DrawingError } {
     let high=for c in data { if c>=128 { break true } } else { false }
     if high && scan.at==0 && data.len()>0 { scan.legacy=dx_legacy(data)? }
     while scan.at<data.len() {
-        let start=if line==0 { 0 } else { scan.at }
-        if line>=4000000 { fail drawing_error("DXF audit group budget exceeded") }
-        let raw=ea_line(mut scan,data)?
+        let raw=ea_line(mut scan,data)
         line+=1
         let key=raw.trim()
         if raw.len()>=1048576 && lint_units16(raw)>1048576 {
@@ -143,8 +163,7 @@ priv fn ea_scan(data:[u8],mut f:EaFile,ledger:bool) fails { DrawingError } {
             }
             break
         }
-        let at=scan.at
-        let value=ea_line(mut scan,data)?
+        let value=ea_line(mut scan,data)
         line+=1
         if value.len()>=1048576 && lint_units16(value)>1048576 {
             ea_bad(mut a,"Line $line is longer than 1048576 UTF-16 code units")
@@ -163,31 +182,21 @@ priv fn ea_scan(data:[u8],mut f:EaFile,ledger:bool) fails { DrawingError } {
         }
         let code=std.num.parse_i64(key) ?? fail drawing_error("Invalid DXF group")
         ea_group(mut a,code,value)?
-        if ledger {
-            if raw.len()>63 { fail drawing_error("Long DXF record code") }
-            let end=scan.at
-            if end>at && data[end-1]==10 { end-=1 }
-            if end>at && data[end-1]==13 { end-=1 }
-            f.group(data,code,value,start,at,end)?
-        }
         if code==0 && value.trim()=="EOF" { break }
     }
-    if invalid && ledger { fail drawing_error("Invalid DXF document") }
     if !invalid { ea_finish(mut a)? }
-    if ledger { f.close(data.len())? }
     f.report=move a.report
 }
 
 pub fn dxf_structure(bytes:[u8]) -> str fails { DrawingError } {
     let file=EaFile {}
-    ea_scan(bytes,mut file,false)?
+    ea_scan(bytes,mut file)?
     ea_report(file.report)
 }
 
-priv fn ea_line(mut scan:DxScan,input:[u8]) -> str fails { DrawingError } {
+priv fn ea_line(mut scan:DxScan,input:[u8]) -> str {
     let start=scan.at
     while scan.at<input.len() && input[scan.at]!=10 {
-        if scan.at-start>=4194304 { fail drawing_error("DXF line exceeds audit byte limit") }
         scan.at+=1
     }
     let end=scan.at
