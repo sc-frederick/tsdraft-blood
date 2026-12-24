@@ -94,7 +94,15 @@ function callout(fields, style = {}) {
   return { ...base, leaderStyles: [{ ...note, ...style }], entities: [{ ...leader, ...fields }] };
 }
 
+function polar(radius, degrees) {
+  const turn = (degrees * Math.PI) / 180;
+
+  return [radius * Math.cos(turn), radius * Math.sin(turn)];
+}
+
 function* cases() {
+  yield* measured();
+
   for (const scale of [-1e103, -1, 0, 1e-14, 1e-6, 1e16, 1e99, 1e100, 1e103]) {
     for (const entity of dimensions) yield dimension({ ...entity, scale });
     yield dimension({ ...aligned, scale }, { arrowhead: "closed-filled" });
@@ -146,24 +154,102 @@ function* cases() {
   yield { ...callout({ gap: 1e99 }), dxf: "R12" };
 }
 
+// A paragraph's codes, and how much room an arc, a fraction of an inch and a
+// hatch's lines need.
+function* measured() {
+  for (const value of [
+    "\\T2;a",
+    "a\\X b",
+    "\\M+1abcd",
+    "\\m+1abcd",
+    "\\Oover\\o",
+    "\\W0;a",
+    "\\H-1;a",
+    "\\Q90;a",
+    "\\A3;a",
+    "\\C300;a",
+    "\\c-1;a",
+    "\\Zb",
+    "\\H2",
+    "\\fArial|q1;a",
+    "\\fArial|b0|b1;a",
+    "\\pz1;a",
+  ]) {
+    const paragraph = { kind: "paragraph", layer: "0", at: origin, height: 0.2, rotation: 0 };
+    yield { ...base, entities: [{ ...paragraph, value }] };
+  }
+
+  // An arc all but a whole turn round, and arrowheads too small for the angles
+  // of an arc to tell their ends apart.
+  const around = { kind: "angular-dimension", vertex: origin, from: [1e6, 0], at: [-1, 0] };
+  yield dimension({ ...around, to: polar(1e6, 359.9999999) });
+  yield dimension(
+    { ...around, to: polar(1e6, 0.001), at: polar(1000, 0.0005) },
+    { arrowhead: "closed-filled", arrowSize: 1e-6, textPlacement: "centered" },
+  );
+
+  const closed = { arrowhead: "closed-filled" };
+  const styles = [closed, { ...closed, textPlacement: "centered" }, { textPlacement: "centered" }];
+
+  for (const sweep of [1, 3, 5, 10, 20, 80, 200, 350, 358]) {
+    for (const reach of [0.2, 0.5, 1, 5]) {
+      const at = polar(reach, sweep / 2);
+      const to = polar(3, sweep);
+      const angle = { kind: "angular-dimension", vertex: origin, from: [3, 0], to, at };
+      const length = { ...arc, startAngle: 0, endAngle: sweep, at: polar(10 + reach, sweep / 2) };
+
+      for (const style of [...styles, { ...closed, textFit: "outside" }]) {
+        yield dimension(angle, style);
+        yield dimension(length, style);
+      }
+    }
+  }
+
+  for (const feetInchZeros of ["inches", "feet", "both", "neither"]) {
+    for (const fraction of ["inline", "stacked", "diagonal"]) {
+      const style = { units: "architectural", precision: 4, feetInchZeros, fraction };
+
+      for (const length of [0.4375, 0.5, 0.6, 0.7, 0.8, 0.9, 1, 1.0625, 1.2, 12, 12.5]) {
+        const entity = { ...linear, to: [length, 0], textAt: undefined, textMove: undefined };
+        yield dimension(entity, { ...style, textPlacement: "centered" });
+      }
+    }
+  }
+
+  const points = [origin, [20, 0], [20, 7], [0, 7]];
+
+  for (const angle of [0, 30, 200]) {
+    const pattern = { spacing: 1.3e-5, angle, crossed: angle === 30 };
+    yield { ...base, entities: [{ kind: "hatch", layer: "0", loops: [{ points }], pattern }] };
+  }
+}
+
 export function checkLintScaled(call) {
   const decoder = new TextDecoder();
+  const limit = 32 * 1024 * 1024;
   let count = 0;
+
+  function answer(text) {
+    const reply = requestBytes(call, "tsdraft_lint_input", Buffer.from(text), 4096, limit);
+
+    return reply && JSON.parse(decoder.decode(reply));
+  }
 
   for (const drawing of cases()) {
     const text = JSON.stringify(drawing);
-
-    const reply = requestBytes(
-      call,
-      "tsdraft_lint_input",
-      Buffer.from(text),
-      4096,
-      32 * 1024 * 1024,
-    );
-
-    assert.ok(reply, text);
-    assert.deepStrictEqual(JSON.parse(decoder.decode(reply)), lint(JSON.parse(text)), text);
+    assert.deepStrictEqual(answer(text), lint(JSON.parse(text)), text);
     count++;
+  }
+
+  // A shaft its style curves can pass the largest coordinate between points
+  // that do not. Blood may leave that to TypeScript, but not call it sound.
+  const bent = [[origin, [1e99, 9.9e99], [3e99, 9.9e99]]];
+
+  for (const side of ["left", "right", "above"]) {
+    const drawing = callout({ side, shafts: bent }, { shaft: "curved", landing: 9e99 });
+    const expected = lint(drawing);
+    assert.equal(expected.length, 1);
+    assert.deepStrictEqual(answer(JSON.stringify(drawing)) ?? expected, expected);
   }
 
   console.log("Scaled dimension and leader lint matched " + count + " direct requests.");
