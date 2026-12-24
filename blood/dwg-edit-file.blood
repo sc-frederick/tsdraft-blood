@@ -136,16 +136,16 @@ priv fn de_layout(file: [u8], source: DgFile, again: std.BTreeMap<str,Vec<u8>>) 
                 if s.packed == 2 {
                     let n = quick_impl(page,mut packed.view_of_mut()).to_u64()
                     if n == 0 { fail drawing_error("The edit could not be made: a page of the section ${s.name} does not compress") }
-                    at = rw_dwg_page(mut out.view_of_mut(),at,s.id,start,packed.view_of()[0..n],magic)?
+                    at = de_page(mut out.view_of_mut(),at,s.id,start,packed.view_of()[0..n],magic)?
                     stored.push(n.to_u32())
                 } else {
-                    at = rw_dwg_page(mut out.view_of_mut(),at,s.id,start,page,magic)?
+                    at = de_page(mut out.view_of_mut(),at,s.id,start,page,magic)?
                     stored.push(s.page.to_u32())
                 }
             }
         } else {
             for p in s.pages {
-                at = rw_dwg_page(mut out.view_of_mut(),at,s.id,p.start,file[p.at..p.at+p.count],magic)?
+                at = de_page(mut out.view_of_mut(),at,s.id,p.start,file[p.at..p.at+p.count],magic)?
                 stored.push(p.count.to_u32())
                 offsets.push(p.start)
             }
@@ -193,9 +193,9 @@ priv fn de_new_seed(handle: u64) fails { DrawingError } {
     }
 }
 
-// The header with the next free handle, and the second header that states it.
-pub fn DeFile.seed_sections(mut f: DeFile, seed: u64, mut changes: DeChanges) fails { DrawingError } {
-    de_new_seed(seed)?
+// The header with the next free handle, and with no word on the visibility of
+// xref layers where the check of a copy leaves that out.
+pub fn DeFile.header_with(mut f: DeFile, seed: u64, visretain: bool = true) -> Vec<u8> fails { DrawingError } {
     let part = f.file.part("AcDb:Header") ?? fail drawing_error("The file's header does not read")
     let frame = dg_framed(part.data,false,f.file.version,f.file.maintenance) ?? fail drawing_error("The file's header does not read")
     let plan = f.decoder.layouts.of("header") ?? fail drawing_error("no layout of the header")
@@ -209,6 +209,7 @@ pub fn DeFile.seed_sections(mut f: DeFile, seed: u64, mut changes: DeChanges) fa
     let found = false
     for half in mut d.rec.children {
         if half.has("HANDSEED") { half.put_h("HANDSEED",0.0,seed); found = true }
+        if !visretain && half.has("VISRETAIN") { half.put_n("VISRETAIN",0.0) }
     }
     if !found { fail drawing_error("The file's header does not read") }
     let values = std.bytes.Bytes.new()
@@ -216,14 +217,21 @@ pub fn DeFile.seed_sections(mut f: DeFile, seed: u64, mut changes: DeChanges) fa
     let made = de_framed(values,0x10000,tail,0,f.crc)?
     let out: Vec<u8> = Vec.filled(made.len()+42,0)
     section_wrap(mut out.view_of_mut(),sentinel,made)
-    changes.sections.insert("AcDb:Header",move out)
-    if f.file.part("AcDb:AuxHeader") is .Some(aux) {
-        if aux.data.len() >= 0x59 {
-            let data = aux.data.clone()
-            container_words(mut data.view_of_mut(),0x55,[(seed & 0xffffffff).to_u32()])
-            changes.sections.insert("AcDb:AuxHeader",move data)
-        }
-    }
+    out
+}
+
+// The second header, which states the low half of the next free handle.
+pub fn DeFile.second_header(f: DeFile, seed: u64) -> Option<Vec<u8>> {
+    let aux = f.file.part("AcDb:AuxHeader") ?? return .None
+    let data = aux.data.clone()
+    if data.len() >= 0x59 { container_words(mut data.view_of_mut(),0x55,[(seed & 0xffffffff).to_u32()]) }
+    .Some(move data)
+}
+
+pub fn DeFile.seed_sections(mut f: DeFile, seed: u64, mut changes: DeChanges) fails { DrawingError } {
+    de_new_seed(seed)?
+    changes.sections.insert("AcDb:Header",f.header_with(seed)?)
+    if f.second_header(seed) is .Some(data) { if data.len() >= 0x59 { changes.sections.insert("AcDb:AuxHeader",move data) } }
 }
 
 // A bit short (chapter 2), 0 past the end.
@@ -241,4 +249,21 @@ priv fn de_bits(data: [u8], mut at: u64, n: u64) -> u64 {
         at += 1
     }
     v
+}
+
+priv fn de_page(mut out:[u8],at:u64,id:u32,offset:u64,data:[u8],magic:[u8]) -> u64 fails { DrawingError } {
+    let body = at+32
+    if body+data.len()+31>out.len() { fail drawing_error("Edited DWG exceeds file limit") }
+    let _ = std.slice.copy_bytes(mut out[body..body+data.len()],data)
+    let end = container_pad(mut out,body+data.len(),magic)
+    let sum = std.compress.deflate.adler32_from(0,data)
+    container_words(mut out,at,[DATA_PAGE_KIND,id,data.len().to_u32(),(end-at).to_u32(),offset.to_u32(),0,0,sum])
+    let head = std.compress.deflate.adler32_from(sum,out[at..body])
+    std.bytes.store_u32_le_slice(mut out,at+24,head)
+    let mask = DATA_HEADER_MASK^at.to_u32()
+    for k in 0..8 {
+        let word = std.bytes.load_u32_le(out,at+k*4)
+        std.bytes.store_u32_le_slice(mut out,at+k*4,word^mask)
+    }
+    end
 }
