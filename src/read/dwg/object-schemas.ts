@@ -2,12 +2,6 @@
 // streams respectively, wherever the fields occur in a layout.
 import {
   f,
-  rule,
-  countOf,
-  fixedCount,
-  optionalCount,
-  hasBit,
-  equalTo,
   fieldOf,
   num,
   R2004,
@@ -22,10 +16,8 @@ import {
   type Rec,
 } from "./schema.ts";
 
-export const is = equalTo;
-
-const not = (name: string, bit: number) =>
-  rule("clear", [name], (r: Rec) => (num(r, name) & bit) === 0, bit);
+export const is = (name: string, value: number) => (r: Rec) => num(r, name) === value;
+const not = (name: string, bit: number) => (r: Rec) => (num(r, name) & bit) === 0;
 
 /** Start of every object that is not an entity (spec 20.1). */
 const OBJECT_HEAD: readonly Field[] = [
@@ -39,7 +31,7 @@ const OBJECT_HEAD: readonly Field[] = [
 /** Handle references every non-entity object starts with. */
 const OBJECT_HANDLES: readonly Field[] = [
   f("owner", "H"),
-  f("reactors", "H", { count: countOf("reactorCount") }),
+  f("reactors", "H", { count: (r) => num(r, "reactorCount") }),
   f("xDictionary", "H", { before: R2004 }),
   f("xDictionary", "H", { from: R2004, when: is("noXDictionary", 0) }),
 ];
@@ -75,19 +67,14 @@ const ENTITY_HEAD: readonly Field[] = [
 /** Handle references every entity starts with (spec 20.4.2). */
 const ENTITY_HANDLES: readonly Field[] = [
   f("owner", "H", { when: is("entityMode", 0) }),
-  f("reactors", "H", { count: countOf("reactorCount") }),
+  f("reactors", "H", { count: (r) => num(r, "reactorCount") }),
   f("xDictionary", "H", { before: R2004 }),
   f("xDictionary", "H", { from: R2004, when: is("noXDictionary", 0) }),
   f("previousEntity", "H", { before: R2004, when: is("noLinks", 0) }),
   f("nextEntity", "H", { before: R2004, when: is("noLinks", 0) }),
   // The DBCOLOR record of a color book entry, after the owner.
   f("colorBook", "H", {
-    when: rule(
-      "set",
-      ["color"],
-      (r) => ((fieldOf.enc(r, "color")?.raw ?? 0) & 0x4000 ? true : false),
-      0x4000,
-    ),
+    when: (r) => ((fieldOf.enc(r, "color")?.raw ?? 0) & 0x4000 ? true : false),
   }),
   f("layer", "H"),
   f("linetype", "H", { when: is("linetypeFlags", 3) }),
@@ -114,7 +101,11 @@ export const object = (...own: Field[]): readonly Field[] => [
 
 /** A symbol table: the count, then the handles of its records, then any fixed records. */
 const control = (...fixed: Field[]): readonly Field[] =>
-  object(f("entryCount", "BL"), f("entries", "H", { count: countOf("entryCount") }), ...fixed);
+  object(
+    f("entryCount", "BL"),
+    f("entries", "H", { count: (r) => num(r, "entryCount") }),
+    ...fixed,
+  );
 
 /** Start of every symbol table record. */
 export const RECORD_NAME: readonly Field[] = [
@@ -126,20 +117,15 @@ export const RECORD_NAME: readonly Field[] = [
 ];
 
 /** A field of an item that its list's record turns on, such as a bulge of a polyline's point. */
-const parentHas = (name: string) =>
-  rule(
-    "parent",
-    [name],
-    (_r: Rec, c: FieldContext) => c.parent !== undefined && num(c.parent, name) === 1,
-  );
+const parentHas = (name: string) => (_r: Rec, c: FieldContext) =>
+  c.parent !== undefined && num(c.parent, name) === 1;
 
 /** The previous vertex's coordinate, which is stored under `first` for vertex 0. */
-const prevCoord = (first: string, later: string) =>
-  rule("previous", [first, later], (_r: Rec, c: FieldContext) => {
-    if (!c.prev) throw new TypeError("no previous vertex");
+const prevCoord = (first: string, later: string) => (_r: Rec, c: FieldContext) => {
+  if (!c.prev) throw new TypeError("no previous vertex");
 
-    return num(c.prev, first in c.prev ? first : later);
-  });
+  return num(c.prev, first in c.prev ? first : later);
+};
 
 /** Fixed object type numbers (spec 20.3). */
 export const TYPE = {
@@ -194,11 +180,11 @@ const TEXT_DATA: readonly Field[] = [
   f("insertion", "2RD"),
   f("alignmentX", "DD", {
     when: not("dataFlags", 0x02),
-    def: rule("x", ["insertion"], (r) => fieldOf.numbers(r, "insertion")![0]!),
+    def: (r) => fieldOf.numbers(r, "insertion")![0]!,
   }),
   f("alignmentY", "DD", {
     when: not("dataFlags", 0x02),
-    def: rule("y", ["insertion"], (r) => fieldOf.numbers(r, "insertion")![1]!),
+    def: (r) => fieldOf.numbers(r, "insertion")![1]!,
   }),
   // TEXT can store the default extrusion (0, 0, 1) in full as a zero flag and three bitdoubles.
   f("extrusionIsDefault", "B"),
@@ -223,18 +209,14 @@ export const INSERT_FIELDS = entity(
   // 3: every scale is 1. 1: X is 1, Y and Z are stored. 2: X is stored and the others equal
   // it. 0: all three are stored.
   f("scaleFlags", "BB"),
-  f("scaleX", "RD", { when: not("scaleFlags", 1) }),
+  f("scaleX", "RD", { when: (r) => (num(r, "scaleFlags") & 1) === 0 }),
   f("scaleY", "DD", {
-    when: not("scaleFlags", 2),
-    def: rule("scale", ["scaleFlags", "scaleX"], (r) =>
-      num(r, "scaleFlags") === 1 ? 1 : num(r, "scaleX"),
-    ),
+    when: (r) => (num(r, "scaleFlags") & 2) === 0,
+    def: (r) => (num(r, "scaleFlags") === 1 ? 1 : num(r, "scaleX")),
   }),
   f("scaleZ", "DD", {
-    when: not("scaleFlags", 2),
-    def: rule("scale", ["scaleFlags", "scaleX"], (r) =>
-      num(r, "scaleFlags") === 1 ? 1 : num(r, "scaleX"),
-    ),
+    when: (r) => (num(r, "scaleFlags") & 2) === 0,
+    def: (r) => (num(r, "scaleFlags") === 1 ? 1 : num(r, "scaleX")),
   }),
   f("rotation", "BD"),
   f("extrusion", "3BD"),
@@ -245,7 +227,7 @@ export const INSERT_FIELDS = entity(
   f("lastAttribute", "H", { before: R2004, when: is("hasAttributes", 1) }),
   f("attributes", "H", {
     from: R2004,
-    count: optionalCount("attributeCount"),
+    count: (r) => ("attributeCount" in r ? num(r, "attributeCount") : 0),
   }),
   f("sequenceEnd", "H", { when: is("hasAttributes", 1) }),
 );
@@ -292,17 +274,12 @@ export const ELLIPSE_FIELDS = entity(
  * When flag 8 is set and the knot parameter is not custom (15), the record holds fit data even if
  * the scenario indicates control points.
  */
-const fitData = rule("fit", ["splineFlags", "knotParameter", "scenario"], (r: Rec): boolean =>
+const fitData = (r: Rec): boolean =>
   "splineFlags" in r
     ? (num(r, "splineFlags") & 8) !== 0 && num(r, "knotParameter") !== 15
-    : num(r, "scenario") === 2,
-);
+    : num(r, "scenario") === 2;
 
-const controlData = rule(
-  "control",
-  ["splineFlags", "knotParameter", "scenario"],
-  (r: Rec): boolean => !fitData(r),
-);
+const controlData = (r: Rec): boolean => !fitData(r);
 
 /**
  * An R2018 spline (spec 20.4.40). Scenario 2 holds the tolerance, tangents and fit points.
@@ -327,24 +304,24 @@ export const SPLINE_FIELDS = entity(
   f("knotCount", "BL", { when: controlData }),
   f("controlCount", "BL", { when: controlData }),
   f("weighted", "B", { when: controlData }),
-  f("knots", "BD", { when: controlData, count: countOf("knotCount") }),
+  f("knots", "BD", { when: controlData, count: (r) => num(r, "knotCount") }),
   {
     name: "controls",
     type: [f("point", "3BD"), f("weight", "BD", { when: parentHas("weighted") })],
     when: controlData,
-    count: countOf("controlCount"),
+    count: (r) => num(r, "controlCount"),
   },
-  f("fitPoints", "3BD", { when: fitData, count: countOf("fitCount") }),
+  f("fitPoints", "3BD", { when: fitData, count: (r) => num(r, "fitCount") }),
 );
 
 export const LINE_FIELDS = entity(
   f("zIsZero", "B"),
   f("startX", "RD"),
-  f("endX", "DD", { def: countOf("startX") }),
+  f("endX", "DD", { def: (r) => num(r, "startX") }),
   f("startY", "RD"),
-  f("endY", "DD", { def: countOf("startY") }),
+  f("endY", "DD", { def: (r) => num(r, "startY") }),
   f("startZ", "RD", { when: is("zIsZero", 0) }),
-  f("endZ", "DD", { when: is("zIsZero", 0), def: countOf("startZ") }),
+  f("endZ", "DD", { when: is("zIsZero", 0), def: (r) => num(r, "startZ") }),
   f("thickness", "BT"),
   f("extrusion", "BE"),
 );
@@ -513,16 +490,11 @@ export const SOLID_FIELDS = entity(
 );
 
 /** Whether a multiline text has a background, which brings three fields (spec 20.4.46). */
-const hasBackground = hasBit("backgroundFlags", 0x11);
+const hasBackground = (r: Rec): boolean => (num(r, "backgroundFlags") & 0x11) !== 0;
 
 /** What a multiline text that is not annotative holds once more (spec 20.4.46, R2018). */
 const notAnnotative = is("notAnnotative", 1);
-
-const hasColumns = rule(
-  "columns",
-  ["notAnnotative", "columnType"],
-  (r: Rec): boolean => notAnnotative(r) && num(r, "columnType") !== 0,
-);
+const hasColumns = (r: Rec): boolean => notAnnotative(r) && num(r, "columnType") !== 0;
 
 /** R2018 multiline text (spec 20.4.46). Column data adds fields to the basic record. */
 const MTEXT_DATA: readonly Field[] = [
@@ -568,12 +540,8 @@ const MTEXT_DATA: readonly Field[] = [
   f("flowReversed", "B", { from: R2018, when: hasColumns }),
   f("columnHeights", "BD", {
     from: R2018,
-    when: rule(
-      "heights",
-      ["notAnnotative", "columnType", "autoHeight"],
-      (r) => hasColumns(r) && num(r, "autoHeight") === 0 && num(r, "columnType") === 2,
-    ),
-    count: countOf("columnHeightCount"),
+    when: (r) => hasColumns(r) && num(r, "autoHeight") === 0 && num(r, "columnType") === 2,
+    count: (r) => num(r, "columnHeightCount"),
   }),
 ];
 
@@ -586,11 +554,7 @@ export const MTEXT_FIELDS = entity(...MTEXT_DATA);
  * handle precedes the paragraph style handle.
  */
 /** An attribute of paragraph text: of type 2 or 4, which R2018 is the first to hold. */
-const multiline = rule(
-  "multiline",
-  ["attributeType"],
-  (r: Rec): boolean => (fieldOf.number(r, "attributeType") ?? 0) > 1,
-);
+const multiline = (r: Rec): boolean => (fieldOf.number(r, "attributeType") ?? 0) > 1;
 
 const ATTRIBUTE_DATA: readonly Field[] = [
   f("version", "RC", { from: R2010 }),
@@ -599,26 +563,18 @@ const ATTRIBUTE_DATA: readonly Field[] = [
   {
     name: "paragraph",
     type: entity(...MTEXT_DATA).slice(3),
-    when: multiline,
+    when: (r) => multiline(r),
   },
-  f("annotativeSize", "BS", { when: multiline }),
+  f("annotativeSize", "BS", { when: (r) => multiline(r) }),
   f("annotativeData", "RC", {
-    when: multiline,
-    count: countOf("annotativeSize"),
+    when: (r) => multiline(r),
+    count: (r) => num(r, "annotativeSize"),
   }),
   f("annotativeApp", "H", {
-    when: rule(
-      "annotated",
-      ["attributeType", "annotativeSize"],
-      (r) => multiline(r) && num(r, "annotativeSize") > 0,
-    ),
+    when: (r) => multiline(r) && num(r, "annotativeSize") > 0,
   }),
   f("annotativeFlag", "BS", {
-    when: rule(
-      "annotated",
-      ["attributeType", "annotativeSize"],
-      (r) => multiline(r) && num(r, "annotativeSize") > 0,
-    ),
+    when: (r) => multiline(r) && num(r, "annotativeSize") > 0,
   }),
   f("tag", "TV"),
   f("fieldLength", "BS"),
@@ -640,8 +596,8 @@ export const DICTIONARY_FIELDS = object(
   f("entryCount", "BL"),
   f("cloning", "BS"),
   f("hardOwner", "RC"),
-  f("names", "TV", { count: countOf("entryCount") }),
-  f("entries", "H", { count: countOf("entryCount") }),
+  f("names", "TV", { count: (r) => num(r, "entryCount") }),
+  f("entries", "H", { count: (r) => num(r, "entryCount") }),
 );
 
 export const BLOCK_CONTROL_FIELDS = control(f("modelSpace", "H"), f("paperSpace", "H"));
@@ -670,12 +626,10 @@ export const BLOCK_HEADER_FIELDS = object(
   f("lastEntity", "H", { before: R2004, when: is("isXref", 0) }),
   f("ownedEntities", "H", {
     from: R2004,
-    count: optionalCount("ownedCount"),
+    count: (r) => ("ownedCount" in r ? num(r, "ownedCount") : 0),
   }),
   f("endBlock", "H"),
-  f("inserts", "H", {
-    count: rule("value", ["insertMarks"], (r) => fieldOf.numbers(r, "insertMarks")!.length),
-  }),
+  f("inserts", "H", { count: (r) => fieldOf.numbers(r, "insertMarks")!.length }),
   f("layout", "H"),
 );
 
@@ -734,19 +688,18 @@ export const LTYPE_FIELDS = object(
       f("rotation", "BD"),
       f("elementFlags", "BS"),
     ],
-    count: countOf("dashCount"),
+    count: (r) => num(r, "dashCount"),
   },
   // Before R2007 the area is 256 bytes of 8-bit text, there whatever the dashes hold.
-  f("textArea", "RC", { before: R2007, count: fixedCount(256) }),
+  f("textArea", "RC", { before: R2007, count: () => 256 }),
   f("textArea", "RC", {
     from: R2007,
-    count: rule("textArea", ["dashes"], (r) =>
+    count: (r) =>
       fieldOf.records(r, "dashes")!.some((d) => (num(d, "elementFlags") & 2) !== 0) ? 512 : 0,
-    ),
   }),
   f("xrefBlock", "H"),
   // The shape file of each dash, a null handle for a plain dash.
-  f("shxFiles", "H", { count: countOf("dashCount") }),
+  f("shxFiles", "H", { count: (r) => num(r, "dashCount") }),
 );
 
 export const VIEW_CONTROL_FIELDS = control();
@@ -815,8 +768,8 @@ export const APPID_FIELDS = object(...RECORD_NAME, f("unknown", "RC"), f("xrefBl
 export const DIMSTYLE_CONTROL_FIELDS = object(
   f("entryCount", "BL"),
   f("pointerCount", "RC"),
-  f("entries", "H", { count: countOf("entryCount") }),
-  f("pointers", "H", { count: countOf("pointerCount") }),
+  f("entries", "H", { count: (r) => num(r, "entryCount") }),
+  f("pointers", "H", { count: (r) => num(r, "pointerCount") }),
 );
 
 const dimensionVariables = (
@@ -874,27 +827,27 @@ export const LWPOLYLINE_FIELDS = entity(
   // Bit 0 extrusion, 1 thickness, 2 constant width, 3 elevation, 4 bulges, 5 widths,
   // 9 closed, 8 linetype generation, 10 vertex ids.
   f("flag", "BS"),
-  f("constantWidth", "BD", { when: hasBit("flag", 4) }),
-  f("elevation", "BD", { when: hasBit("flag", 8) }),
-  f("thickness", "BD", { when: hasBit("flag", 2) }),
-  f("extrusion", "3BD", { when: hasBit("flag", 1) }),
+  f("constantWidth", "BD", { when: (r) => (num(r, "flag") & 4) !== 0 }),
+  f("elevation", "BD", { when: (r) => (num(r, "flag") & 8) !== 0 }),
+  f("thickness", "BD", { when: (r) => (num(r, "flag") & 2) !== 0 }),
+  f("extrusion", "3BD", { when: (r) => (num(r, "flag") & 1) !== 0 }),
   f("pointCount", "BL"),
-  f("bulgeCount", "BL", { when: hasBit("flag", 16) }),
-  f("vertexIdCount", "BL", { when: hasBit("flag", 1024) }),
-  f("widthCount", "BL", { when: hasBit("flag", 32) }),
+  f("bulgeCount", "BL", { when: (r) => (num(r, "flag") & 16) !== 0 }),
+  f("vertexIdCount", "BL", { when: (r) => (num(r, "flag") & 1024) !== 0 }),
+  f("widthCount", "BL", { when: (r) => (num(r, "flag") & 32) !== 0 }),
   {
     name: "points",
     type: [
-      f("x", "RD", { when: rule("first", [], (_r, c) => c.index === 0) }),
-      f("y", "RD", { when: rule("first", [], (_r, c) => c.index === 0) }),
-      f("dx", "DD", { when: rule("later", [], (_r, c) => c.index > 0), def: prevCoord("x", "dx") }),
-      f("dy", "DD", { when: rule("later", [], (_r, c) => c.index > 0), def: prevCoord("y", "dy") }),
+      f("x", "RD", { when: (_r, c) => c.index === 0 }),
+      f("y", "RD", { when: (_r, c) => c.index === 0 }),
+      f("dx", "DD", { when: (_r, c) => c.index > 0, def: prevCoord("x", "dx") }),
+      f("dy", "DD", { when: (_r, c) => c.index > 0, def: prevCoord("y", "dy") }),
     ],
-    count: countOf("pointCount"),
+    count: (r) => num(r, "pointCount"),
   },
-  f("bulges", "BD", { count: optionalCount("bulgeCount") }),
-  f("vertexIds", "BL", { count: optionalCount("vertexIdCount") }),
-  f("widths", "2BD", { count: optionalCount("widthCount") }),
+  f("bulges", "BD", { count: (r) => ("bulgeCount" in r ? num(r, "bulgeCount") : 0) }),
+  f("vertexIds", "BL", { count: (r) => ("vertexIdCount" in r ? num(r, "vertexIdCount") : 0) }),
+  f("widths", "2BD", { count: (r) => ("widthCount" in r ? num(r, "widthCount") : 0) }),
 );
 
 /**
@@ -938,7 +891,7 @@ export const VIEWPORT_FIELDS = entity(
   f("brightness", "BD", { from: R2007 }),
   f("contrast", "BD", { from: R2007 }),
   f("ambientColor", "CMC", { from: R2007 }),
-  f("frozenLayers", "H", { count: countOf("frozenLayerCount") }),
+  f("frozenLayers", "H", { count: (r) => num(r, "frozenLayerCount") }),
   f("clipBoundary", "H"),
   f("viewportEntityHeader", "H", { before: R2004 }),
   f("namedUcs", "H"),
@@ -1001,7 +954,7 @@ export const LAYOUT_FIELDS = object(
   f("lastActiveViewport", "H"),
   f("baseUcs", "H"),
   f("namedUcs", "H"),
-  f("viewports", "H", { from: R2004, count: countOf("viewportCount") }),
+  f("viewports", "H", { from: R2004, count: (r) => num(r, "viewportCount") }),
 );
 
 /**
@@ -1061,7 +1014,7 @@ export const MLEADERSTYLE_FIELDS = object(
  */
 const LEADER_LINE: readonly Field[] = [
   f("pointCount", "BL"),
-  f("points", "3BD", { count: countOf("pointCount") }),
+  f("points", "3BD", { count: (r) => num(r, "pointCount") }),
   f("breakCount", "BL"),
   {
     name: "breaks",
@@ -1071,10 +1024,10 @@ const LEADER_LINE: readonly Field[] = [
       {
         name: "pairs",
         type: [f("start", "3BD"), f("end", "3BD")],
-        count: countOf("pairCount"),
+        count: (r) => num(r, "pairCount"),
       },
     ],
-    count: countOf("breakCount"),
+    count: (r) => num(r, "breakCount"),
   },
   f("index", "BL"),
   f("leaderType", "BS", { from: R2010 }),
@@ -1096,22 +1049,17 @@ const LEADER_ROOT: readonly Field[] = [
   {
     name: "breaks",
     type: [f("start", "3BD"), f("end", "3BD")],
-    count: countOf("breakCount"),
+    count: (r) => num(r, "breakCount"),
   },
   f("index", "BL"),
   f("landing", "BD"),
   f("lineCount", "BL"),
-  { name: "lines", type: LEADER_LINE, count: countOf("lineCount") },
+  { name: "lines", type: LEADER_LINE, count: (r) => num(r, "lineCount") },
   f("attachmentDirection", "BS", { from: R2010 }),
 ];
 
 const hasText = is("hasText", 1);
-
-const hasBlock = rule(
-  "block",
-  ["hasText", "hasBlock"],
-  (r: Rec): boolean => num(r, "hasText") === 0 && num(r, "hasBlock") === 1,
-);
+const hasBlock = (r: Rec): boolean => num(r, "hasText") === 0 && num(r, "hasBlock") === 1;
 
 /**
  * The content of a multileader (spec 20.4.86, MLeaderAnnotContext), as the entity holds it: its
@@ -1120,7 +1068,7 @@ const hasBlock = rule(
  */
 const LEADER_CONTEXT: readonly Field[] = [
   f("rootCount", "BL"),
-  { name: "roots", type: LEADER_ROOT, count: countOf("rootCount") },
+  { name: "roots", type: LEADER_ROOT, count: (r) => num(r, "rootCount") },
   f("scale", "BD"),
   f("contentBase", "3BD"),
   f("textHeight", "BD"),
@@ -1155,7 +1103,7 @@ const LEADER_CONTEXT: readonly Field[] = [
   f("columnGutter", "BD", { when: hasText }),
   f("columnFlowReversed", "B", { when: hasText }),
   f("columnSizeCount", "BL", { when: hasText }),
-  f("columnSizes", "BD", { when: hasText, count: countOf("columnSizeCount") }),
+  f("columnSizes", "BD", { when: hasText, count: (r) => num(r, "columnSizeCount") }),
   f("wordBreak", "B", { when: hasText }),
   f("unknownBit", "B", { when: hasText }),
   f("hasBlock", "B", { when: is("hasText", 0) }),
@@ -1165,7 +1113,7 @@ const LEADER_CONTEXT: readonly Field[] = [
   f("blockScale", "3BD", { when: hasBlock }),
   f("blockRotation", "BD", { when: hasBlock }),
   f("blockColor", "CMC", { when: hasBlock }),
-  f("blockMatrix", "BD", { when: hasBlock, count: fixedCount(16) }),
+  f("blockMatrix", "BD", { when: hasBlock, count: () => 16 }),
   f("base", "3BD"),
   f("baseDirection", "3BD"),
   f("baseVertical", "3BD"),
@@ -1209,7 +1157,7 @@ export const MULTILEADER_FIELDS = entity(
     name: "arrowheads",
     type: [f("isDefault", "B"), f("arrowhead", "H")],
     before: R2010,
-    count: countOf("arrowheadCount"),
+    count: (r) => num(r, "arrowheadCount"),
   },
   // For a block in place of a note, read the attribute count, then each definition's handle,
   // value, index and width.
@@ -1217,7 +1165,7 @@ export const MULTILEADER_FIELDS = entity(
   {
     name: "labels",
     type: [f("definition", "H"), f("text", "TV"), f("index", "BS"), f("width", "BD")],
-    count: countOf("unknownCount"),
+    count: (r) => num(r, "unknownCount"),
   },
   f("textDirectionNegative", "B"),
   f("ipeAlign", "BS"),
@@ -1249,11 +1197,11 @@ export const IMAGE_FIELDS = entity(
   f("clipMode", "B", { from: R2010 }),
   // 1 a rectangle by two corners, 2 a polygon.
   f("clipType", "BS"),
-  f("clipCorners", "2RD", { when: is("clipType", 1), count: fixedCount(2) }),
-  f("clipCount", "BL", { when: rule("unequal", ["clipType"], (r) => num(r, "clipType") !== 1, 1) }),
+  f("clipCorners", "2RD", { when: is("clipType", 1), count: () => 2 }),
+  f("clipCount", "BL", { when: (r) => num(r, "clipType") !== 1 }),
   f("clipPoints", "2RD", {
-    when: rule("unequal", ["clipType"], (r) => num(r, "clipType") !== 1, 1),
-    count: countOf("clipCount"),
+    when: (r) => num(r, "clipType") !== 1,
+    count: (r) => num(r, "clipCount"),
   }),
   f("definition", "H"),
   f("reactor", "H"),
@@ -1278,7 +1226,7 @@ export const PDFUNDERLAY_FIELDS = entity(
   f("contrast", "RC"),
   f("fade", "RC"),
   f("clipCount", "BL"),
-  f("clip", "2RD", { count: countOf("clipCount") }),
+  f("clip", "2RD", { count: (r) => num(r, "clipCount") }),
   f("definition", "H"),
 );
 
@@ -1292,15 +1240,12 @@ export const WIPEOUTVARIABLES_FIELDS = object(f("frame", "BS"));
 export const DICTIONARYVAR_FIELDS = object(f("schema", "RC"), f("value", "TV"));
 
 /** One of an edge's kinds: 1 a line, 2 a circular arc, 3 an elliptical arc, 4 a spline. */
-const edgeIs = (...types: number[]) =>
-  rule(
-    "edge",
-    ["type"],
-    (r: Rec): boolean => types.includes(num(r, "type")),
-    types.reduce((mask, kind) => mask | (1 << kind), 0),
-  );
+const edgeIs =
+  (...types: number[]) =>
+  (r: Rec): boolean =>
+    types.includes(num(r, "type"));
 
-const isPolylinePath = hasBit("flags", 2);
+const isPolylinePath = (r: Rec): boolean => (num(r, "flags") & 2) !== 0;
 
 /** Hatch path edge (spec 20.4.75). Only splines with fit points have tangents after the points. */
 const HATCH_EDGE: readonly Field[] = [
@@ -1319,24 +1264,21 @@ const HATCH_EDGE: readonly Field[] = [
   f("periodic", "B", { when: edgeIs(4) }),
   f("knotCount", "BL", { when: edgeIs(4) }),
   f("controlCount", "BL", { when: edgeIs(4) }),
-  f("knots", "BD", { when: edgeIs(4), count: countOf("knotCount") }),
+  f("knots", "BD", { when: edgeIs(4), count: (r) => num(r, "knotCount") }),
   {
     name: "controls",
     type: [f("point", "2RD"), f("weight", "BD", { when: parentHas("rational") })],
     when: edgeIs(4),
-    count: countOf("controlCount"),
+    count: (r) => num(r, "controlCount"),
   },
   // From R2010 a spline edge holds its fit points and tangents too (spec 20.4.75).
   f("fitCount", "BL", { from: R2010, when: edgeIs(4) }),
-  f("fitPoints", "2RD", { from: R2010, when: edgeIs(4), count: countOf("fitCount") }),
+  f("fitPoints", "2RD", { from: R2010, when: edgeIs(4), count: (r) => num(r, "fitCount") }),
   f("startTangent", "2RD", {
     from: R2010,
-    when: rule("tangent", ["type", "fitCount"], (r) => edgeIs(4)(r) && num(r, "fitCount") > 0),
+    when: (r) => edgeIs(4)(r) && num(r, "fitCount") > 0,
   }),
-  f("endTangent", "2RD", {
-    from: R2010,
-    when: rule("tangent", ["type", "fitCount"], (r) => edgeIs(4)(r) && num(r, "fitCount") > 0),
-  }),
+  f("endTangent", "2RD", { from: R2010, when: (r) => edgeIs(4)(r) && num(r, "fitCount") > 0 }),
 ];
 
 /**
@@ -1345,12 +1287,12 @@ const HATCH_EDGE: readonly Field[] = [
  */
 const HATCH_PATH: readonly Field[] = [
   f("flags", "BL"),
-  f("edgeCount", "BL", { when: not("flags", 2) }),
+  f("edgeCount", "BL", { when: (r) => !isPolylinePath(r) }),
   {
     name: "edges",
     type: HATCH_EDGE,
-    when: not("flags", 2),
-    count: countOf("edgeCount"),
+    when: (r) => !isPolylinePath(r),
+    count: (r) => num(r, "edgeCount"),
   },
   f("bulged", "B", { when: isPolylinePath }),
   f("closed", "B", { when: isPolylinePath }),
@@ -1359,10 +1301,10 @@ const HATCH_PATH: readonly Field[] = [
     name: "points",
     type: [f("point", "2RD"), f("bulge", "BD", { when: parentHas("bulged") })],
     when: isPolylinePath,
-    count: countOf("pointCount"),
+    count: (r) => num(r, "pointCount"),
   },
   f("boundaryCount", "BL"),
-  f("boundaries", "H", { count: countOf("boundaryCount") }),
+  f("boundaries", "H", { count: (r) => num(r, "boundaryCount") }),
 ];
 
 /** A line of a hatch's pattern (spec 20.4.75): its angle, a point it runs through and its dashes. */
@@ -1371,7 +1313,7 @@ const PATTERN_LINE: readonly Field[] = [
   f("through", "2BD"),
   f("offset", "2BD"),
   f("dashCount", "BS"),
-  f("dashes", "BD", { count: countOf("dashCount") }),
+  f("dashes", "BD", { count: (r) => num(r, "dashCount") }),
 ];
 
 const patterned = is("solid", 0);
@@ -1391,7 +1333,7 @@ export const HATCH_FIELDS = entity(
   {
     name: "gradientColors",
     type: [f("value", "BD"), f("color", "CMC")],
-    count: countOf("gradientColorCount"),
+    count: (r) => num(r, "gradientColorCount"),
     from: R2004,
   },
   f("gradientName", "TV", { from: R2004 }),
@@ -1401,7 +1343,7 @@ export const HATCH_FIELDS = entity(
   f("solid", "B"),
   f("associative", "B"),
   f("pathCount", "BL"),
-  { name: "paths", type: HATCH_PATH, count: countOf("pathCount") },
+  { name: "paths", type: HATCH_PATH, count: (r) => num(r, "pathCount") },
   // 0 the parity of every loop, 1 the outermost, 2 the external alone: DXF group 75.
   f("style", "BS"),
   // 0 a pattern of the user's, 1 predefined, 2 custom: DXF group 76.
@@ -1414,19 +1356,14 @@ export const HATCH_FIELDS = entity(
     name: "patternLines",
     type: PATTERN_LINE,
     when: patterned,
-    count: countOf("patternLineCount"),
+    count: (r) => num(r, "patternLineCount"),
   },
   // The pixel size, where a path is derived from what it bounds: DXF group 47.
   f("pixelSize", "BD", {
-    when: rule(
-      "set",
-      ["paths"],
-      (r) => fieldOf.records(r, "paths")!.some((path) => (num(path, "flags") & 4) !== 0),
-      4,
-    ),
+    when: (r) => fieldOf.records(r, "paths")!.some((path) => (num(path, "flags") & 4) !== 0),
   }),
   f("seedCount", "BL"),
-  f("seeds", "2RD", { count: countOf("seedCount") }),
+  f("seeds", "2RD", { count: (r) => num(r, "seedCount") }),
 );
 
 /** The definition of an image's file (spec 20.4.81): its pixels, its path and a pixel's size. */
@@ -1451,20 +1388,17 @@ export const RASTERVARIABLES_FIELDS = object(
   f("units", "BS"),
 );
 
-const nonzero = (name: string) => rule("unequal", [name], (r: Rec) => num(r, name) !== 0);
-const counted = (name: string) => ({ count: countOf(name) });
+const nonzero = (name: string) => (r: Rec) => num(r, name) !== 0;
+const counted = (name: string) => ({ count: (r: Rec) => num(r, name) });
 
 /**
  * From R2007, bit 0 of the value flags omits the data (spec 20.4.99). Text stays in the data
  * stream as a byte count followed by zero-terminated UTF-16, as in FIELD (`./schemas.ts`).
  */
-const holds = (...kinds: number[]) =>
-  rule(
-    "tableValue",
-    ["dataType", "flags"],
-    (r: Rec): boolean => (num(r, "flags") & 1) === 0 && kinds.includes(num(r, "dataType")),
-    kinds.reduce((mask, kind) => mask | kind, 0),
-  );
+const holds =
+  (...kinds: number[]) =>
+  (r: Rec): boolean =>
+    (num(r, "flags") & 1) === 0 && kinds.includes(num(r, "dataType"));
 
 export const TABLE_VALUE: readonly Field[] = [
   f("flags", "BL"),
@@ -1534,12 +1468,8 @@ export const CELL_STYLE: readonly Field[] = [
   f("marginFlags", "BS", { when: hasData }),
   // Its top, left, bottom and right margins, then the room between contents across and down.
   f("margins", "BD", {
-    when: rule(
-      "margins",
-      ["dataFlags", "marginFlags"],
-      (r) => hasData(r) && (num(r, "marginFlags") & 1) === 1,
-    ),
-    count: fixedCount(6),
+    when: (r) => hasData(r) && (num(r, "marginFlags") & 1) === 1,
+    count: () => 6,
   }),
   f("borderCount", "BL", { when: hasData }),
   { name: "borders", type: CELL_BORDER, when: hasData, ...counted("borderCount") },

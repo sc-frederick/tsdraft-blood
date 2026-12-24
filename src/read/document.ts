@@ -2,6 +2,7 @@
 // its handle, its owner and the handles it refers to, and where each header variable is. A
 // record runs from its group 0 to the next, so the records copied in order give the file back.
 // It holds offsets and no bytes of the file, and reads the bytes as they arrive.
+import { engine } from "../engine.ts";
 import { handleText } from "./model.ts";
 
 /** The most records, references, names and header variables a document lists. */
@@ -109,9 +110,13 @@ export class DxfDocumentReader {
   #section = 0;
   #sectionNext = false;
   #inGroup = false;
+  #whole: DxfDocument | undefined;
 
   /** Reads more of the file. */
   push(chunk: Uint8Array): void {
+    this.#whole = engine?.dxfDocument?.(chunk);
+
+    if (this.#whole) return;
     let at = 0;
 
     while (at < chunk.length) {
@@ -130,6 +135,8 @@ export class DxfDocumentReader {
 
   /** Ends the file and gives its document. */
   end(): DxfDocument {
+    if (this.#whole) return this.#whole;
+
     if (this.#head.length > 0) this.#line(this.#bytes);
 
     if (this.#count === 0) this.#record(0, "");
@@ -334,12 +341,4 @@ export class DxfDocumentReader {
     this.#referenceCodes[k] = code;
     [this.#references[2 * k], this.#references[2 * k + 1]] = parts;
   }
-}
-
-/** The document of a DXF held whole. */
-export function dxfDocument(bytes: Uint8Array): DxfDocument {
-  const reader = new DxfDocumentReader();
-  reader.push(bytes);
-
-  return reader.end();
 }

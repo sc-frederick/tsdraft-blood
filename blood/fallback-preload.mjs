@@ -30,12 +30,13 @@ const jobs = new Set([
 const helpers = new Set([
   "callsite.ts:callOf",
   "edit/model.ts:statementCall",
+  "engine.ts:using",
   "papers.ts:paperInfo",
   "raster.ts:base64",
   "raster.ts:base64Length",
+  "read/dwg/document.ts:isEntityType",
   "read/dwg/schema.ts:holds",
   "read/dwg/schema.ts:isScalarType",
-  "read/dwg/schema.ts:operandsOf",
   "read/model.ts:canonicalHandle",
   "text-font.ts:textFontOf",
   "text-font.ts:textInk",
@@ -44,9 +45,12 @@ const helpers = new Set([
 // The part of a job that TypeScript owns. Blood finds a file's records and digest and decodes a
 // DWG's, and TypeScript makes the edit or the read from them. See owners.md.
 const owned = new Set([
-  "edit/dxf.ts:editDXFWith",
+  "edit/checks.ts:dxfEditor",
+  "edit/dxf.ts:editDXF",
   "read/dwg/reader.ts:readDWGBytes",
-  "read/dwg/reader.ts:readDWGDocument",
+  "read/dwg/reader.ts:whole",
+  "write/dwg/edit.ts:editDWG",
+  "write/dwg/editor.ts:editor",
 ]);
 
 const isHelper = (label) =>

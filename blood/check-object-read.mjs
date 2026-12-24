@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { using } from "../src/engine.ts";
 import { createDrawing, readDWG, ReadError, toDWG } from "../src/index.ts";
 import { readContainer, section } from "../src/read/dwg/container.ts";
 import { decodeObject, readObjectMap, readRawObject } from "../src/read/dwg/objects.ts";
@@ -7,12 +8,13 @@ import { buildContainer, DEFAULT_PAGE_SIZE } from "../src/write/dwg/container.ts
 import { encodeObjectMap } from "../src/write/dwg/sections.ts";
 
 import { DecodeBudget } from "../src/read/dwg/decode.ts";
-import { readDWGDocument } from "../src/read/dwg/reader.ts";
-import { f, countOf, R2007, R2010 } from "../src/read/dwg/schema.ts";
+import { readDWGBytes } from "../src/read/dwg/reader.ts";
+import { f, num, R2007, R2010 } from "../src/read/dwg/schema.ts";
 import { FIELDS_BY_TYPE, FIELDS_BY_CLASS } from "../src/read/dwg/schemas.ts";
 import { BitWriter, modularShort, modularChar } from "../src/write/dwg/bits.ts";
 import { newStreams } from "../src/write/dwg/encode-fields.ts";
-import { objectReader } from "./object-read.mjs";
+import { infer } from "./generate-dwg-rules.mjs";
+import { recordReader } from "./object-read.mjs";
 import { objectPlan } from "./object-read-fields.mjs";
 
 // Drive the schema ABI directly too. A fallback can give an identical
@@ -27,7 +29,7 @@ wasm.__wasm_call_ctors();
 
 const ptr = wasm.blood_alloc(1 << 20, 16);
 
-const reader = objectReader((symbol, input, capacity) => {
+const reader = recordReader((symbol, input, capacity) => {
   assert.ok(input.length + capacity <= 1 << 20);
   new Uint8Array(wasm.memory.buffer, ptr, input.length).set(input);
   const out = ptr + input.length;
@@ -88,9 +90,9 @@ const fields = [
   f("long", "BL"),
   f("big", "BLL"),
   f("base", "RD"),
-  f("value", "DD", { def: countOf("base") }),
+  f("value", "DD", { def: (r) => num(r, "base") }),
   f("count", "BL"),
-  f("items", "BD", { count: countOf("count") }),
+  f("items", "BD", { count: (r) => num(r, "count") }),
   f("text", "TV"),
   f("owner", "H"),
 ];
@@ -105,28 +107,27 @@ for (const version of [15, 18, 21, 24, 27, 32]) {
     ...(version < R2007 && { decode8: (bytes) => new TextDecoder("windows-1252").decode(bytes) }),
   };
 
+  // No table lists the rules of these fields, so make their plan first.
+  assert.ok(objectPlan(fields, version, infer));
   const raw = readRawObject(data, { handle: -1, offset: 0 }, format);
   const budget = new DecodeBudget(1000);
   const reference = decodeObject(raw, new Map(), fields, true, budget);
   assert.equal(reference.problem, undefined);
   const cost = budget.units - budget.left;
-  assert.deepEqual(reader.decode(raw, fields, 1000), {
-    rec: reference.rec,
-    layout: reference.layout,
-    words: cost,
-    finite: true,
-  });
-  assert.equal(reader.decode(raw, fields, cost - 1), undefined);
+  const { rec, layout, words } = reader.fields(raw, fields, 1000);
+  assert.deepEqual([rec, layout, words], [reference.rec, reference.layout, cost]);
+  assert.ok(reader.finite(rec));
+  assert.equal(reader.fields(raw, fields, cost - 1), undefined);
 
-  if (version >= R2007) assert.equal(reader.decode(raw, fields, cost).words, cost);
+  if (version >= R2007) assert.equal(reader.fields(raw, fields, cost).words, cost);
 
   // Replaying a failed decode must preserve the exact failing field, the
   // charge up to it, and whether a list was refused or the read aborted.
-  function outcome(units, backend) {
+  function outcome(units, parts) {
     const left = new DecodeBudget(units);
 
     try {
-      const result = decodeObject(raw, new Map(), fields, true, left, backend);
+      const result = using(parts, () => decodeObject(raw, new Map(), fields, true, left));
 
       return { problem: result.problem, left };
     } catch (error) {
@@ -140,10 +141,13 @@ for (const version of [15, 18, 21, 24, 27, 32]) {
 
   for (const n of [-1, 0x7fffffff]) {
     const broken = readRawObject(sample(version, n), { handle: -1, offset: 0 }, format);
-    assert.equal(reader.decode(broken, fields, 1000), undefined);
+    assert.equal(reader.fields(broken, fields, 1000), undefined);
     const expected = decodeObject(broken, new Map(), fields);
     assert.match(expected.problem, /field items counts/);
-    assert.deepEqual(decodeObject(broken, new Map(), fields, true, undefined, reader), expected);
+    assert.deepEqual(
+      using(reader, () => decodeObject(broken, new Map(), fields)),
+      expected,
+    );
   }
 }
 
@@ -160,31 +164,55 @@ function file(map, objects = Uint8Array.of(0xca, 0x0d, 0, 0)) {
 export async function checkObjectRead(engine) {
   const workshop = readFileSync(new URL("../test/workshop.dwg", import.meta.url));
   const full = { geometry: true, fieldText: true };
-  const expectedDocument = await readDWGDocument(workshop, full);
-  let decoded = 0;
+
+  // A read gives the same result without any of these parts, only later. Count their answers.
+  const answers = { fields: 0, frames: 0, finite: 0, dropped: 0 };
 
   const strict = {
-    ...reader,
-    decode(raw, layout, left) {
-      const result = reader.decode(raw, layout, left);
+    fields(raw, layout, left) {
+      const result = reader.fields(raw, layout, left);
       assert.ok(result, "schema " + raw.type);
-      decoded++;
+      answers.fields++;
 
       return result;
     },
-    start(raw, layout, left, takes) {
-      const result = reader.start(raw, layout, left, takes);
-      assert.ok(result?.references, "start of " + raw.type);
-      decoded++;
+    frames(...args) {
+      const frame = reader.frames(...args);
 
-      return result;
+      return (place) => {
+        const raw = frame(place);
+        assert.ok(raw, "frame " + place);
+        answers.frames++;
+
+        return raw;
+      };
+    },
+    finite(record) {
+      const finite = reader.finite(record);
+      answers.finite += finite;
+
+      return finite;
+    },
+    dropped(offset) {
+      reader.dropped(offset);
+      answers.dropped++;
     },
   };
 
-  const direct = await readDWGDocument(workshop, full, undefined, undefined, strict);
-  assert.ok(decoded > direct.document.count);
-  assert.deepEqual(direct.read, expectedDocument.read);
-  assert.equal(direct.decoded, expectedDocument.decoded);
+  // Only a read without geometry drops the entities it has no use for.
+  for (const options of [full, {}]) {
+    const expected = readDWGBytes(workshop, options);
+    const direct = using(strict, () => readDWGBytes(workshop, options));
+    assert.deepEqual(direct.read, expected.read);
+    assert.equal(direct.decoded, expected.decoded);
+
+    if (options === full) {
+      const { count } = direct.document;
+      assert.ok(answers.fields > count && answers.frames >= count, "fields and frames");
+      assert.ok(answers.finite > 0, "finite");
+    } else assert.ok(answers.dropped > 0, "dropped");
+  }
+
   const options = { geometry: true, only: { layouts: ["a-101"] } };
   assert.deepEqual(await engine.readDWG(workshop, options), await readDWG(workshop, options));
 

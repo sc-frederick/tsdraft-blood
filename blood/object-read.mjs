@@ -3,7 +3,6 @@ import { BitReader } from "../src/read/dwg/bits.ts";
 import { R2010 } from "../src/read/dwg/schema.ts";
 
 const symbol = "tsdraft_object_read";
-const decoder = new TextDecoder();
 const windowSize = 32 * 1024;
 const batch = 1024;
 
@@ -13,28 +12,8 @@ const lookahead = 18;
 const stride = 16;
 const viewOf = (bytes) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
-export function objectReader(call) {
-  function mapPart(data, remaining) {
-    // The size and checksum cost four bytes. Each pair needs at least two.
-    const pairs = Math.min(Math.floor((data.length - 4) / 2), Math.max(0, Math.ceil(remaining)));
-
-    if (!Number.isFinite(pairs)) return undefined;
-
-    const input = new Uint8Array(data.length + 1);
-    input.set(data, 1);
-    const bytes = call(symbol, input, 1 + stride * pairs, true);
-
-    // Let the reference reader distinguish bad encodings from a full budget.
-    if (!bytes) return undefined;
-    const view = viewOf(bytes);
-    const entries = [];
-
-    for (let p = 1; p < bytes.length; p += stride)
-      entries.push({ handle: view.getFloat64(p, true), offset: view.getFloat64(p + 8, true) });
-
-    return { entries, crcOk: bytes[0] === 1 };
-  }
-
+/** The parts of src/engine.ts that read a DWG's records. */
+export function recordReader(call) {
   // Each read owns a single sliding window. Its directory of offsets and
   // the returned frames fit alongside it in the engine's 64 KiB scratch.
   function frames(data, entries, order, format) {
@@ -126,7 +105,5 @@ export function objectReader(call) {
     };
   }
 
-  const sha256 = (file) => decoder.decode(call("tsdraft_sha256", file, 64));
-
-  return { mapPart, frames, sha256, ...fieldReader(call) };
+  return { frames, ...fieldReader(call) };
 }

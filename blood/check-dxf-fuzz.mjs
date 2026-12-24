@@ -14,11 +14,12 @@ import { isDeepStrictEqual, parseArgs } from "node:util";
 import { deserialize, serialize } from "node:v8";
 import { isObjectOrArray } from "../src/guards.ts";
 import { createDrawing, fromJSON, readDXF, ReadError, toDXF } from "../src/index.ts";
-import { dxfFile } from "../src/edit/dxf.ts";
+import { DxfDocumentReader } from "../src/read/document.ts";
+import { sha256 } from "../src/sha256.ts";
 import { mutate, random, seedFiles } from "../test/read-fuzz.ts";
 import { frameData } from "../test/ole-drawing.ts";
 import { cadFixtures } from "./check-cad-dxf.mjs";
-import { dxfEdits } from "./edit-dxf.mjs";
+import { dxfParts } from "./edit-dxf.mjs";
 import { createEngine } from "./engine.mjs";
 import { nativeEngine } from "./native.mjs";
 import { wasmEngine } from "./wasm.mjs";
@@ -251,10 +252,12 @@ async function outcome(read, bytes, options, form) {
 }
 
 /** Where Blood and TypeScript differ on what an edit asks of the file as a whole, or nothing. */
-function unlisted(file, bytes) {
-  if (file.sha256(bytes) !== dxfFile.sha256(bytes)) return "another SHA-256";
-  const want = dxfFile.document(bytes);
-  const got = file.document(bytes);
+function unlisted(parts, bytes) {
+  if (parts.sha256(bytes) !== sha256(bytes)) return "another SHA-256";
+  const reader = new DxfDocumentReader();
+  reader.push(bytes);
+  const want = reader.end();
+  const got = parts.dxfDocument(bytes);
 
   for (const key of ["bytes", "count", "capped", "names", "starts", "kinds", "sections"])
     if (!isDeepStrictEqual(want[key], got[key])) return `document.${key}`;
@@ -270,7 +273,7 @@ function unlisted(file, bytes) {
     }
 }
 
-async function compare({ readDXF: read, file }, bytes, options, form) {
+async function compare({ readDXF: read, parts }, bytes, options, form) {
   const want = await outcome(readDXF, bytes, options, form);
   const got = await outcome(read, bytes, options, form);
 
@@ -283,7 +286,7 @@ async function compare({ readDXF: read, file }, bytes, options, form) {
 
   return {
     want,
-    difference: (want.read && difference(want.read, got.read)) ?? unlisted(file, bytes),
+    difference: (want.read && difference(want.read, got.read)) ?? unlisted(parts, bytes),
   };
 }
 
@@ -306,7 +309,7 @@ function engineOf(call) {
     return result;
   });
 
-  return { readDXF: read, file: dxfEdits(call).file };
+  return { readDXF: read, parts: dxfParts(call) };
 }
 
 const dxf = (...lines) => new TextEncoder().encode(lines.join("\n") + "\n");
@@ -537,7 +540,7 @@ if (given.again) {
 
     for (const text of documents) {
       const bytes = new Uint8Array(Buffer.from(text, "latin1"));
-      const found = unlisted(engine.file, bytes);
+      const found = unlisted(engine.parts, bytes);
 
       if (found) keep(found, bytes);
     }

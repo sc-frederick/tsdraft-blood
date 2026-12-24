@@ -2,7 +2,7 @@
 // before-and-after check holds the copy to: the value of its one group 1, and no other byte.
 import { dxfOnce } from "../format.ts";
 import { isString } from "../guards.ts";
-import { dxfDocument, type DxfDocument } from "../read/document.ts";
+import { DxfDocumentReader, type DxfDocument } from "../read/document.ts";
 import { unescaped } from "../read/groups.ts";
 import type { ReadXref } from "../read/model.ts";
 import { groupsOf, spliced, type HeldGroup, type Splice } from "./dxf-groups.ts";
@@ -82,9 +82,10 @@ export function xrefPathSplice(
 export function xrefPathsSpliced(
   bytes: Uint8Array,
   paths: ReadonlyMap<ReadXref, string>,
-  documentOf = dxfDocument,
 ): Uint8Array | undefined {
-  const doc = documentOf(bytes);
+  const reader = new DxfDocumentReader();
+  reader.push(bytes);
+  const doc = reader.end();
 
   const groups = (i: number): readonly HeldGroup[] => {
     const start = doc.starts[i]!;

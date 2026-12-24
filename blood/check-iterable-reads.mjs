@@ -74,14 +74,11 @@ export async function checkIterableReads(call, identities) {
   const drawing = partDrawing();
   let hits = [];
   let attempts = 0;
-  let batches = 0;
   let decline = false;
 
   const engine = createAdapters((name, ...args) => {
     // One call of every read: the import of a DXF, and the digest of a DWG.
     const importing = name.startsWith("tsdraft_import_") || name === "tsdraft_sha256";
-
-    if (name === "tsdraft_dxf_read" && args[0][0] === 0) batches++;
 
     if (importing) {
       attempts++;
@@ -107,7 +104,6 @@ export async function checkIterableReads(call, identities) {
       const expected = await reference(...make());
       hits = [];
       attempts = 0;
-      batches = 0;
       const actual = await read(...make());
       assert.deepEqual(hits, answered ? [symbol] : []);
       assert.deepEqual(actual, expected);
@@ -115,7 +111,6 @@ export async function checkIterableReads(call, identities) {
     }
 
     await compare(() => [pieces(file)]);
-    assert.equal(batches, 0, "a completed import must not also run the body scanner");
     await compare(() => [pieces(file), { geometry: true }]);
     await compare(() => [pieces(file), { geometry: true, fieldText: false }]);
     await compare(() => [
@@ -217,12 +212,10 @@ export async function checkIterableReads(call, identities) {
       await compare(() => [padded, { geometry: true }]);
       await compare(() => [batched(), { geometry: true }]);
       assert.equal(attempts, 1);
-      assert.equal(batches, 0, "a large batch should import without replaying its groups");
 
       decline = true;
       await compare(() => [batched(), { geometry: true }], false);
       assert.equal(attempts, 1);
-      assert.ok(batches > 0, "a refused batch must replay through the scanner");
       decline = false;
 
       for (const version of ["AC1015", "AC1032"]) {
@@ -288,7 +281,6 @@ export async function checkIterableReads(call, identities) {
 
       await compare(() => [large(), { geometry: true }]);
       assert.equal(attempts, 1);
-      assert.equal(batches, 0, "a long stream is still one import");
 
       const tiny = Buffer.concat([head, end]);
 

@@ -1,13 +1,14 @@
 // Index every AcDb:AcDbObjects record in typed arrays, even for an unknown type. Keep the handle,
 // owner, type, byte range and references together so the reader can follow links by handle.
+import { engine } from "../../engine.ts";
 import { handleText } from "../model.ts";
 import type { Eed, Field, Rec } from "./schema.ts";
-import { f, fieldOf, isHandle, countOf, graphicsCount, equalTo, R2010, R2013 } from "./schema.ts";
+import { f, fieldOf, isHandle, num, R2010, R2013 } from "./schema.ts";
 import { BitReader, Malformed } from "./bits.ts";
 import { GROWTH_WORDS, RECORD_WORDS, type DecodeBudget } from "./decode.ts";
 import type { Container } from "./container.ts";
 import { handleOf, keyOf, LIMIT, shifted } from "./handles.ts";
-import { decodeObject, readObjectMap, readRawObject, type ObjectReader } from "./objects.ts";
+import { decodeObject, readObjectMap, readRawObject } from "./objects.ts";
 import { SECTIONS_2018, type SectionFormat } from "./sections.ts";
 
 /** What the document knows of a record, as bits of `flags`. */
@@ -100,21 +101,21 @@ export const MOST_REFERENCES = 1 << 25;
 export const MOST_OBJECTS = 1 << 22;
 
 /** An entity's start, as far as the owner it stores (spec 20.2). */
-const ENTITY_START: readonly Field[] = [
+export const ENTITY_START: readonly Field[] = [
   f("handle", "XH"),
   f("eed", "EED"),
   f("hasGraphics", "B"),
-  f("graphicsSize", "BLL", { from: R2010, when: equalTo("hasGraphics", 1) }),
-  f("graphicsSize", "RL", { before: R2010, when: equalTo("hasGraphics", 1) }),
+  f("graphicsSize", "BLL", { from: R2010, when: (r) => r.hasGraphics === 1 }),
+  f("graphicsSize", "RL", { before: R2010, when: (r) => r.hasGraphics === 1 }),
   f("graphics", "RC", {
-    when: equalTo("hasGraphics", 1),
-    count: graphicsCount,
+    when: (r) => r.hasGraphics === 1,
+    count: (r) => Number(r.graphicsSize),
   }),
   f("entityMode", "BB"),
 ];
 
 /** An object's start, as far as its extended data (spec 20.1). */
-const OBJECT_START: readonly Field[] = [f("handle", "XH"), f("eed", "EED")];
+export const OBJECT_START: readonly Field[] = [f("handle", "XH"), f("eed", "EED")];
 
 /** The fixed types that are entities (spec 20.3). */
 export function isEntityType(type: number): boolean {
@@ -377,12 +378,8 @@ function xrecordItems(
  * An XRECORD's data, and whether the file's data storage holds it (spec 20.4.104). Throws
  * `Malformed` for a record whose fields do not read.
  */
-function xrecordData(
-  raw: ReturnType<typeof readRawObject>,
-  budget?: DecodeBudget,
-  reader?: ObjectReader,
-) {
-  const d = decodeObject(raw, new Map(), XRECORD_START, false, budget, reader);
+function xrecordData(raw: ReturnType<typeof readRawObject>, budget?: DecodeBudget) {
+  const d = decodeObject(raw, new Map(), XRECORD_START, false, budget);
 
   if (d.problem !== undefined || !d.rec) throw new Malformed(d.problem ?? "no XRECORD");
   const data = fieldOf.numbers(d.rec, "data")!;
@@ -504,7 +501,7 @@ export const XRECORD_START: readonly Field[] = [
   f("noXDictionary", "B"),
   f("hasDataStoreData", "B", { from: R2013 }),
   f("size", "BL"),
-  f("data", "RC", { count: countOf("size") }),
+  f("data", "RC", { count: (r) => num(r, "size") }),
 ];
 
 /** The size of the value of an extended data item of a code (spec chapter 28, R2007 and later). */
@@ -634,9 +631,8 @@ export function buildDocument(
   mostReferences = MOST_REFERENCES,
   format: SectionFormat = SECTIONS_2018,
   budget?: DecodeBudget,
-  reader?: ObjectReader,
 ): DwgDocument {
-  const { entries: listed, sections: mapParts } = readObjectMap(map, mostObjects, reader);
+  const { entries: listed, sections: mapParts } = readObjectMap(map, mostObjects);
   // The last entry of a handle takes its place (spec 20.2).
   const last = new Map<number, number>();
   listed.forEach((e, i) => last.set(e.handle, i));
@@ -648,7 +644,7 @@ export function buildDocument(
     .map((_, i) => i)
     .sort((a, b) => listed[a]!.offset - listed[b]!.offset || replaced(a) - replaced(b) || a - b);
 
-  const frame = reader?.frames(objects, listed, order, format);
+  const frame = engine?.frames?.(objects, listed, order, format);
   const count = order.length;
   const handles = new Float64Array(count);
   const offsets = new Float64Array(count);
@@ -663,9 +659,6 @@ export function buildDocument(
   const classNames = new Map<number, string>();
 
   for (const [n, c] of classes) classNames.set(n, c.name);
-  const isEntity = (type: number): boolean => classes.get(type)?.entity ?? isEntityType(type);
-  const isObject = (type: number): boolean => !isEntity(type);
-  const room = (): number => budget?.left ?? Number.POSITIVE_INFINITY;
   /** Where the record before ends, so that one inside it is not read. */
   let reached = 0;
   let past = 0;
@@ -685,15 +678,12 @@ export function buildDocument(
       continue;
     }
 
-    let raw: ReturnType<typeof readRawObject> | undefined;
+    let raw: ReturnType<typeof readRawObject>;
 
     try {
-      raw = frame ? frame(i) : readRawObject(objects, entry, format);
+      raw = frame?.(i) ?? readRawObject(objects, entry, format);
     } catch (e) {
       if (!(e instanceof Malformed)) throw e;
-    }
-
-    if (!raw) {
       flags[i]! |= RECORD.broken;
       continue;
     }
@@ -704,14 +694,15 @@ export function buildDocument(
 
     if (!raw.crcOk) flags[i]! |= RECORD.crc;
     const kind = classes.get(raw.type);
-    const entity = isEntity(raw.type);
-    const fields = entity ? ENTITY_START : OBJECT_START;
-    const known = reader?.start?.(raw, fields, room(), entity ? isEntity : isObject);
+    const entity = kind === undefined ? isEntityType(raw.type) : kind.entity;
 
-    if (known) budget?.take(known.words, "");
-
-    const start: { rec: Rec | undefined; problem?: string | undefined } =
-      known ?? decodeObject(raw, classNames, fields, false, budget);
+    const start = decodeObject(
+      raw,
+      classNames,
+      entity ? ENTITY_START : OBJECT_START,
+      false,
+      budget,
+    );
 
     if (start.problem !== undefined || !start.rec) {
       flags[i]! |= RECORD.broken | RECORD.anything;
@@ -724,28 +715,15 @@ export function buildDocument(
     const mode = entity ? fieldOf.number(start.rec, "entityMode") : 0;
 
     try {
-      let first: number | undefined;
-      const listed = known?.references;
-
-      if (listed && listed.length * RECORD_WORDS <= room()) {
-        first = listed[0]?.handle;
-
-        for (const { code, handle } of listed) {
-          budget?.take(RECORD_WORDS, "references");
-          refs.add(handle, code, HELD.handles);
-        }
-      } else {
-        const end = (raw.dataStart + raw.size) * 8;
-        const stream = new BitReader(objects, end - raw.handleStreamBits, end);
-        first = streamReferences(stream, own, refs, budget);
-      }
-
+      const end = (raw.dataStart + raw.size) * 8;
+      const stream = new BitReader(objects, end - raw.handleStreamBits, end);
+      const first = streamReferences(stream, own, refs, budget);
       owners[i] = ownerOf(mode, header, first);
       const eightBit = format.decode8 !== undefined;
       extendedReferences(fieldOf.eed(start.rec, "eed")!, own, refs, eightBit, budget);
 
       if (raw.type === XRECORD || kind?.name === "XRECORD")
-        xrecordReferences(xrecordData(raw, budget, reader).bytes, eightBit, refs, budget);
+        xrecordReferences(xrecordData(raw, budget).bytes, eightBit, refs, budget);
     } catch (e) {
       if (!(e instanceof Malformed)) throw e;
       flags[i]! |= RECORD.anything;

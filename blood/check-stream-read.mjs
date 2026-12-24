@@ -131,11 +131,11 @@ export async function checkStreamRead(call) {
   const engine = createAdapters((name, ...args) => {
     const result = call(name, ...args);
 
-    // A DWG's container and records take many calls, and its digest one.
-    const many = /^tsdraft_(object_read|read_container)$/.test(name);
+    // A DWG's container and records and the pieces of a DXF take many calls, and the digest and
+    // the import one.
+    const many = /^tsdraft_(object_read|read_container|dxf_read)$/.test(name);
 
-    if (result?.length > 4 && !many && (name !== "tsdraft_dxf_read" || args[0][0] === 0))
-      calls.push(name);
+    if (result?.length > 4 && !many) calls.push(name);
 
     return result;
   });

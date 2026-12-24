@@ -25,6 +25,7 @@ const generated = [
   "generate-cad-dxf.mjs --check",
   "generate-scene.mjs --check",
   "generate-standard.mjs --check",
+  "generate-dwg-rules.mjs --check",
   "generate-import-dwg.mjs --check",
   "legacy-dwg-plans.mjs --check",
   "generate-read-guard.mjs --check",
