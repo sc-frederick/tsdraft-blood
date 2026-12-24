@@ -151,7 +151,7 @@ value. [shape-sweep_tests.blood](../shape-sweep_tests.blood) makes them again, a
 
 - `1e999`. JavaScript reads it as Infinity and Blood as no number, so both must refuse it, in any words.
 - In a drawing with an error, the warning that a viewport shows none of it.
-- In a drawing with an error, 34 lines on how small or large an item plots, for an item the error names.
+- In a drawing with an error, 32 lines on how small or large an item plots, for an item the error names.
   The tests count them.
 - What `toSVG` draws of a drawing that `toDXF` refuses. It must only end in time.
 
