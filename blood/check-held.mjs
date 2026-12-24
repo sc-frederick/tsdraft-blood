@@ -11,9 +11,9 @@ import * as ts from "../src/index.ts";
 import { fileOutsideText } from "../src/dimensions.ts";
 import { attachTextFont, readTextFont } from "../src/text-font.ts";
 import { drawingBytes, inOneRun, origins } from "./dwg-snapshot.mjs";
-import { createEngine } from "./engine.mjs";
 import { holding } from "./held.mjs";
 import { nativeEngine } from "./native.mjs";
+import { svgEngine } from "./svg-engine.mjs";
 import { wasmEngine } from "./wasm.mjs";
 
 const font = readFileSync(
@@ -201,7 +201,7 @@ let held = 0;
 
 // The loader's own wrapper hides its calls, so this puts another one in front of it to count them.
 const counted = (call) =>
-  createEngine(
+  svgEngine(
     holding((symbol, ...rest) => {
       if (symbol === "tsdraft_held") held++;
 

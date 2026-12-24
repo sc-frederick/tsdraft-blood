@@ -15,12 +15,9 @@ const preload = new URL("./reference-tests.mjs", import.meta.url).href;
 const jobs = new Set([
   "lint",
   "lintDWG",
-  "lintEdit",
-  "checkDrawingRead",
   "toDXF",
   "toDWG",
   "toPDF",
-  "toSVG",
   "svgToPDF",
   "readDXF",
   "readDWG",

@@ -68,6 +68,7 @@ export function checkDrawingPictures(call) {
   match("kitchen", kitchen, { drawNoPlot: true, margin: 0 });
   match("shower", shower, { plotTransparency: true });
   match("permit", permit, { margin: 0, xrefs });
+  match("permit without sheets", { ...permit, layouts: [] }, { margin: 0, xrefs });
   assert.equal(output("pictures", sample, { view: [1, 1, 4, 4] }), undefined);
   assert.equal(output("pictures", sample, { layout: "使う" }), undefined);
   assert.equal(output("pictures", { ...sample, entities: [null] }), undefined);
