@@ -22,5 +22,6 @@ if [ "$only" = all ] || [ "$only" = wasm ]; then
     blood build tsdraft.exports.compress_page --release --opt 3 --emit cdylib --target wasm32-unknown-unknown -o dist/tsdraft.wasm
 fi
 if [ "$only" = all ] || [ "$only" = command ]; then
-    blood build tsdraft.main --release --opt 3 -o dist/tsdraft-blood
+    blood build tsdraft.main --release --opt 3 -o dist/tsdraft
+    ln -sf tsdraft dist/tsdraft-blood
 fi

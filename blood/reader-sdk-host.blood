@@ -1,0 +1,131 @@
+// What the tsdraft command exchanges with a compiled drawing or edit file.
+// The command reads the CAD file itself. The program sees a read, not bytes.
+namespace tsdraft
+
+/// The file an edit changes, by its path from the edit file and the
+/// SHA-256 of the bytes it was planned on.
+pub struct EditSource {
+    pub file: str
+    pub sha256: str
+    /// Up to 64 letters, digits, - and _. It names the edit in reports.
+    pub name: str
+    /// Override only for a source with INSUNITS zero.
+    pub units: Option<str> = .None
+    pub ratio: Option<f64> = .None
+    /// Drawings whose sheets show this file, to prove the edit on.
+    pub sheets: Vec<str> = []
+    /// Read only these layouts and model areas.
+    pub layouts: Vec<str> = []
+    pub areas: Vec<(Point,Point)> = []
+    pub standard: Option<ModelStandard> = .None
+}
+
+priv fn host_header(s: EditSource) -> DxJson fails { DrawingError } {
+    let out = DxJson {}
+    out.text("file",s.file)
+    out.text("sha256",s.sha256)
+    out.text("name",s.name)
+    if s.units is .Some(unit) { out.text("units",unit) }
+    if s.ratio is .Some(ratio) { out.put("ratio",author_number(ratio)?) }
+    if !s.sheets.is_empty() { out.put("sheets",sdk_strings(s.sheets,1024,16384)?) }
+    let only = DxJson {}
+    if !s.layouts.is_empty() { only.put("layouts",sdk_strings(s.layouts,1024,16384)?) }
+    if !s.areas.is_empty() {
+        let boxes: Vec<str> = []
+        for (a,b) in s.areas { boxes.push(sdk_pair(a,b)?) }
+        only.array("areas",boxes)
+    }
+    if !only.fields.is_empty() { out.put("only",only.json()) }
+    if s.standard is .Some(standard) { out.put("standard",standard_raw(standard.doc.root())) }
+    move out
+}
+
+/// Used by the program that tsdraft generates around an edit file.
+pub fn EditSource.request(s: EditSource, takes_xrefs: bool) -> str fails { DrawingError } {
+    "{\"source\":${host_header(s)?.json()},\"takesXrefs\":$takes_xrefs}"
+}
+
+/// Used by the program that tsdraft generates around an edit file.
+pub struct EditHost {
+    pub read: ReadDrawing
+    pub xrefs: ReadReferences
+}
+
+pub fn EditHost.open(s: EditSource, input: str) -> EditHost from {} fails { DrawingError } {
+    let doc = std.json.Doc.parse_with(input,std.json.ParseOptions { surrogates:.Reject }) ?? fail drawing_error("Expected edit input as JSON")
+    let raw = standard_raw(doc.root().get("read") ?? fail drawing_error("Missing edit read"))
+    let data = std.json.Doc.new()
+    data.parse_into_with(raw,std.json.ParseOptions { surrogates:.Reject }) catch {
+        std.json.Bad { .. } => fail drawing_error("Malformed read")
+    }
+    let read = ReadDrawing { file:s.file.clone(),source:[],data:move data,dwg:s.file.ascii_lower_str().ends_with(".dwg") }
+    if read.sha256() != s.sha256 {
+        fail drawing_error("${s.file} has changed since this edit was planned: its SHA-256 is ${read.sha256()}, and the edit names ${s.sha256}")
+    }
+    let refs = ReadReferences {}
+    if doc.root().get("xrefs") is .Some(library) && library.is_object() {
+        let it = library.fields()
+        while it.next(library) is .Some(f) {
+            refs.entries.put(f.key_str(),standard_raw(f.value))
+            let _ = refs.names.insert(author_key(f.key_str()))
+            refs.count += 1
+            refs.depth = 1
+        }
+    }
+    EditHost { read:move read,xrefs:move refs }
+}
+
+/// Used by the program that tsdraft generates around an edit file.
+pub fn EditSource.options(s: EditSource) -> EditOptions fails { DrawingError } {
+    EditOptions { units:s.units.clone(),ratio:s.ratio,more:host_extra(s)? }
+}
+
+// These belong to the edit's header but the SDK's own builder has no option
+// for them, because only the command acts on them.
+priv fn host_extra(s: EditSource) -> str fails { DrawingError } {
+    let doc = read_json(host_header(s)?.json())?
+    let out = ""
+    for key in ["sheets","only","standard"] {
+        if doc.root().get(key) is .Some(value) { out.push(",\"$key\":${standard_raw(value)}") }
+    }
+    move out
+}
+
+pub fn EditHost.finish(move e: EditBuilder) -> str fails { DrawingError } {
+    let plan = e.build()?
+    let raw = standard_raw(plan.plan.root())
+    "{\"edit\":$raw}"
+}
+
+/// The JSON that tsdraft renders for the exports of a drawing file.
+pub fn ModelReferences.json(refs: ModelReferences) -> str { refs.entries.json() }
+
+/// Add a reference that is still a builder, without checking it here.
+/// The command checks every reference together with the drawing.
+pub fn ModelReferences.draw(mut refs: ModelReferences, name: str, drawing: DrawingBuilder,
+    nested: ModelReferences = ModelReferences.new()) fails { DrawingError } {
+    if name.is_empty() || name.len() > 16384 || name.contains("\x00") { fail drawing_error("Expected an xref name") }
+    let key = author_key(name)
+    if refs.names.contains(key) { fail drawing_error("Duplicate xref name") }
+    if refs.count+nested.count >= 256 || nested.depth >= 16 { fail drawing_error("Too many references or nesting levels") }
+    let raw = drawing.build()?
+    if refs.entries.fields.len()+raw.len()+nested.entries.fields.len() > DRAWING_JSON_LIMIT { fail drawing_error("Model references exceed 64 MiB") }
+    if nested.count == 0 { refs.entries.put(name,raw) }
+    else { refs.entries.put(name,"{\"drawing\":$raw,\"xrefs\":${nested.entries.json()}}") }
+    let _ = refs.names.insert(move key)
+    refs.count += nested.count+1
+    refs.depth = std.num.max(refs.depth,nested.depth+1)
+}
+
+pub fn Intent.json(intent: Intent) -> str fails { DrawingError } {
+    standard_raw(review_intent(intent)?.root())
+}
+
+/// One failure on the wire. The command adds the file and line it knows.
+pub fn host_failure(message: str) -> str {
+    let out = DxJson {}
+    out.text("error",message)
+    out.json()
+}
+
+pub fn ModelStandard.text(s: ModelStandard) -> str { standard_raw(s.doc.root()) }
