@@ -3,30 +3,21 @@
 // repeated field instructions compact. No input files are needed.
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
+import { infer } from "./generate-dwg-rules.mjs";
 import { objectPlan } from "./object-read-fields.mjs";
 import { FIXED_KINDS } from "../src/read/dwg/reader.ts";
 import { HEADER_FIELDS } from "../src/read/dwg/header-schema.ts";
 import { CLASS_FIELDS, CLASSES_HEAD_FIELDS } from "../src/read/dwg/class-schema.ts";
 import { object } from "../src/read/dwg/object-schemas.ts";
 import { FIELDS_BY_TYPE, FIELDS_BY_CLASS, MODELER_START } from "../src/read/dwg/schemas.ts";
-import {
-  R2000,
-  R2004,
-  R2007,
-  R2010,
-  R2013,
-  f,
-  equalTo,
-  fixedCount,
-  countOf,
-} from "../src/read/dwg/schema.ts";
+import { R2000, R2004, R2007, R2010, R2013, f } from "../src/read/dwg/schema.ts";
 import { compressQuickly } from "../src/write/dwg/lz77.ts";
 
 function table(version) {
   const chunks = [];
 
   function add(key, kind, fields) {
-    const plan = objectPlan(fields, version);
+    const plan = objectPlan(fields, version, infer);
     assert.ok(plan, key);
     const names = [];
 
@@ -49,7 +40,6 @@ function table(version) {
   // Pre-R2007 fixed sections carry the handles in the data stream.
   const header = HEADER_FIELDS.map((field) => ({
     ...field,
-    ...(field.name === "CPSNID" && { when: equalTo("CEPSNTYPE", 3) }),
     ...(version < R2007 && field.type === "H" && { type: "XH" }),
   }));
 
@@ -60,14 +50,14 @@ function table(version) {
   else
     add("classes", "classes", [
       ...CLASSES_HEAD_FIELDS,
-      f("classes", CLASS_FIELDS, { count: fixedCount(1) }),
+      f("classes", CLASS_FIELDS, { count: () => 1 }),
     ]);
 
   // XRECORD shares the object prefix and stores the group stream inline.
   add(
     "79",
     "ROUNDTRIP",
-    object(f("size", "BL"), f("groups", "RC", { count: countOf("size") }), f("cloning", "BS")),
+    object(f("size", "BL"), f("groups", "RC", { count: (r) => r.size }), f("cloning", "BS")),
   );
 
   // The data-only XRECORD prefix in document.ts always includes the
@@ -76,11 +66,9 @@ function table(version) {
     add(
       "79-bit",
       "ROUNDTRIP",
-      object(
-        f("size", "BL"),
-        f("groups", "RC", { count: countOf("size") }),
-        f("cloning", "BS"),
-      ).map((field) => (field.name === "noXDictionary" ? f(field.name, "B") : field)),
+      object(f("size", "BL"), f("groups", "RC", { count: (r) => r.size }), f("cloning", "BS")).map(
+        (field) => (field.name === "noXDictionary" ? f(field.name, "B") : field),
+      ),
     );
 
   for (const [key, fields] of Object.entries(FIELDS_BY_TYPE)) {

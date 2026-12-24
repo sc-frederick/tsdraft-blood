@@ -23,9 +23,9 @@ import { withFields, mtextHandles } from "../test/fields-dxf.ts";
 import { partDrawing, PART_AREA } from "../test/part-drawing.ts";
 import { frameData, frameFile } from "../test/ole-drawing.ts";
 import { withArrays } from "./check-import-dwg-fields.mjs";
+import { using } from "../src/engine.ts";
 import { readDWGBytes } from "../src/read/dwg/reader.ts";
-import { objectReader } from "./object-read.mjs";
-import { containerReader } from "./read-container.mjs";
+import { dwgParts } from "./edit-dwg.mjs";
 import { readObject } from "./read-objects.mjs";
 import { checkIterableReads } from "./check-iterable-reads.mjs";
 
@@ -181,14 +181,13 @@ async function marks(compare) {
 
 export async function checkReadObjects(call, examples = false) {
   await checkIterableReads(call, identities);
-  const reader = objectReader(call);
-  const container = containerReader(call);
+  const parts = dwgParts(call);
 
   async function compare(label, input, options, dwg = false) {
     const expected = await (dwg ? readDWG : readDXF)(input, options);
 
     const actual = dwg
-      ? readDWGBytes(input, options, undefined, undefined, reader, container).read
+      ? using(parts, () => readDWGBytes(input, options)).read
       : readObject(call, input, options);
 
     assert.ok(actual, label + " must come from Blood");

@@ -1,4 +1,18 @@
-import { holds, operandsOf, R2004, R2007 } from "../src/read/dwg/schema.ts";
+import {
+  ENTITY_START,
+  isEntityType,
+  OBJECT_START,
+  XRECORD_START,
+} from "../src/read/dwg/document.ts";
+import { TYPE } from "../src/read/dwg/object-schemas.ts";
+import { holds, R2004, R2007 } from "../src/read/dwg/schema.ts";
+import {
+  ENTITY_COMMON,
+  FIELDS_BY_CLASS,
+  FIELDS_BY_TYPE,
+  MODELER_START,
+} from "../src/read/dwg/schemas.ts";
+import table from "./dwg-rules.mjs";
 
 // Where the records of a file's objects lie, in the order of their offsets.
 export const directories = new WeakMap();
@@ -31,6 +45,59 @@ export class Directory {
 
     return low;
   }
+}
+
+/** Every callback of the layouts a read decodes, once each, with its role, layout and field. */
+export function callbacks() {
+  const found = new Map();
+  const seen = new Set();
+
+  function walk(layout) {
+    for (const field of layout) {
+      if (seen.has(field)) continue;
+      seen.add(field);
+
+      for (const [fn, role] of [
+        [field.when, "when"],
+        [field.count, "count"],
+        [field.def, "def"],
+      ])
+        if (fn && !found.has(fn)) found.set(fn, [fn, role, layout, field]);
+
+      if (Array.isArray(field.type)) walk(field.type);
+    }
+  }
+
+  for (const layout of [ENTITY_START, OBJECT_START, XRECORD_START, MODELER_START]) walk(layout);
+
+  for (const layouts of [FIELDS_BY_TYPE, FIELDS_BY_CLASS]) Object.values(layouts).forEach(walk);
+
+  return [...found.values()];
+}
+
+let rules;
+
+/** The rule of a schema's callback, from the table `generate-dwg-rules.mjs` writes. */
+function ruleOf(fn) {
+  if (!rules) {
+    rules = new Map();
+    const lines = table.split(";");
+    let at = 0;
+
+    for (const [known, role, , field] of callbacks()) {
+      const [name, as, op, argument, ...names] = lines[at++]?.trim().split(" ") ?? [];
+
+      // A table of other schemas says nothing of these, which are left to TypeScript.
+      if (name !== field.name || as !== role) {
+        rules.clear();
+        break;
+      }
+
+      rules.set(known, { op, names, argument: Number(argument) });
+    }
+  }
+
+  return rules.get(fn);
 }
 
 // One plan per schema identity and version. Only names referenced by
@@ -88,7 +155,7 @@ function minimum(type) {
   return total;
 }
 
-function compile(fields, version) {
+function compile(fields, version, ruleOf) {
   const bytes = [];
   let registers = 0;
   let ok = true;
@@ -113,9 +180,9 @@ function compile(fields, version) {
       // default + two sources, u32 mask, u16 span, word cost, output index.
       bytes.push(kind, ...new Uint8Array(17), words[kind], result.length);
 
-      function rule(fn, codes, at) {
-        if (!fn) return;
-        const spec = operandsOf(fn);
+      function rule(role, codes, at) {
+        if (!f[role]) return;
+        const spec = ruleOf(f[role], role, layout);
 
         if (!spec) {
           ok = false;
@@ -125,9 +192,7 @@ function compile(fields, version) {
 
         const { op, argument } = spec;
 
-        const code = codes.indexOf(
-          op === "optional" || op === "x" || (op === "parent" && at === 6) ? "value" : op,
-        );
+        const code = codes.indexOf(op === "parent" && role === "count" ? "value" : op);
 
         if (code < 1) ok = false;
         bytes[p + at] = code;
@@ -145,7 +210,8 @@ function compile(fields, version) {
           bytes[p + at + 1 + i] = source.get(name);
         }
 
-        if (at === 2) for (let i = 0; i < 4; i++) bytes[p + 12 + i] = (argument >>> (8 * i)) & 255;
+        if (role === "when")
+          for (let i = 0; i < 4; i++) bytes[p + 12 + i] = (argument >>> (8 * i)) & 255;
 
         if (op === "constant") {
           bytes[p + 7] = argument & 255;
@@ -155,9 +221,9 @@ function compile(fields, version) {
         if (op === "ole") bytes[p + 8] = argument;
       }
 
-      rule(f.when, conditions, 2);
-      rule(f.count, counts, 6);
-      rule(f.def, defaults, 9);
+      rule("when", conditions, 2);
+      rule("count", counts, 6);
+      rule("def", defaults, 9);
 
       if (aggregate === f.name) bytes[p + 9] = 5;
 
@@ -191,12 +257,13 @@ function compile(fields, version) {
   return { layout, bytes: Uint8Array.from(bytes) };
 }
 
-export function objectPlan(fields, version) {
+/** The plan of a layout. One that no read uses gives its rules another way, for its checks. */
+export function objectPlan(fields, version, rule = ruleOf) {
   let known = plans.get(fields);
 
   if (!known) plans.set(fields, (known = new Map()));
 
-  if (!known.has(version)) known.set(version, compile(fields, version));
+  if (!known.has(version)) known.set(version, compile(fields, version, rule));
 
   return known.get(version);
 }
@@ -256,6 +323,14 @@ class Values {
     }
 
     let value = "";
+
+    // Most are short names, for which a list of units costs more than it saves.
+    if (n < 32) {
+      for (const end = this.p + 2 * n; this.p < end; this.p += 2)
+        value += String.fromCharCode(this.v.getUint16(this.p, true));
+
+      return value;
+    }
 
     for (let i = 0; i < n; i += 4096) {
       const units = new Uint16Array(Math.min(4096, n - i));
@@ -361,22 +436,31 @@ class Values {
 const firstBatch = 8;
 const mostBatch = 128;
 const batchBytes = 8192;
-// How many records to look through for a batch's.
 
+// How many records to look through for a batch's.
 const reach = 1024;
 
+/** True for a type a file need not define that starts with `fields`, if they start a record. */
+const starts = (fields, type) =>
+  type < 500 && fields === (isEntityType(type) ? ENTITY_START : OBJECT_START);
+
+/** The linework of which a read without geometry needs only the fields every entity has. */
+const linework = new Set([TYPE.ARC, TYPE.CIRCLE, TYPE.LINE, TYPE.LWPOLYLINE, TYPE.HATCH]);
+
+/** The `fields`, `dropped` and `finite` of src/engine.ts. */
 export function fieldReader(call) {
   // What each file's records decoded to, one batch for each layout. No result depends on it: a
   // record decodes the same alone.
   const files = new WeakMap();
   const scratch = new Uint8Array(16384);
+  let lastFinite;
+  let droppedAt;
 
-  function decode(raw, plan, remaining, held, takes) {
+  function decode(raw, fields, plan, remaining, held) {
     const { format, reader, offset, bytes, size, type } = raw;
     const data = reader.data;
 
-    if (!takes) held.types.add(type);
-    const wanted = takes ?? ((other) => held.types.has(other));
+    held.types.add(type);
     held.count = held.used * 2 >= held.places.size ? Math.min(mostBatch, held.count * 2) : 1;
     held.used = 0;
     held.places.clear();
@@ -394,7 +478,7 @@ export function fieldReader(call) {
       const stop = Math.min(known.count, i + reach);
 
       for (; i < stop && offsets.length < held.count; i++) {
-        if (!wanted(known.types[i])) continue;
+        if (!held.types.has(known.types[i]) && !starts(fields, known.types[i])) continue;
         const from = known.offsets[i];
         const to = known.ends[i];
 
@@ -405,7 +489,7 @@ export function fieldReader(call) {
       }
     }
 
-    input[0] = takes ? 5 : 4;
+    input[0] = 4;
     input[1] = format.version;
     input[2] = Number(!!format.decode8);
     input[3] = plan.bytes.length & 255;
@@ -413,7 +497,7 @@ export function fieldReader(call) {
     input[5] = offsets.length;
     view(input).setUint32(6, Math.min(remaining, 0xffffffff), true);
     input.set(plan.bytes, 10);
-    const capacity = alone ? Math.min(8 * 1024 * 1024, 1024 + size * (takes ? 16 : 8)) : 48 * 1024;
+    const capacity = alone ? Math.min(8 * 1024 * 1024, 1024 + size * 8) : 48 * 1024;
     const result = call("tsdraft_object_read", input.subarray(0, end), capacity, true);
 
     if (!result) return false;
@@ -423,23 +507,14 @@ export function fieldReader(call) {
     for (let i = 0, p = 0; p < result.length; i++) {
       held.places.set(offsets[i], p);
       p += held.values.v.getUint32(p, true);
-
-      if (takes) p += 4 + 9 * listed(held.values, p);
     }
 
     return true;
   }
 
-  // The number of references after a record, none where Blood leaves them to TypeScript.
-  const unlisted = 0xffffffff;
-
-  function listed(values, p) {
-    const n = values.v.getUint32(p, true);
-
-    return n === unlisted ? 0 : n;
-  }
-
-  function read(raw, fields, remaining, common, takes) {
+  function read(raw, fields, remaining) {
+    const common = raw.offset === droppedAt && linework.has(raw.type);
+    droppedAt = undefined;
     const { format, reader, offset, size, dataStart } = raw;
     const plan = objectPlan(fields, format.version);
 
@@ -460,7 +535,7 @@ export function fieldReader(call) {
       file.layouts.set(fields, held);
     }
 
-    if (!held.places.has(offset) && !decode(raw, plan, remaining, held, takes)) return;
+    if (!held.places.has(offset) && !decode(raw, fields, plan, remaining, held)) return;
     const values = held.values;
     const at = held.places.get(offset);
     values.p = at;
@@ -502,29 +577,27 @@ export function fieldReader(call) {
 
     values.extra = 0;
     values.finite = true;
+
     // Reading a code page's text has a side effect, so those formats keep every field.
-    const most = common && !values.decode8 ? objectPlan(common, format.version).layout.length : 255;
+    const most =
+      common && !values.decode8 ? objectPlan(ENTITY_COMMON, format.version).layout.length : 255;
+
     const rec = values.record(plan.layout, most);
 
     if (most === 255 && values.p !== next) throw new RangeError("Invalid field result");
-
-    const finite = most === 255 && values.finite;
-    const result = { rec, layout, words: words + values.extra, finite };
+    lastFinite = most === 255 && values.finite ? rec : undefined;
 
     // A large record is read once, so its bytes need not wait for another.
     if (values.data.length > 48 * 1024) held.places.clear();
 
-    if (!takes || values.v.getUint32(next, true) === unlisted) return result;
-    const references = [];
-
-    for (let n = listed(values, next), p = next + 4; n > 0; n--, p += 9)
-      references.push({ code: values.data[p], handle: values.v.getFloat64(p + 1, true) });
-
-    return { ...result, references };
+    return { rec, layout, words: words + values.extra };
   }
 
   return {
-    decode: (raw, fields, remaining, common) => read(raw, fields, remaining, common),
-    start: (raw, fields, remaining, takes) => read(raw, fields, remaining, undefined, takes),
+    fields: read,
+    dropped(offset) {
+      droppedAt = offset;
+    },
+    finite: (record) => record === lastFinite,
   };
 }

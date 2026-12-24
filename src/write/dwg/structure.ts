@@ -5,7 +5,7 @@
 // file and of its edited copy compare.
 import type { StructureDefect, StructureReport } from "../../edit/structure.ts";
 import { isEntityType, RECORD, type DwgDocument } from "../../read/dwg/document.ts";
-import { decodeBudgetOf } from "../../read/dwg/reader.ts";
+import { decodeBudgetOf, readDWGBytes } from "../../read/dwg/reader.ts";
 import { target, targets } from "../../read/dwg/entities.ts";
 import { handleOf, hexOf } from "../../read/dwg/handles.ts";
 import { Malformed } from "../../read/dwg/bits.ts";
@@ -47,6 +47,23 @@ const asData = (doc: DwgDocument, k: number): boolean => {
 
   return (group >= 320 && group <= 329) || group === 1005;
 };
+
+/** The structure check of a DWG's bytes. Never throws: a file that does not read is one defect. */
+export function dwgStructure(bytes: Uint8Array): StructureReport {
+  try {
+    return documentStructure(readDWGBytes(bytes).document);
+  } catch (error) {
+    return {
+      defects: [
+        {
+          rule: "unreadable",
+          detail: `the file does not read: ${error instanceof Error ? error.message : String(error)}`,
+        },
+      ],
+      count: 1,
+    };
+  }
+}
 
 /**
  * The structure check of a DWG's document. Throws tsdraft's `ReadError` when decoding its records

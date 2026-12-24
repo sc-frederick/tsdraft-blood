@@ -1,7 +1,6 @@
 // All operations use the same two-slice ABI. A call owns the returned bytes.
 // Nothing in this module depends on Node or modifies the global tsdraft API.
 import { isString } from "../src/guards.ts";
-import { readDWGDocument } from "../src/read/dwg/reader.ts";
 import { DEFAULT_PAGE_SIZE } from "../src/write/dwg/container.ts";
 import { toDXFR2018 } from "./dxf-r2018.mjs";
 import { toSVG } from "./render.mjs";
@@ -9,12 +8,10 @@ import { inOneRun } from "./dwg-snapshot.mjs";
 import { modelViews } from "./views.mjs";
 import { liveRewriteAPI } from "./live-rewrite.mjs";
 import { rewriteAPI } from "./rewrite.mjs";
-import { dwgEdits } from "./edit-dwg.mjs";
+import { dwgFiles } from "./edit-dwg.mjs";
 import { dwgJSON, toDWG } from "./container.mjs";
 import { readDXF } from "./dxf-read.mjs";
 import { dxfEdits } from "./edit-dxf.mjs";
-import { containerReader } from "./read-container.mjs";
-import { objectReader } from "./object-read.mjs";
 import { previewAPI } from "./preview.mjs";
 import { readOperations } from "./read-operations.mjs";
 import { scheduleAPI } from "./schedule.mjs";
@@ -61,7 +58,6 @@ const capacity = DEFAULT_PAGE_SIZE + 4 + Math.ceil((DEFAULT_PAGE_SIZE - 18) / 25
 export const symbols = [
   "tsdraft_compress_page",
   "tsdraft_decompress_page",
-  "tsdraft_decompress_stored",
   "tsdraft_dxf_r12",
   "tsdraft_drawing_r12",
   "tsdraft_model",
@@ -202,16 +198,6 @@ export function createAdapters(call) {
     return call("tsdraft_decompress_page", input, expectedLength);
   }
 
-  function storedPage(encoded, size) {
-    if (size !== DEFAULT_PAGE_SIZE || encoded.length < 3 || encoded.length > 2 * size + 3) {
-      return undefined;
-    }
-
-    // The standard reader still handles short final pages, extra padding and
-    // detailed diagnostics. Only claim a full page with the exact trailer.
-    return call("tsdraft_decompress_stored", encoded, size, true);
-  }
-
   const validation = lintAPI(call);
 
   function r12(drawing) {
@@ -223,8 +209,7 @@ export function createAdapters(call) {
   const codes = paragraphAPI(call);
   const plots = plotAPI(call);
   const output = liveOutput(call, plots);
-  const reader = objectReader(call);
-  const decodeContainer = containerReader(call);
+  const { readDWGDocument, ...dwgEdits } = dwgFiles(call);
   const { within, ...paragraphs } = paragraphLayoutAPI(call);
 
   // Sheet labels, dimensions and table cells repeat across viewports. Keep
@@ -307,7 +292,7 @@ export function createAdapters(call) {
     ...measureAPI(call),
     ...rasterAPI(call),
     ...codes,
-    ...dwgEdits(call, storedPage, reader, decodeContainer),
+    ...dwgEdits,
     ...paragraphs,
     deflatePDF: plots.deflatePDF,
     compressPage,
@@ -319,16 +304,7 @@ export function createAdapters(call) {
       return within(() => toDWG(drawing, call));
     },
     async readDWG(input, options) {
-      const read = await readDWGDocument(
-        input,
-        options,
-        undefined,
-        storedPage,
-        reader,
-        decodeContainer,
-      );
-
-      return read.read;
+      return (await readDWGDocument(input, options)).read;
     },
     editDXF,
     dxfEditor: {

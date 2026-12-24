@@ -3,12 +3,12 @@
 // job's sheets with every copy in place, so the command runs it once the copies are made. Each
 // compares with the source as it was, so a defect the firm's file already had is told from a new
 // one.
-import { isKeyed, isNumber, isString } from "../guards.ts";
+import { isKeyed, isNumber, isString, type Json } from "../guards.ts";
 import type { DrawingRead, ReadPart, ReadXref } from "../read/model.ts";
-import type { DxfDocument } from "../read/document.ts";
+import { DxfDocumentReader, type DxfDocument } from "../read/document.ts";
 import { readDXFDocument } from "../read/dxf.ts";
 import { MOST_OWN_BLOCKS } from "../read/part.ts";
-import { dxfFile, editDXFWith, type DxfFile } from "./dxf.ts";
+import { editDXF } from "./dxf.ts";
 import type { Edit } from "./model.ts";
 import { replacement, withReplacement, writesAdditions } from "./replaced.ts";
 import { copies } from "./copy.ts";
@@ -174,8 +174,8 @@ function keysOf(document: DxfDocument, bytes: Uint8Array): string[] {
   return keys;
 }
 
-/** The editor of the 2018 format's DXF, with each file's SHA-256 and records found by `file`. */
-export const dxfEditorWith = (file: DxfFile): FileEditor => ({
+/** The editor of the 2018 format's DXF, in the core. */
+export const dxfEditor: FileEditor = {
   read: async (bytes, only, blocks, fieldText) =>
     (
       await readDXFDocument(bytes, {
@@ -185,10 +185,12 @@ export const dxfEditorWith = (file: DxfFile): FileEditor => ({
         ...(fieldText !== undefined && { fieldText }),
       })
     ).read,
-  edit: (bytes, edit, read) => editDXFWith(bytes, edit, read, file),
+  edit: editDXF,
   structure: dxfStructure,
   headerWithoutSeed(bytes, visretain = false) {
-    const document = file.document(bytes);
+    const reader = new DxfDocumentReader();
+    reader.push(bytes);
+    const document = reader.end();
 
     for (let i = 0; i < document.count; i++) {
       const start = document.starts[i]!;
@@ -208,11 +210,13 @@ export const dxfEditorWith = (file: DxfFile): FileEditor => ({
 
     return "";
   },
-  xrefPathsWritten: (source, paths) => xrefPathsSpliced(source, paths, file.document),
+  xrefPathsWritten: xrefPathsSpliced,
   records(bytes) {
     // A record keyed by its handle, or by its place among the records with none.
     const out = new Map<string, Uint8Array>();
-    const document = file.document(bytes);
+    const reader = new DxfDocumentReader();
+    reader.push(bytes);
+    const document = reader.end();
     const keys = keysOf(document, bytes);
 
     for (let i = 0; i < document.count; i++) {
@@ -224,7 +228,9 @@ export const dxfEditorWith = (file: DxfFile): FileEditor => ({
   },
   links(bytes) {
     const out = new Map<string, RecordLinks>();
-    const document = file.document(bytes);
+    const reader = new DxfDocumentReader();
+    reader.push(bytes);
+    const document = reader.end();
     const keys = keysOf(document, bytes);
 
     const names = dictionaryNames(bytes, document);
@@ -242,10 +248,7 @@ export const dxfEditorWith = (file: DxfFile): FileEditor => ({
 
     return out;
   },
-});
-
-/** The editor of the 2018 format's DXF, in the core. */
-export const dxfEditor: FileEditor = dxfEditorWith(dxfFile);
+};
 
 /** Each dictionary's entries, each name's handle, by the record's place. */
 function dictionaryNames(
@@ -304,6 +307,39 @@ type ReadContent = Omit<DrawingRead, "sha256" | "bytes">;
 
 /** A read as the checks hold a copy's to its source's, as `content` below gives it. */
 type CopyContent = Omit<ReadContent, "otherFields">;
+
+/** The first place two reads, or their JSON, differ, as a path, or undefined when they agree. */
+export function firstDifference(
+  a: ReadContent | Json,
+  b: ReadContent | Json,
+  at = "read",
+): string | undefined {
+  const stack: [unknown, unknown, string][] = [[a, b, at]];
+
+  while (stack.length > 0) {
+    const [x, y, path] = stack.pop()!;
+
+    if (Object.is(x, y)) continue;
+
+    if (!isKeyed(x) || !isKeyed(y)) return `${path}: ${String(x)} and ${String(y)}`;
+
+    if (Array.isArray(x) !== Array.isArray(y)) return `${path}: a list and not a list`;
+    // The keys alone first: a value is read only once both hold its key.
+    const xs = Object.keys(x);
+    const ys = Object.keys(y);
+
+    if (xs.length !== ys.length) return `${path}: ${xs.length} and ${ys.length} items`;
+
+    for (let i = xs.length - 1; i >= 0; i--) {
+      const key = xs[i]!;
+
+      if (!Object.hasOwn(y, key)) return `${path}.${key}: held by one alone`;
+      stack.push([x[key], y[key], `${path}.${key}`]);
+    }
+  }
+
+  return undefined;
+}
 
 /** The field of an `MTEXT` the read-back comparison leaves out. */
 const FIELD_TEXT = "fieldText";

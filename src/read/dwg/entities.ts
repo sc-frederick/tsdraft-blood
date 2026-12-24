@@ -52,8 +52,8 @@ import {
   type Value,
   type Eed,
 } from "./schema.ts";
+import { engine } from "../../engine.ts";
 import { isNumber, isObjectOrArray, isString } from "../../guards.ts";
-import { knownFinite } from "./decode.ts";
 import { absolute } from "./document.ts";
 import { hexOf } from "./handles.ts";
 import { map } from "../records.ts";
@@ -209,7 +209,7 @@ export const inDegrees = (radians: number): number => (radians * 180) / Math.PI;
 
 /** True when a number the record holds is not finite. Check its fields without copying them. */
 export function brokenNumber(record: Rec): boolean {
-  if (knownFinite(record)) return false;
+  if (engine?.finite?.(record)) return false;
 
   if ("code" in record || "raw" in record) return false;
 

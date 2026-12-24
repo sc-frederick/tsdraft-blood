@@ -54,6 +54,7 @@ import { matchedIndex } from "../../colors.ts";
 import { DIMENSION_LINEAR_FIELDS } from "./object-schemas.ts";
 import type { Field, Rec, Value } from "./schema.ts";
 import { f, fieldOf, isHandle, num, R2000, R2004, R2007, R2010, R2013, R2018 } from "./schema.ts";
+import { engine } from "../../engine.ts";
 import { isNumber, isString } from "../../guards.ts";
 import { sha256 as hashBytes } from "../../sha256.ts";
 import { BitReader, Malformed } from "./bits.ts";
@@ -63,7 +64,6 @@ import {
   readContainer,
   type Container,
   type ContainerLimits,
-  type StoredPageDecoder,
 } from "./container.ts";
 import { readContainer2000 } from "./container2000.ts";
 import { readContainer2007 } from "./container2007.ts";
@@ -115,13 +115,7 @@ import {
   type Reading,
 } from "./entities.ts";
 import { handleOf, keyOf, LIMIT, shifted } from "./handles.ts";
-import {
-  decodeObject,
-  leftOver,
-  readRawObject,
-  type DecodedObject,
-  type ObjectReader,
-} from "./objects.ts";
+import { decodeObject, leftOver, readRawObject, type DecodedObject } from "./objects.ts";
 import { add, map } from "../records.ts";
 import { attributeCost, costOf, MAX_TAGS, nameCost } from "../entities.ts";
 import { FIELD_CHARS, FIELD_PARTS, FIELD_STRING, placedParts } from "../fields.ts";
@@ -230,18 +224,11 @@ function deferredCost(entity: ReadEntity): number {
   }
 }
 
-// A complete container or a decline. The built-in reader still supplies the
-// original diagnostics for damaged, oversize or unsupported files.
-type ContainerDecoder = (file: Uint8Array, limits: ContainerLimits) => Container | undefined;
-
 /** The read of a DWG and its document: every record of the file, which the read's handles name. */
 export async function readDWGDocument(
   input: Uint8Array | AsyncIterable<Uint8Array>,
   options: ReadOptions = {},
   limits: DwgReadLimits = DWG_READ_LIMITS,
-  decodePage?: StoredPageDecoder,
-  objectReader?: ObjectReader,
-  decodeContainer?: ContainerDecoder,
 ): Promise<DocumentRead> {
   // A plain view of the bytes, so that nothing the read does can reach the caller's: the `slice` of
   // a subclass of `Uint8Array` may share its memory.
@@ -250,7 +237,7 @@ export async function readDWGDocument(
       ? new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
       : await whole(input);
 
-  return reading(file, options, limits, decodePage, objectReader, decodeContainer);
+  return reading(file, options, limits);
 }
 
 /** `readDWGDocument` of bytes held whole, read in the caller's turn. */
@@ -258,24 +245,14 @@ export function readDWGBytes(
   input: Uint8Array,
   options: ReadOptions = {},
   limits: DwgReadLimits = DWG_READ_LIMITS,
-  decodePage?: StoredPageDecoder,
-  objectReader?: ObjectReader,
-  decodeContainer?: ContainerDecoder,
 ): DocumentRead {
-  return reading(
-    new Uint8Array(input.buffer, input.byteOffset, input.byteLength),
-    options,
-    limits,
-    decodePage,
-    objectReader,
-    decodeContainer,
-  );
+  return reading(new Uint8Array(input.buffer, input.byteOffset, input.byteLength), options, limits);
 }
 
 /** The most bytes a read takes from a stream: 1 GB, the largest file the tsdraft command reads. */
 const MOST_STREAMED = 2 ** 30;
 
-async function whole(chunks: AsyncIterable<Uint8Array>): Promise<Uint8Array> {
+export async function whole(chunks: AsyncIterable<Uint8Array>): Promise<Uint8Array> {
   const parts: Uint8Array[] = [];
   let length = 0;
 
@@ -427,14 +404,7 @@ function sound(container: Container, name: string): Uint8Array {
   return s.data;
 }
 
-function reading(
-  file: Uint8Array,
-  options: ReadOptions,
-  limits: DwgReadLimits,
-  decodePage?: StoredPageDecoder,
-  objectReader?: ObjectReader,
-  decodeContainer?: ContainerDecoder,
-): DocumentRead {
+function reading(file: Uint8Array, options: ReadOptions, limits: DwgReadLimits): DocumentRead {
   const version = String.fromCharCode(...file.subarray(0, 6));
   const number = FORMATS[version];
 
@@ -464,15 +434,14 @@ function reading(
     }),
   };
 
-  const sha256 = objectReader?.sha256?.(file) ?? hashBytes(file);
+  const sha256 = hashBytes(file);
 
   const container =
     number < R2004
       ? readContainer2000(file)
       : number === R2007
         ? readContainer2007(file, limits.container)
-        : (decodeContainer?.(file, limits.container) ??
-          readContainer(file, limits.container, decodePage));
+        : (engine?.container?.(file, limits.container) ?? readContainer(file, limits.container));
 
   const budget = decodeBudgetOf(file.length, limits.decoded);
 
@@ -567,7 +536,6 @@ function reading(
       limits.references,
       format,
       budget,
-      objectReader,
     );
   } catch (e) {
     if (!(e instanceof Malformed)) throw e;
@@ -598,7 +566,6 @@ function reading(
       limits,
       structuredClone(unread),
       budget,
-      objectReader,
     );
 
     const firstRead = first.read(sha256, file.length, measurement, true);
@@ -619,18 +586,7 @@ function reading(
     kept = { filter, papers };
   }
 
-  const reader = new DwgReader(
-    document,
-    classes,
-    vars,
-    options,
-    limits,
-    unread,
-    budget,
-    objectReader,
-    kept,
-  );
-
+  const reader = new DwgReader(document, classes, vars, options, limits, unread, budget, kept);
   const read = reader.read(sha256, file.length, measurement);
 
   if (budget.refused > 0)
@@ -638,9 +594,6 @@ function reading(
 
   return { read, document, decoded: budget.units - budget.left };
 }
-
-/** The kinds of which a read without geometry needs only the fields every entity has. */
-const LINEWORK: ReadonlySet<string> = new Set(["LINE", "LWPOLYLINE", "HATCH", "ARC", "CIRCLE"]);
 
 /** A field's string the reader does not hold: longer than `FIELD_STRING`, or past `FIELD_CHARS`. */
 const TOO_LONG = Symbol("too long");
@@ -1138,7 +1091,6 @@ class DwgReader {
   readonly #limits: DwgReadLimits;
   /** What decoding the records may still build. */
   readonly #budget: DecodeBudget;
-  readonly #objectReader: ObjectReader | undefined;
   /** With `only`: what model space keeps, and the paper spaces kept, by their records' handles. */
   readonly #part: PartKept | undefined;
   /** Each layout's paper space, by the handle of its record, keyed by its name. */
@@ -1279,12 +1231,10 @@ class DwgReader {
     limits: DwgReadLimits,
     unread: DwgReader["unreadCounts"],
     budget: DecodeBudget,
-    objectReader?: ObjectReader,
     part?: PartKept,
   ) {
     this.#doc = doc;
     this.#budget = budget;
-    this.#objectReader = objectReader;
     this.#classes = classes;
     this.#classNames = doc.classNames;
     this.#vars = vars;
@@ -1371,7 +1321,6 @@ class DwgReader {
     i: number | undefined,
     fields?: readonly Field[],
     whole = true,
-    common?: readonly Field[],
   ): DecodedObject | undefined {
     if (i === undefined || this.#seen[i]) return undefined;
     this.#seen[i] = 1;
@@ -1386,15 +1335,7 @@ class DwgReader {
       doc.format,
     );
 
-    const decoded = decodeObject(
-      raw,
-      this.#classNames,
-      fields,
-      whole,
-      this.#budget,
-      this.#objectReader,
-      common,
-    );
+    const decoded = decodeObject(raw, this.#classNames, fields, whole, this.#budget);
 
     if (decoded.problem !== undefined || !decoded.rec) {
       add(this.#unread.malformed, kind);
@@ -1418,14 +1359,7 @@ class DwgReader {
       doc.format,
     );
 
-    const decoded = decodeObject(
-      raw,
-      this.#classNames,
-      undefined,
-      true,
-      this.#budget,
-      this.#objectReader,
-    );
+    const decoded = decodeObject(raw, this.#classNames, undefined, true, this.#budget);
 
     return decoded.problem === undefined ? decoded.rec : undefined;
   }
@@ -1442,14 +1376,7 @@ class DwgReader {
       doc.format,
     );
 
-    const decoded = decodeObject(
-      raw,
-      this.#classNames,
-      ENTITY_COMMON,
-      false,
-      this.#budget,
-      this.#objectReader,
-    );
+    const decoded = decodeObject(raw, this.#classNames, ENTITY_COMMON, false, this.#budget);
 
     return decoded.problem === undefined ? decoded.rec : undefined;
   }
@@ -2843,7 +2770,15 @@ class DwgReader {
     // A partial read first needs the viewports, the blocks an insert may show and the text
     // fields. Plain linework in a space contributes to none of these. The final pass still
     // decodes and checks every record, even one outside every window.
-    if (this.#findingWindows && space && LINEWORK.has(kind)) {
+    if (
+      this.#findingWindows &&
+      space &&
+      (kind === "LINE" ||
+        kind === "LWPOLYLINE" ||
+        kind === "HATCH" ||
+        kind === "ARC" ||
+        kind === "CIRCLE")
+    ) {
       this.#seen[i] = 1;
 
       return;
@@ -2885,9 +2820,9 @@ class DwgReader {
           (kind === "DIMENSION" ? DIMENSION_START : ENTITY_COMMON));
 
     const whole = fields !== ENTITY_COMMON && fields !== DIMENSION_START && !modeler && !ole;
-    const target_ = this.#target(space, block);
-    const common = !target_ && LINEWORK.has(kind) ? ENTITY_COMMON : undefined;
-    const decoded = this.#decoded(i, fields, whole, common);
+
+    if (!this.#target(space, block)) engine?.dropped?.(this.#doc.offsets[i]!);
+    const decoded = this.#decoded(i, fields, whole);
 
     if (!decoded?.rec) return;
     const rec = this.#restored(decoded.rec, kind, own);
@@ -2933,6 +2868,7 @@ class DwgReader {
     if (!known) add(this.#unread.entities, kind);
 
     if (space) this.#count(space, rec, kind, own, layer);
+    const target_ = this.#target(space, block);
 
     switch (kind) {
       case "INSERT":

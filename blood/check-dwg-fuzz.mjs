@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import sitePlan from "../examples/site-plan.ts";
 import { isObjectOrArray } from "../src/guards.ts";
+import { using } from "../src/engine.ts";
 import { createDrawing, readDWG, ReadError, toDWG } from "../src/index.ts";
 import { crc16 } from "../src/read/dwg/checksum.ts";
 import { readContainer } from "../src/read/dwg/container.ts";
@@ -20,11 +21,10 @@ import { DWG_READ_LIMITS, readDWGBytes } from "../src/read/dwg/reader.ts";
 import { buildContainer, DEFAULT_FILE_HEADER } from "../src/write/dwg/container.ts";
 import { partDrawing } from "../test/part-drawing.ts";
 import { random } from "../test/read-fuzz.ts";
+import { dwgParts } from "./edit-dwg.mjs";
 import { createEngine } from "./engine.mjs";
 import { legacyDrawing } from "./legacy-dwg-fixtures.mjs";
 import { nativeEngine } from "./native.mjs";
-import { objectReader } from "./object-read.mjs";
-import { containerReader } from "./read-container.mjs";
 import { wasmEngine } from "./wasm.mjs";
 
 const { values: given } = parseArgs({
@@ -210,13 +210,11 @@ async function compare({ engine, whole }, bytes, options, limits = DWG_READ_LIMI
 }
 
 const engineOf = (call) => {
-  const reader = objectReader(call);
-  const container = containerReader(call);
+  const parts = dwgParts(call);
 
   return {
     engine: createEngine(call),
-    whole: (bytes, options, limits) =>
-      readDWGBytes(bytes, options, limits, undefined, reader, container),
+    whole: (...given) => using(parts, () => readDWGBytes(...given)),
   };
 };
 

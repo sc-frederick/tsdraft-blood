@@ -5,7 +5,7 @@
 import { canonicalHandle } from "../../edit/model.ts";
 import type { DrawingRead, ReadPart } from "../../read/model.ts";
 import type { FileEditor, RecordLinks } from "../../edit/checks.ts";
-import { asEdit, checkMade, edited, type EditCodec, LEFT_OUT, MADE_AGAIN } from "./edit.ts";
+import { asEdit, checkMade, edited, LEFT_OUT, MADE_AGAIN } from "./edit.ts";
 import type { DwgDocument } from "../../read/dwg/document.ts";
 import { RECORD } from "../../read/dwg/document.ts";
 import { decodeBudgetOf, FIXED_KINDS, readDWGBytes } from "../../read/dwg/reader.ts";
@@ -29,216 +29,202 @@ interface Held {
   only?: string;
 }
 
-export const editor = editorWith();
+const held = new WeakMap<Uint8Array, Held>();
 
-/** Keep the document cache local to one editor and its choice of codecs. */
-export function editorWith(codec?: EditCodec): FileEditor {
-  const decode = codec?.read ?? readDWGBytes;
+const hashOf = (bytes: Uint8Array): string =>
+  Array.from(new Sha256().update(bytes).digest(), (b) => b.toString(16).padStart(2, "0")).join("");
 
-  const held = new WeakMap<Uint8Array, Held>();
+function readOf(
+  bytes: Uint8Array,
+  geometry: boolean,
+  only?: ReadPart,
+  blocks?: readonly string[],
+  fieldText = false,
+): Held {
+  const sha256 = hashOf(bytes);
 
-  const hashOf = (bytes: Uint8Array): string =>
-    Array.from(new Sha256().update(bytes).digest(), (b) => b.toString(16).padStart(2, "0")).join(
-      "",
-    );
+  const part =
+    only === undefined && blocks === undefined && !fieldText
+      ? undefined
+      : JSON.stringify([only, blocks, fieldText]);
 
-  function readOf(
-    bytes: Uint8Array,
-    geometry: boolean,
-    only?: ReadPart,
-    blocks?: readonly string[],
-    fieldText = false,
-  ): Held {
-    const sha256 = hashOf(bytes);
+  let found = held.get(bytes);
 
-    const part =
-      only === undefined && blocks === undefined && !fieldText
-        ? undefined
-        : JSON.stringify([only, blocks, fieldText]);
+  if (found?.sha256 !== sha256 || (geometry && (found.read === undefined || found.only !== part))) {
+    const { read, document } = readDWGBytes(bytes, {
+      ...(geometry && { geometry }),
+      ...(only !== undefined && { only }),
+      ...(blocks !== undefined && { blocks }),
+      ...(fieldText && { fieldText }),
+    });
 
-    let found = held.get(bytes);
-
-    if (
-      found?.sha256 !== sha256 ||
-      (geometry && (found.read === undefined || found.only !== part))
-    ) {
-      const { read, document } = decode(bytes, {
-        ...(geometry && { geometry }),
-        ...(only !== undefined && { only }),
-        ...(blocks !== undefined && { blocks }),
-        ...(fieldText && { fieldText }),
-      });
-
-      found = {
-        sha256,
-        document,
-        ...(geometry && { read }),
-        ...(part !== undefined && { only: part }),
-      };
-      held.set(bytes, found);
-    }
-
-    return found;
+    found = {
+      sha256,
+      document,
+      ...(geometry && { read }),
+      ...(part !== undefined && { only: part }),
+    };
+    held.set(bytes, found);
   }
 
-  return {
-    read: async (bytes, only, blocks, fieldText) =>
-      readOf(bytes, true, only, blocks, fieldText === true).read!,
-    edit: (bytes, edit, read) =>
-      asEdit(() => {
-        const made = checkMade(bytes, edit, read);
+  return found;
+}
 
-        return edited(readOf(bytes, false).document, made, read, codec);
-      }),
-    structure: (bytes) => {
-      try {
-        return documentStructure(readOf(bytes, false).document);
-      } catch (error) {
-        return {
-          defects: [
-            {
-              rule: "unreadable",
-              detail: `the file does not read: ${error instanceof Error ? error.message : String(error)}`,
-            },
-          ],
-          count: 1,
-        };
-      }
-    },
-    records(bytes) {
-      const doc = readOf(bytes, false).document;
-      const out = new Map<string, Uint8Array>();
+export const editor: FileEditor = {
+  read: async (bytes, only, blocks, fieldText) =>
+    readOf(bytes, true, only, blocks, fieldText === true).read!,
+  edit: (bytes, edit, read) =>
+    asEdit(() => {
+      const made = checkMade(bytes, edit, read);
 
-      for (let i = 0; i < doc.count; i++) {
-        if (doc.flags[i]! & RECORD.replaced) continue;
-        const start = doc.offsets[i]!;
-        out.set(hexOf(doc.handles[i]!), doc.objects.subarray(start, start + doc.lengths[i]!));
-      }
+      return edited(readOf(bytes, false).document, made, read);
+    }),
+  structure: (bytes) => {
+    try {
+      return documentStructure(readOf(bytes, false).document);
+    } catch (error) {
+      return {
+        defects: [
+          {
+            rule: "unreadable",
+            detail: `the file does not read: ${error instanceof Error ? error.message : String(error)}`,
+          },
+        ],
+        count: 1,
+      };
+    }
+  },
+  records(bytes) {
+    const doc = readOf(bytes, false).document;
+    const out = new Map<string, Uint8Array>();
 
-      // Each section a copy keeps as the file holds it: its size and how it is stored, and its data,
-      // or its stored pages and their places where it is not read, as one the map calls encrypted
-      // with a 2.
-      for (const s of doc.container.sections) {
-        if (LEFT_OUT.has(s.name) || MADE_AGAIN.has(s.name)) continue;
-        const opaque = s.problem !== undefined;
+    for (let i = 0; i < doc.count; i++) {
+      if (doc.flags[i]! & RECORD.replaced) continue;
+      const start = doc.offsets[i]!;
+      out.set(hexOf(doc.handles[i]!), doc.objects.subarray(start, start + doc.lengths[i]!));
+    }
 
-        const how = {
-          size: s.size,
-          pageSize: s.maxPageSize,
-          compressed: s.compressed,
-          encrypted: s.encrypted,
-          ...(opaque && { pages: s.pages.map((p) => [p.startOffset, p.dataSize]) }),
-        };
+    // Each section a copy keeps as the file holds it: its size and how it is stored, and its data,
+    // or its stored pages and their places where it is not read, as one the map calls encrypted
+    // with a 2.
+    for (const s of doc.container.sections) {
+      if (LEFT_OUT.has(s.name) || MADE_AGAIN.has(s.name)) continue;
+      const opaque = s.problem !== undefined;
 
-        const data = opaque ? joined(s.pages.map((p) => p.stored)) : s.data;
-        out.set(`section ${s.name}`, joined([new TextEncoder().encode(JSON.stringify(how)), data]));
-      }
+      const how = {
+        size: s.size,
+        pageSize: s.maxPageSize,
+        compressed: s.compressed,
+        encrypted: s.encrypted,
+        ...(opaque && { pages: s.pages.map((p) => [p.startOffset, p.dataSize]) }),
+      };
 
-      return out;
-    },
-    headerWithoutSeed(bytes, visretain = false) {
-      const doc = readOf(bytes, false).document;
-      const data = (name: string) => doc.container.sections.find((s) => s.name === name)?.data;
-      const header = data("AcDb:Header");
+      const data = opaque ? joined(s.pages.map((p) => p.stored)) : s.data;
+      out.set(`section ${s.name}`, joined([new TextEncoder().encode(JSON.stringify(how)), data]));
+    }
 
-      const vars =
-        header === undefined
-          ? {}
-          : {
-              ...readHeader(header, doc.format, decodeBudgetOf(doc.file.length)).vars,
-              HANDSEED: undefined,
-              ...(visretain && { VISRETAIN: undefined }),
-            };
+    return out;
+  },
+  headerWithoutSeed(bytes, visretain = false) {
+    const doc = readOf(bytes, false).document;
+    const data = (name: string) => doc.container.sections.find((s) => s.name === name)?.data;
+    const header = data("AcDb:Header");
 
-      // The auxiliary header's low half of the seed, at 0x55.
-      const aux = data("AcDb:AuxHeader")?.slice();
+    const vars =
+      header === undefined
+        ? {}
+        : {
+            ...readHeader(header, doc.format, decodeBudgetOf(doc.file.length)).vars,
+            HANDSEED: undefined,
+            ...(visretain && { VISRETAIN: undefined }),
+          };
 
-      if (aux !== undefined && aux.length >= 0x59) aux.fill(0, 0x55, 0x59);
+    // The auxiliary header's low half of the seed, at 0x55.
+    const aux = data("AcDb:AuxHeader")?.slice();
 
-      return JSON.stringify([vars, aux === undefined ? null : Array.from(aux)], (_, v) =>
-        isBigint(v) ? v.toString() : v,
-      );
-    },
-    xrefPathOnly(_was, now, key, source, xref, path) {
-      if (xref.path === path || xref.handle === undefined) return false;
-      const held = xrefRecord(source, key);
+    if (aux !== undefined && aux.length >= 0x59) aux.fill(0, 0x55, 0x59);
 
-      // The source's record with the new path, encoded as the edit encodes it, is the copy's.
-      return (
-        held !== undefined &&
-        canonicalHandle(xref.handle) === canonicalHandle(key) &&
-        sameBytes(
-          held.records.encode(held.i, { ...held.rec, xrefPath: dwgText(path) }, held.pad),
-          now,
-        )
-      );
-    },
-    links(bytes) {
-      const doc = readOf(bytes, false).document;
-      const out = new Map<string, RecordLinks>();
-      // A dictionary's entries where the records read; a file whose classes do not lists none.
-      let records: Records | undefined;
+    return JSON.stringify([vars, aux === undefined ? null : Array.from(aux)], (_, v) =>
+      isBigint(v) ? v.toString() : v,
+    );
+  },
+  xrefPathOnly(_was, now, key, source, xref, path) {
+    if (xref.path === path || xref.handle === undefined) return false;
+    const held = xrefRecord(source, key);
 
-      try {
-        records = new Records(doc);
-      } catch (e) {
-        if (!(e instanceof Malformed)) throw e;
-        records = undefined;
-      }
-
-      for (let i = 0; i < doc.count; i++) {
-        if (doc.flags[i]! & RECORD.replaced) continue;
-        const references: string[] = [];
-
-        for (let k = doc.refStarts[i]!; k < doc.refStarts[i + 1]!; k++)
-          references.push(hexOf(doc.refHandles[k]!));
-        const owner = doc.owners[i]!;
-
-        const entries =
-          records !== undefined && doc.types[i] === TYPE.DICTIONARY
-            ? dictionaryEntries(records, i)
-            : undefined;
-
-        out.set(hexOf(doc.handles[i]!), {
-          ...(owner !== 0 && { owner: hexOf(owner) }),
-          references,
-          kind:
-            doc.classNames.get(doc.types[i]!) ??
-            FIXED_KINDS[doc.types[i]!] ??
-            `type ${doc.types[i]}`,
-          ...(entries !== undefined && { entries }),
-        });
-      }
-
-      return out;
-    },
-  };
-
-  /**
-   * The block record of an xref under `key`, decoded, or undefined where it is no such record or does
-   * not decode. Its xref path is its xref path name (spec 20.4.52), the one place a DWG holds it.
-   */
-  function xrefRecord(
-    bytes: Uint8Array,
-    key: string,
-  ): (Decoded & { readonly records: Records; readonly i: number }) | undefined {
-    let records: Records;
+    // The source's record with the new path, encoded as the edit encodes it, is the copy's.
+    return (
+      held !== undefined &&
+      canonicalHandle(xref.handle) === canonicalHandle(key) &&
+      sameBytes(
+        held.records.encode(held.i, { ...held.rec, xrefPath: dwgText(path) }, held.pad),
+        now,
+      )
+    );
+  },
+  links(bytes) {
+    const doc = readOf(bytes, false).document;
+    const out = new Map<string, RecordLinks>();
+    // A dictionary's entries where the records read; a file whose classes do not lists none.
+    let records: Records | undefined;
 
     try {
-      records = new Records(readOf(bytes, false).document);
+      records = new Records(doc);
     } catch (e) {
       if (!(e instanceof Malformed)) throw e;
-
-      return undefined;
+      records = undefined;
     }
 
-    const i = records.indexOfHex(key);
+    for (let i = 0; i < doc.count; i++) {
+      if (doc.flags[i]! & RECORD.replaced) continue;
+      const references: string[] = [];
 
-    if (i === undefined || records.kind(i) !== "BLOCK_RECORD") return undefined;
-    const d = records.decoded(i);
+      for (let k = doc.refStarts[i]!; k < doc.refStarts[i + 1]!; k++)
+        references.push(hexOf(doc.refHandles[k]!));
+      const owner = doc.owners[i]!;
 
-    return isString(d) || fieldOf.number(d.rec, "isXref") !== 1 ? undefined : { ...d, records, i };
+      const entries =
+        records !== undefined && doc.types[i] === TYPE.DICTIONARY
+          ? dictionaryEntries(records, i)
+          : undefined;
+
+      out.set(hexOf(doc.handles[i]!), {
+        ...(owner !== 0 && { owner: hexOf(owner) }),
+        references,
+        kind:
+          doc.classNames.get(doc.types[i]!) ?? FIXED_KINDS[doc.types[i]!] ?? `type ${doc.types[i]}`,
+        ...(entries !== undefined && { entries }),
+      });
+    }
+
+    return out;
+  },
+};
+
+/**
+ * The block record of an xref under `key`, decoded, or undefined where it is no such record or does
+ * not decode. Its xref path is its xref path name (spec 20.4.52), the one place a DWG holds it.
+ */
+function xrefRecord(
+  bytes: Uint8Array,
+  key: string,
+): (Decoded & { readonly records: Records; readonly i: number }) | undefined {
+  let records: Records;
+
+  try {
+    records = new Records(readOf(bytes, false).document);
+  } catch (e) {
+    if (!(e instanceof Malformed)) throw e;
+
+    return undefined;
   }
+
+  const i = records.indexOfHex(key);
+
+  if (i === undefined || records.kind(i) !== "BLOCK_RECORD") return undefined;
+  const d = records.decoded(i);
+
+  return isString(d) || fieldOf.number(d.rec, "isXref") !== 1 ? undefined : { ...d, records, i };
 }
 
 /** A dictionary's entries, each name's handle, where its record decodes. */

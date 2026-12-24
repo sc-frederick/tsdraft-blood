@@ -1,7 +1,8 @@
 // Edits a DXF with src/edit. Blood hashes the file and finds its records, most of the work of an edit.
-import { dxfEditorWith } from "../src/edit/checks.ts";
-import { editDXFWith } from "../src/edit/dxf.ts";
+import { dxfEditor } from "../src/edit/checks.ts";
+import { editDXF } from "../src/edit/dxf.ts";
 import { EditError } from "../src/edit/model.ts";
+import { using } from "../src/engine.ts";
 import { requestBytes } from "./response.mjs";
 
 // The largest file Blood reads, DX_INPUT_LIMIT.
@@ -68,25 +69,37 @@ function documentOf(bytes, reply) {
   };
 }
 
-export function dxfEdits(call) {
+/** The parts of src/engine.ts that Blood does of a DXF. */
+export function dxfParts(call) {
   function sized(bytes) {
     if (bytes.length > largest) throw new EditError(`The DXF is larger than ${largest} bytes`);
 
     return bytes;
   }
 
-  const file = {
+  return {
     sha256: (bytes) => decoder.decode(call("tsdraft_sha256", sized(bytes), 64)),
-    document(bytes) {
+    dxfDocument(bytes) {
       const capacity = 1024 + (sized(bytes).length >> 1);
 
       return documentOf(bytes, requestBytes(call, "tsdraft_dxf_document", bytes, capacity));
     },
   };
+}
+
+/** The edits of a DXF by src/, with those parts done in Blood. */
+export function dxfEdits(call) {
+  const parts = dxfParts(call);
+
+  const inBlood =
+    (method) =>
+    (...given) =>
+      using(parts, () => method(...given));
 
   return {
-    file,
-    dxfEditor: dxfEditorWith(file),
-    editDXF: (bytes, edit, read) => editDXFWith(bytes, edit, read, file),
+    dxfEditor: Object.fromEntries(
+      Object.entries(dxfEditor).map(([name, method]) => [name, inBlood(method)]),
+    ),
+    editDXF: inBlood(editDXF),
   };
 }

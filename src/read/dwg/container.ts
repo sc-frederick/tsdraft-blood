@@ -183,10 +183,6 @@ function readSystemPage(file: Uint8Array, address: number, budget: Budget, what:
   return page;
 }
 
-/** Optional decoder for full pages with exactly two zero bytes after the terminator.
- * Return undefined to use the built-in decoder. Only the latter collects opcode statistics. */
-export type StoredPageDecoder = (encoded: Uint8Array, size: number) => Uint8Array | undefined;
-
 /**
  * Reads the container: the maps, then each section's pages into its data. Throws a `ReadError`
  * for a file whose header or maps cannot be read or whose sections need more than the budget,
@@ -195,7 +191,6 @@ export type StoredPageDecoder = (encoded: Uint8Array, size: number) => Uint8Arra
 export function readContainer(
   file: Uint8Array,
   limits: ContainerLimits = CONTAINER_LIMITS,
-  decodePage?: StoredPageDecoder,
 ): Container {
   if (file.length < FIRST_PAGE_ADDRESS) throw new ReadError("the file is too short for a DWG");
   const budget = new Budget(file, limits);
@@ -419,14 +414,6 @@ export function readContainer(
         if (compressed === 2) {
           // The stream can extend through the padding on the last page. Two zero bytes follow the
           // terminator (spec 4.7).
-          const decoded = decodePage?.(page.stored, maxPageSize);
-
-          if (decoded && decoded.length === maxPageSize) {
-            out.set(decoded.subarray(0, out.length));
-            page.consumed = page.stored.length - 2;
-            continue;
-          }
-
           const r = decompressInto(page.stored, out, true, maxPageSize);
           const after = page.stored.subarray(r.consumed, r.consumed + 2);
 

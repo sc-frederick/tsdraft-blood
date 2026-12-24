@@ -71,6 +71,29 @@ downloads the result from that run, so it needs no local build:
 node blood/fallbacks.mjs lower <run id>
 ```
 
+### Blood inside a TypeScript read or edit
+
+TypeScript reads a DWG and edits both formats, and Blood does the slow parts.
+[src/engine.ts](../src/engine.ts) lists those parts. The reader and the editors
+ask for each one in a line of their own and do it themselves where there is no
+engine, so `src/` stays close to upstream's. [edit-dwg.mjs](edit-dwg.mjs) and
+[edit-dxf.mjs](edit-dxf.mjs) set the parts for the length of one call.
+
+Blood decodes a whole record, so it needs the schemas' conditions, counts and
+defaults as data. Upstream writes them as functions.
+[generate-dwg-rules.mjs](generate-dwg-rules.mjs) works out what each function
+does by calling it, and lists the results in [dwg-rules.mjs](dwg-rules.mjs).
+After a change to the schemas in `src/read/dwg`, run these from `blood/`:
+
+```sh
+node generate-dwg-rules.mjs
+node generate-import-dwg.mjs
+node legacy-dwg-plans.mjs
+```
+
+The first one stops at a function that does something new. Add a rule for it
+there and in [object-read-fields.blood](object-read-fields.blood).
+
 To count here instead, build Wasm and run `pnpm build:lib`, then run
 `node blood/fallbacks.mjs`, followed by `node blood/fallbacks.mjs lower`.
 
