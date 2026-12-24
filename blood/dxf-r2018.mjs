@@ -61,7 +61,7 @@ import {
 } from "../src/format.ts";
 import { isNumber } from "../src/guards.ts";
 import { entityLinetype, lineweightCode } from "../src/linetypes.ts";
-import { DrawingError, lint } from "../src/lint.ts";
+import { DrawingError, lint as reference } from "../src/lint.ts";
 import {
   layoutParagraph,
   paragraphColumnsHeld,
@@ -92,8 +92,11 @@ const decoder = new TextDecoder();
 // The reference writer can retain lone UTF-16 surrogates without a UTF-8 round trip.
 const declined = new Error("Drawing exceeds the binary adapter limits");
 
-/** Writes a drawing as `toDXF` does, with one call to Blood for the whole file. */
-export function toDXFR2018(drawing, options, call) {
+/**
+ * Writes a drawing as `toDXF` does, with one call to Blood for the whole file. The engine gives
+ * its own `lint`.
+ */
+export function toDXFR2018(drawing, options, call, lint = reference) {
   const asked = options.version;
 
   if (asked !== undefined && asked !== "R2018") {

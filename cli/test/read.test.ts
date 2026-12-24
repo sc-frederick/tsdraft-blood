@@ -519,7 +519,7 @@ test(
       ),
       JSON.stringify(diagnostics),
     );
-    // The xref has its own warning, so the count of xrefs not given leaves it out.
+    // The xref has its own warning, so no count of xrefs not given repeats it.
     assert.ok(
       diagnostics.every((d) => !d.message.includes("an xref whose drawing is not given")),
       JSON.stringify(diagnostics),
@@ -532,7 +532,7 @@ test(
   },
 );
 
-test("the count of xrefs not given keeps one whose own warning a drawing of its name made moot", () => {
+test("render names each xref it does not draw, and the file drawn for another of its name", () => {
   // BASE has two readers, an xref of OTHER supplies a drawing named BASE, and GONE is missing.
   const dir = project(tempDir(), { "reader-a": readerA, "reader-b": readerB });
   const host = createDrawing({ units: "ft" });
@@ -574,10 +574,22 @@ test("the count of xrefs not given keeps one whose own warning a drawing of its 
     ),
     JSON.stringify(messages),
   );
+  const file = join(dir, "host.dxf");
   assert.ok(
-    messages.some((m) => m.includes(`1 of "an xref whose drawing is not given"`)),
+    messages.includes(
+      `The xref "GONE" of ${file} is not drawn: its path "gone.dwg" finds no file from that file's folder, nor by its name there`,
+    ),
     JSON.stringify(messages),
   );
+  assert.ok(
+    messages.some((m) =>
+      m.startsWith(
+        `The xref "BASE" of ${file} has the path "base.dwg", ${join(dir, "base.dwg")}, but ${join(dir, "base.dxf")} is used for it: `,
+      ),
+    ),
+    JSON.stringify(messages),
+  );
+  assert.ok(messages.every((m) => !m.includes("whose drawing is not given")));
 });
 
 test("render never takes a reader from the folder of the drawing it was given", () => {

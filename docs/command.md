@@ -1544,8 +1544,8 @@ and the explicit `--reader`.
 | Other unknown extension | The message lists the places searched. Supply `--reader`.                                           |
 
 When a file is skipped, `shows` gives the reason, including load failures. It exits 1 for the
-requested file and 0 for a skipped xref alone. For a missing direct xref of the host, inspect the
-picture warning.
+requested file and 0 for a skipped xref alone. Render the host for a warning that names each xref
+it could not draw.
 
 The command does not generally determine which tsdraft a selected reader would import. The reading
 process can access the running package, the reader and its link to that package. See

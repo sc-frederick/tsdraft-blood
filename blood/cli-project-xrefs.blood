@@ -11,15 +11,22 @@ priv struct ProjectXrefs {
     pending: Vec<Vec<(str,str)>> = []
     remaining: u64 = DRAWING_JSON_LIMIT
     work: u64 = 4096
+    skips: bool = false
+    barred: bool = false
+    met: Vec<PxMet> = []
+    marks: Map<str,u64> = Map.new()
+    drawn: Map<str,(str,u64)> = Map.new()
+    failed: Set<str> = Set.new()
+    told: Vec<str> = []
+    said: Set<str> = Set.new()
 }
 
-// A hard link shares its decoded drawing and graph slot. Its directory can
-// still provide a missing child that the first location could not resolve.
+// A hard link shares its decoded drawing and graph slot. It is searched
+// again from its own path, which can find a child the first could not.
 priv fn px_origin(mut state: ProjectXrefs, file: str, slot: u64) {
     if state.pending[slot].is_empty() { return }
-    let folder = std.path.parent(file) ?? return
     for (path,prior) in state.origins {
-        if slot == prior && (std.path.parent(path) ?? "") == folder { return }
+        if slot == prior && path == file { return }
     }
     state.origins.push((file.clone(),slot))
 }
@@ -42,13 +49,39 @@ priv fn px_enqueue(mut state: ProjectXrefs, file: str, doc: std.json.Doc, move e
     px_origin(mut state,file,slot)
 }
 
-priv fn px_load(anchor: std.os.DirFd, mut state: ProjectXrefs, parent: str, name: str, path: str, copies: [JobCopy]) -> u64
+// Look for every xref met, even one whose name is already drawn, to report
+// a second file of that name. Meeting the same one again finds it at once.
+priv fn px_meet(anchor: std.os.DirFd, mut state: ProjectXrefs, parent: str, name: str, path: str) -> u64
+    needs { std.os.Libc } fails { DrawingError } {
+    let key = author_key(name)
+    let mark = "$parent\x00$key\x00$path"
+    if state.marks.get_cloned(mark) is .Some(i) { return i }
+    let entry = PxMet { key:move key,name:name.clone(),from:parent.clone(),path:path.clone() }
+    state.barred = px_leaves(state.root,parent,path)
+    if px_find(anchor,mut state,parent,path)? is .Some(hit) {
+        let (file,stat) = hit
+        let id = stat.file_id()
+        entry.kind = if !px_cad(file) { "type" } else if id.is_some() && id == state.graph.files[0].id { "itself" } else { "" }
+        entry.found = file.clone()
+        entry.stat = .Some(stat)
+    } else { entry.kind = if state.barred { "hidden" } else { "missing" } }
+    let slot = state.met.len()
+    state.marks.insert(move mark,slot)
+    state.met.push(move entry)
+    slot
+}
+
+priv fn px_load(anchor: std.os.DirFd, mut state: ProjectXrefs, met: u64, copies: [JobCopy]) -> u64
     needs { std.sys.Fs,std.os.Libc,XrefDecoder } fails { DrawingError } {
-    if state.graph.reads >= 32 || state.remaining == 0 { return 0 }
-    let (file,stat) = px_find(anchor,mut state,parent,path)? ?? return 0
-    let id = stat.file_id() ?? return 0
+    if !state.met[met].kind.is_empty() { return 0 }
+    let name = state.met[met].name.clone()
+    let file = state.met[met].found.clone()
+    let stat = state.met[met].stat ?? return 0
+    if state.graph.reads >= 32 { return px_skip(mut state,name,file,"a drawing's build reads 32 files of its xrefs and no more") }
+    if state.remaining == 0 { return px_skip(mut state,name,file,"the files of a drawing's xrefs are over 64 MiB together") }
+    let id = stat.file_id() ?? return px_skip(mut state,name,file,"the file cannot be identified")
+    px_watch(mut state,file,stat)?
     let copy = jx_copy(state.job,file,id)?
-    if state.graph.files[0].id == .Some(id) { return 0 }
     let dwg = file.ascii_lower_str().ends_with(".dwg")
     state.graph.reads += 1
     for i in 1..state.graph.files.len() {
@@ -69,16 +102,21 @@ priv fn px_load(anchor: std.os.DirFd, mut state: ProjectXrefs, parent: str, name
     } else {
         // Omit missing or malformed attachments on disk, as in a preview.
         let relative = px_relative(state.root,file)
-        let bytes = pm_read(anchor,relative,DRAWING_JSON_LIMIT,mut state.remaining) ?? return 0
+        let bytes = pm_read(anchor,relative,DRAWING_JSON_LIMIT,mut state.remaining) ?? {
+            return px_skip(mut state,name,file,"the file cannot be read, or is over the 64 MiB left for a drawing's xrefs")
+        }
         if (px_stat(anchor,relative) ?? return 0) != stat {
             state.sources.mixed = true
-            return 0
+            return px_skip(mut state,name,file,"the file changed as it was read")
         }
-        XrefDecoder.decode(file,bytes,settings,dwg,false) ?? return 0
+        XrefDecoder.decode(file,bytes,settings,dwg,false) catch {
+            DrawingError { message } => return px_skip(mut state,name,file,"the reader threw: $message")
+        }
     }
     if raw.len() > DRAWING_JSON_LIMIT-state.graph.bytes { fail drawing_error("The combined xref request exceeds 64 MiB") }
-    let doc = read_document(raw) ?? return 0
-    if copy.is_some() { inspect_checked_read(doc)? } else { inspect_checked_read(doc) ?? return 0 }
+    let malformed = "the reader's answer is malformed"
+    let doc = read_document(raw) ?? return px_skip(mut state,name,file,malformed)
+    if copy.is_some() { inspect_checked_read(doc)? } else { inspect_checked_read(doc) ?? return px_skip(mut state,name,file,malformed) }
     state.graph.bytes += raw.len()
     let slot = state.graph.files.len()
     if copy.is_some() && jx_truncated(doc) { let _ = state.job.truncated.insert(slot) }
@@ -91,19 +129,25 @@ priv fn px_load(anchor: std.os.DirFd, mut state: ProjectXrefs, parent: str, name
 // First successful name wins breadth first. A miss under one parent
 // leaves the name available to a later parent. Bind edges only after the
 // search, so siblings also see attachments discovered through each other.
-priv fn px_walk(anchor: std.os.DirFd, mut state: ProjectXrefs, copies: [JobCopy]) needs { std.sys.Fs,std.os.Libc,XrefDecoder } fails { DrawingError } {
+// Past the last read, keep looking for files to say which are left out.
+priv fn px_walk(anchor: std.os.DirFd, mut state: ProjectXrefs, copies: [JobCopy]) -> Vec<str>
+    needs { std.sys.Fs,std.os.Libc,XrefDecoder } fails { DrawingError } {
     let start = 0u64
     for _ in 0..16 {
         let end = state.origins.len()
-        if start == end || state.graph.reads >= 32 { break }
+        if start == end { break }
         for i in start..end {
             let (parent,source) = state.origins[i].clone()
             let requests = std.mem.replace(mut state.pending[source],[])
             for (name,path) in requests {
+                let met = px_meet(anchor,mut state,parent,name,path)?
                 let key = author_key(name)
                 if state.graph.chosen.contains(key) { continue }
-                let slot = px_load(anchor,mut state,parent,name,path,copies)?
-                if slot != 0 { state.graph.chosen.insert(move key,slot) }
+                let slot = px_load(anchor,mut state,met,copies)?
+                if slot != 0 {
+                    state.drawn.insert(key.clone(),(state.met[met].found.clone(),slot))
+                    state.graph.chosen.insert(move key,slot)
+                }
             }
             state.pending[source] = move requests
         }
@@ -116,21 +160,24 @@ priv fn px_walk(anchor: std.os.DirFd, mut state: ProjectXrefs, copies: [JobCopy]
             entry.children.push((move name,slot))
         }
     }
+    px_report(mut state,start)
 }
 
-priv fn cli_project_xrefs(root: str, host: str, doc: std.json.Doc) -> (str,DevFiles)
+priv fn cli_project_xrefs(root: str, host: str, doc: std.json.Doc, skips: bool = false) -> (str,DevFiles,PxUndrawn)
     needs { std.sys.Fs,std.os.Libc } fails { DrawingError,std.sys.IoError } {
-    let (out,files,_) = px_discover(root,host,doc,false,[])?
-    (move out,move files)
+    let (out,files,_,undrawn) = px_discover(root,host,doc,false,[],skips)?
+    (move out,move files,move undrawn)
 }
 
-priv fn px_discover(root: str, host: str, doc: std.json.Doc, proof: bool, copies: [JobCopy]) -> (str,DevFiles,str)
+priv fn px_discover(root: str, host: str, doc: std.json.Doc, proof: bool, copies: [JobCopy], skips: bool = false) -> (str,DevFiles,str,PxUndrawn)
     needs { std.sys.Fs,std.os.Libc } fails { DrawingError,std.sys.IoError } {
-    let result = provide { BuiltinXrefDecoder } { px_selected(root,host,doc,proof,copies)? }
+    let result = provide { BuiltinXrefDecoder } { px_selected(root,host,doc,proof,copies,skips)? }
     move result
 }
 
-priv fn px_selected(root: str, host: str, doc: std.json.Doc, proof: bool, copies: [JobCopy]) -> (str,DevFiles,str)
+// The last value says why each xref left out is not drawn. An edit's
+// function is given reads and no pictures, so for it they are skipped.
+priv fn px_selected(root: str, host: str, doc: std.json.Doc, proof: bool, copies: [JobCopy], skips: bool = false) -> (str,DevFiles,str,PxUndrawn)
     needs { std.sys.Fs,std.os.Libc,XrefDecoder } fails { DrawingError,std.sys.IoError } {
     if root.is_empty() || host.is_empty() || host == "-" { fail drawing_error("Project xrefs require a local project and drawing") }
     inspect_checked_read(doc)?
@@ -145,17 +192,17 @@ priv fn px_selected(root: str, host: str, doc: std.json.Doc, proof: bool, copies
     let stat = px_stat(anchor,px_relative(folder,file)) ?? fail drawing_error("Cannot identify the host drawing")
     let id = stat.file_id() ?? fail drawing_error("Missing host drawing identity")
     if stat.kind != .File { fail drawing_error("Expected a regular host drawing") }
-    let state = ProjectXrefs { root:move folder,job:JobXrefIndex { enabled:proof } }
+    let state = ProjectXrefs { root:move folder,job:JobXrefIndex { enabled:proof },skips }
     if proof {
         dev_files_record(mut state.sources,file,.Some(DevVersion { metadata:stat,target:file.clone() }))?
         jx_index(anchor,mut state,file,id,copies)?
     }
     px_enqueue(mut state,file,doc,RenderXrefFile { id:.Some(id) })?
-    px_walk(anchor,mut state,copies)?
+    let told = px_walk(anchor,mut state,copies)?
     let chain: Vec<u64> = []
     let budget = ShowsWalk {}
     let out = ""
     render_xref_map(state.graph,0,0,mut chain,mut budget,mut out)?
     let metadata = if proof { jx_metadata(state.job) } else { "" }
-    (move out,move state.sources,move metadata)
+    (move out,move state.sources,move metadata,PxUndrawn { told:move told,cuts:budget.cuts })
 }

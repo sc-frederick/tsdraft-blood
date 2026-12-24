@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.9.3
+
+Find out which background is missing from a sheet, and why. Render a DXF or DWG with xrefs and
+read the `read-picture` warnings. The pictures change only where a path has no `.dwg` ending.
+
+- Each xref that is not drawn has its own warning with its name, the file that holds it, its path
+  and the reason, such as a missing or damaged file. Before, a count said how many were left out.
+  Past 16 warnings, one gives the number left.
+- A warning says when two files share one xref name. CAD programs load one file for each name, so
+  the other never shows. See [One name for two files](docs/xrefs.md#one-name-for-two-files).
+- `tsdraft write` gives these warnings for edit functions that take `xrefs`. Before, it warned
+  only about reads that ran out of time. The same limit of 16 applies.
+- An xref whose path leaves out `.dwg`, such as `base`, now finds `base.dwg`, as in CAD programs.
+
 ## 0.9.2
 
 Imported sheets now use the plot scale saved in the page setup. Drawings created in code

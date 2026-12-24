@@ -84,9 +84,10 @@ function compare() {
   }
 
   if (added.length > 0) {
-    console.error("\nThese fallbacks are new. Do the work in Blood, or add them to the list:");
+    // On one stream, so a CI log can't mix this into the list above.
+    console.log("\nThese fallbacks are new. Do the work in Blood, or add them to the list:");
 
-    for (const pair of added) console.error("  " + pair);
+    for (const pair of added) console.log("  " + pair);
     process.exitCode = 1;
   }
 
