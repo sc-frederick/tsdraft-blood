@@ -1,7 +1,6 @@
 // The resolver stops at its first failure. Only on that path, walk the
-// document schema in input order to recover the first error and the count
-// readDocument reports. If a check has no exact explanation here, decline
-// the entire summary. A failed resolution never becomes an accepted input.
+// document schema in input order to recover the errors and the count
+// readDocument reports. A failed resolution never becomes an accepted input.
 namespace tsdraft
 
 priv struct StandardProblems {
@@ -9,9 +8,11 @@ priv struct StandardProblems {
     priv shown: Vec<str> = []
     priv left: u64 = 100000
     priv complete: bool = true
+    /// What an unknown field says further.
+    priv update: str = ""
 }
 
-priv fn StandardProblems.add(mut problems: StandardProblems, path: str, message: str) {
+priv fn standard_add(mut problems: StandardProblems, path: str, message: str) {
     problems.count += 1
     if problems.count <= 10 {
         problems.shown.push(if path.is_empty() { message.clone() } else { "$path: $message" })
@@ -38,7 +39,7 @@ priv fn standard_shape_summary(input: std.json.DocNode, schema: std.json.DocNode
 
 priv fn standard_problems(input: std.json.DocNode,schema: std.json.DocNode,adopted: bool) -> Option<StandardProblems> {
     if input.raw_bytes().len() > 4194304 { return .None }
-    let problems = StandardProblems {}
+    let problems = StandardProblems { update:standard_update(input) }
     standard_explain(input,schema,"","The standard",adopted,mut problems)
     if !problems.complete || problems.count == 0 { return .None }
     .Some(move problems)
@@ -47,13 +48,14 @@ priv fn standard_problems(input: std.json.DocNode,schema: std.json.DocNode,adopt
 // Only fields of the fixed schema are followed. An embedded drawing is
 // opaque at this stage. Its own checks belong to resolution.
 priv fn standard_explain(n: std.json.DocNode,spec: std.json.DocNode,path: str,field: str,
-    adopted: bool,mut problems: StandardProblems) {
+    adopted: bool,mut problems: StandardProblems,owner: str = "") {
     if problems.left == 0 || path.len()>4096 { problems.complete=false; return }
     problems.left -= 1
     let kind = cad_str(spec,"kind")
     if kind == "record" {
-        if !n.is_object() { problems.add(path,"$field $MODEL_PLAIN"); return }
+        if !n.is_object() { standard_add(mut problems,path,"$field $MODEL_PLAIN"); return }
         let before = problems.count
+        let record = cad_str(spec,"name")
         let fields = cad_field(spec,"fields")
         let it = n.fields()
         while it.next(n) is .Some(f) {
@@ -61,13 +63,14 @@ priv fn standard_explain(n: std.json.DocNode,spec: std.json.DocNode,path: str,fi
             let name = f.key_str()
             let at = if path.is_empty() { name.clone() } else { "$path.$name" }
             if name == "\x24comment" {
-                if !f.value.is_str() { problems.add(at,"\x24comment must be a string") }
+                if !f.value.is_str() { standard_add(mut problems,at,"\x24comment must be a string") }
                 continue
             }
-            // Unknown-field wording depends on the running package version
-            // and the URL of the document's schema.
-            let child = fields.get(name) ?? { problems.complete=false; return }
-            standard_explain(f.value,child,at,name,false,mut problems)
+            let .Some(child) = fields.get(name) else {
+                standard_add(mut problems,at,"${std.json.encode(name)} is not a field of ${cad_str(spec,"what")} in tsdraft $TSDRAFT_VERSION${problems.update}")
+                continue
+            }
+            standard_explain(f.value,child,at,name,false,mut problems,record)
             if !problems.complete { return }
         }
         let alone = path.is_empty() && n.get("extends").is_none()
@@ -80,88 +83,131 @@ priv fn standard_explain(n: std.json.DocNode,spec: std.json.DocNode,path: str,fi
                 let what = cad_str(spec,"what")
                 if what.is_empty() || what.byte(0) < 'a' || what.byte(0) > 'z' { problems.complete=false; return }
                 let title = "${std.text.from_scalar(what.byte(0).to_u32()-32)}${what[1..what.len()]}"
-                problems.add(at,"$title must have the field ${std.json.encode(name)}")
+                standard_add(mut problems,at,"$title must have the field ${std.json.encode(name)}")
             } else if alone && cad_bool(f.value,"root") {
-                problems.add(at,"A standard that extends nothing must have the field ${std.json.encode(name)}")
+                standard_add(mut problems,at,"A standard that extends nothing must have the field ${std.json.encode(name)}")
             }
         }
-        if before == problems.count && !standard_record_problem(cad_str(spec,"name"),n).is_empty() { problems.complete=false }
+        if before == problems.count {
+            let problem = standard_record_problem(record,n)
+            if !problem.is_empty() { standard_add(mut problems,path,problem) }
+        }
         return
     }
     if kind == "map" {
-        if !n.is_object() { problems.add(path,"$field $MODEL_PLAIN"); return }
+        if !n.is_object() { standard_add(mut problems,path,"$field $MODEL_PLAIN"); return }
         if n.len()>problems.left { problems.complete=false; return }
         let element = cad_field(spec,"element")
         let nullable = cad_bool(spec,"nullable")
         let names: std.BTreeMap<str,str> = std.BTreeMap.new()
         for m in model_members(n) {
             let name = m.key
-            if name.len()>512 || !standard_key_problem(field,name).is_empty() { problems.complete=false; return }
             let label = std.json.encode(name)
             let at = "$path[$label]"
-            if field != "fields" {
+            let problem = standard_key_problem(field,name)
+            if !problem.is_empty() { standard_add(mut problems,at,problem) }
+            else if field != "fields" {
                 let key = standard_key(field,name)
-                if names.get_cloned(key) is .Some(first) {
-                    if field!="layers" && field!="linetypes" { problems.complete=false; return }
-                    let what = if field=="layers" { "layer" } else { "linetype" }
-                    problems.add(at,"The standard already has a $what of this name, as ${std.json.encode(first)}. The leading CAD app takes the two names for one")
-                } else { names.insert(move key,name.clone()) }
+                if names.get_cloned(key) is .Some(first) { standard_add(mut problems,at,standard_twin(field,first)) }
+                else { names.insert(move key,name.clone()) }
             }
             let cursor = m.cursor
             let entry = cursor.next(n) ?? { problems.complete=false; return }
             if nullable && entry.value.is_null() { continue }
-            standard_explain(entry.value,element,at,label,false,mut problems)
+            standard_explain(entry.value,element,at,label,false,mut problems,if field=="scaleNames" { field.clone() } else { owner.clone() })
             if !problems.complete { return }
         }
         return
     }
     if kind == "drawing" {
-        if !n.is_str() && !n.is_object() { problems.add(path,"$field must be a drawing as JSON, or a string that names one") }
+        if !n.is_str() && !n.is_object() { standard_add(mut problems,path,"$field must be a drawing as JSON, or a string that names one") }
         return
     }
     if kind == "extends" {
-        if !n.is_str() && !n.is_object() && !n.is_array() { problems.add(path,"$field must be a standard, or a string that names one") }
+        if !n.is_str() && !n.is_object() && !n.is_array() { standard_add(mut problems,path,"$field must be a standard, or a string that names one") }
         return
     }
-    if kind == "string" && !n.is_str() { problems.add(path,"$field must be a string"); return }
-    if kind == "number" && n.as_f64().is_none() { problems.add(path,"$field must be a finite number"); return }
-    if kind == "boolean" && !n.is_bool() { problems.add(path,"$field must be true or false"); return }
+    if kind == "string" && !n.is_str() { standard_add(mut problems,path,"$field must be a string"); return }
+    if kind == "number" && n.as_f64().is_none() { standard_add(mut problems,path,"$field must be a finite number"); return }
+    if kind == "boolean" && !n.is_bool() { standard_add(mut problems,path,"$field must be true or false"); return }
     if kind == "numbers" && (!n.is_array() || !model_tuple(n,n.len())) {
-        problems.add(path,"$field must be an array of finite numbers")
+        standard_add(mut problems,path,"$field must be an array of finite numbers")
         return
     }
     if kind == "font-files" {
         if !n.is_array() || n.len()>64 {
-            problems.add(path,"fontFiles must be a list of up to 64 TrueType files")
+            standard_add(mut problems,path,"fontFiles must be a list of up to 64 TrueType files")
             return
         }
         let it = n.elems()
         let i = 0u64
         while it.next(n) is .Some(file) {
             if !standard_font_file(file.as_str() ?? "") {
-                problems.add("${path}[$i]","Use a project-relative .ttf file such as type/Notes.ttf")
+                standard_add(mut problems,"${path}[$i]","Use a project-relative .ttf file such as type/Notes.ttf")
             }
             i += 1
         }
         return
     }
     if kind == "numbers" && spec.get("size") is .Some(size) && size.as_f64() != .Some(n.len().to_f64()) {
-        problems.add(path,if size.as_f64() == .Some(2.0) { "A point is two numbers: [x, y]" }
+        standard_add(mut problems,path,if size.as_f64() == .Some(2.0) { "A point is two numbers: [x, y]" }
             else { "A box is four numbers: [left, bottom, right, top]" })
         return
     }
-    if (try standard_scalar(n,spec,field,path,kind)).is_err() {
-        let message = match field {
-            "id" => "A standard's id has 1 to 128 characters, each a letter A to Z or a to z, a digit, ., -, _, @ or /",
-            "version" => "A standard's version has 1 to 64 characters, none of them a control character or a character above U+FFFF",
-            "label" => "A scale's label has 1 to 64 characters, none of them a control character or a character above U+FFFF",
-            "paperUnits" => "paperUnits must be \"in\" or \"mm\"",
-            "sheetFiles" => "sheetFiles must be \"one-drawing\" or \"sheet-per-file\"",
-            "issueSize" => "issueSize must be \"full\" or \"half\"",
-            "color" => "A layer color must be a color index, an integer from 1 to 255",
-            "minTextHeight" | "height" => lint_size(n.as_f64() ?? 0.0),
-            _ => { problems.complete=false; return },
-        }
-        problems.add(path,message)
+    let problem = standard_value_problem(if owner == "scaleNames" { owner.clone() } else { field.clone() },n,kind,owner)
+    if !problem.is_empty() { standard_add(mut problems,path,problem) }
+}
+
+priv fn standard_twin(section: str, first: str) -> str {
+    let (owner,what) = match section {
+        "byDiscipline" => ("byDiscipline","discipline"),
+        "scaleNames" => ("scaleNames","scale"),
+        "zones" => ("The sheet format","zone"),
+        _ => ("The standard",sc_word(section)),
     }
+    let shown = std.json.encode(first)
+    if section == "layers" || section == "linetypes" {
+        return "$owner already has a $what of this name, as $shown. The leading CAD app takes the two names for one"
+    }
+    "$owner already has a $what of this id, as $shown. Ids are compared without regard to case"
+}
+
+// What an unknown field says further where the document names the schema of a later tsdraft.
+priv fn standard_update(document: std.json.DocNode) -> str {
+    let schema = cad_str(document,"\x24schema")
+    let end = "/standard.schema.json"
+    if schema.len() > 256 || !schema.ends_with(end) { return "" }
+    let head = schema[0..schema.len()-end.len()]
+    let at = std.text.rfind(head,"tsdraft@") ?? return ""
+    let version = head[at+8..head.len()].clone()
+    let cut = version.len()
+    for i in 0..version.len() { if version.byte(i) == '-' || version.byte(i) == '+' { cut = i; break } }
+    if cut < version.len() {
+        if version.len()-cut-1 < 1 || version.len()-cut-1 > 64 { return "" }
+        for i in cut+1..version.len() {
+            let b = version.byte(i)
+            if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != '.' && b != '-' { return "" }
+        }
+    }
+    let theirs = standard_version_parts(version[0..cut]) ?? return ""
+    let ours = standard_version_parts(TSDRAFT_VERSION) ?? return ""
+    for i in 0..3 {
+        if theirs[i] == ours[i] { continue }
+        return if theirs[i] > ours[i] { ". This standard was written for tsdraft $version: update tsdraft" } else { "" }
+    }
+    ""
+}
+
+priv fn standard_version_parts(text: str) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for part in text.split(".") {
+        if part.is_empty() || part.len() > 9 { return .None }
+        let n: u64 = 0
+        for i in 0..part.len() {
+            if !std.text.is_ascii_digit(part.byte(i)) { return .None }
+            n = n*10+(part.byte(i)-'0').to_u64()
+        }
+        out.push(n)
+    }
+    if out.len() == 3 { .Some(move out) } else { .None }
 }
