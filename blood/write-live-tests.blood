@@ -1,0 +1,226 @@
+// A write that another program gets in the way of, against the built command.
+// Each race is a real one: the check watches the folder and acts once the
+// first file is in place. A large old file keeps the write busy meanwhile.
+// command-live-tests.blood runs these.
+namespace tsdraft
+
+priv const WLV_SLOW: u64 = 33554432
+
+pub struct WriteLive { s: Sess, dir: str }
+
+pub fn WriteLive.path(w: WriteLive, name: str) -> str { "${w.dir}/$name" }
+
+pub fn WriteLive.put(w: WriteLive, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = w.path(name)
+    if (try std.path.parent(at)) is .Ok(up) { std.sys.Fs.make_dir_all(up)? }
+    // In place, as another program saves, so that the file keeps its identity.
+    std.sys.write_text(at,text)?
+}
+
+pub fn WriteLive.grow(w: WriteLive, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = Vec.with_capacity(WLV_SLOW)
+    for _ in 0..WLV_SLOW { bytes.push(17) }
+    std.sys.Fs.write(w.path(name),bytes)?
+}
+
+/// Every path of the folder with its kind, identity, mode, links and bytes.
+pub fn WriteLive.all(w: WriteLive) -> str needs { std.sys.Process } {
+    sess_sh("cd \"$$0\" && find . -printf '%P %y %i %m %n %l\\n' | sort && find . -type f -exec sha256sum {} + | sort -k 2",w.dir) ?? ""
+}
+
+/// An edit that gives the xref of a file a new path, as JSON.
+pub fn WriteLive.plan(w: WriteLive, name: str, file: str, sha: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.put(name,"{\"format\":0,\"file\":\"$file\",\"sha256\":\"$sha\",\"name\":\"Relocate\",\"statements\":[{\"kind\":\"xref\",\"name\":\"Base\",\"changes\":{\"path\":\"$path\"}}]}")?
+}
+
+priv fn wlv_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) ?? return .None
+    st.file_id()
+}
+
+/// Run the command, and change `target` once `seen` is another file than it was.
+pub fn WriteLive.raced(w: WriteLive, args: Vec<str>, seen: str, target: str) -> (str,bool,bool)
+    needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { std.sys.IoError } {
+    let before = wlv_id(w.path(seen))
+    let child = w.s.start(args)?
+    let acted = false
+    let until = std.sys.Clock.now()+60000000000
+    while std.sys.Clock.now() < until {
+        let now = wlv_id(w.path(seen))
+        if now.is_some() && now != before {
+            w.put(target,"changed by another program") catch { e => { child.abort(); fail e } }
+            acted = true
+            break
+        }
+        if (child.try_wait() catch { e => { child.abort(); fail e } }).is_some() { break }
+    }
+    let (text,ok) = sess_end(move child)?
+    (move text,ok,acted)
+}
+
+priv fn wlv_xref() -> DrawingBuilder {
+    let d = create_drawing()
+    d.xref("Base","old.dwg")
+    d
+}
+
+// Two files, one with an older .bak, and a picture of an earlier write.
+priv fn wlv_firm(w: WriteLive) -> (str,str) needs { std.sys.Fs,std.sys.Process } fails { DrawingError,std.sys.IoError } {
+    let dxf = cases_dxf(wlv_xref())?
+    let dwg = wlv_xref().into_model()?.to_dwg()?
+    w.put("plans/First.dxf",dxf)?
+    std.sys.Fs.make_dir_all(w.path("refs"))?
+    std.sys.Fs.write(w.path("refs/Second.dwg"),dwg)?
+    cases_mode(w.path("plans/First.dxf"),"640")
+    cases_mode(w.path("refs/Second.dwg"),"600")
+    w.plan("first.json","plans/First.dxf",cases_sha(dxf),"new.dwg")?
+    w.plan("second.json","refs/Second.dwg",cases_sha(dwg),"new.dwg")?
+    w.put("plans/First.bak","an older version")?
+    w.put("issue/old.png","an earlier picture")?
+    w.put("issue/.tsdraft-write.json","{\"copies\":{},\"pictures\":{\"old.png\":{\"sha256\":\"${cases_sha("an earlier picture")}\",\"sheet\":\"../plans/First.dxf\"}}}")?
+    (cases_sha(dxf),cases_sha(dwg))
+}
+
+priv fn wlv_place(w: WriteLive) -> Vec<str> { ["write",w.path("first.json"),w.path("second.json"),"--in-place","--out",w.path("issue")] }
+
+pub fn write_live_placed(w: WriteLive) -> str needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { DrawingError,std.sys.IoError } {
+    let (first,second) = wlv_firm(w)?
+    let ids = [wlv_id(w.path("plans/First.dxf")),wlv_id(w.path("refs/Second.dwg"))]
+    let (text,ok) = w.s.run(wlv_place(w))?
+    if !ok { return "It wasn't written: $text" }
+    for (at,bak,sha,id,mode) in [("plans/First.dxf","plans/First.bak",first,ids[0],416u16),("refs/Second.dwg","refs/Second.bak",second,ids[1],384u16)] {
+        if cases_sha(std.sys.Fs.read(w.path(bak))?) != sha || wlv_id(w.path(bak)) != id { return "$bak isn't the old file" }
+        if (std.sys.Fs.lstat(w.path(at))?.mode & 511u16) != mode { return "$at has another mode" }
+        if cases_sha(std.sys.Fs.read(w.path(at))?) == sha { return "$at wasn't changed" }
+    }
+    if std.sys.Fs.exists(w.path("issue/old.png"))? { return "The picture of the older issue is still there" }
+    if w.all().contains("lock") { return "It left its lock: ${w.all()}" }
+    ""
+}
+
+/// A write that is refused before it starts, for the reason given, changes nothing.
+pub fn write_live_refused(w: WriteLive, guard: str) -> str needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { DrawingError,std.sys.IoError } {
+    let _ = wlv_firm(w)?
+    let want = match guard {
+        "lock" => { w.put("refs/sEcOnD.DwL2","open")?; "sEcOnD.DwL2 beside " }
+        "mode" => { cases_mode(w.path("refs/Second.dwg"),"440"); "is read-only" }
+        _ => { w.put("owner.txt","the owner's")?; std.sys.Fs.symlink(w.path("owner.txt"),w.path("refs/Second.bak"))?; "is a link" }
+    }
+    let before = w.all()
+    let (text,ok) = w.s.run(wlv_place(w))?
+    if ok || !text.contains(want) { return "With $guard it says $text" }
+    if w.all() == before { "" } else { "With $guard it changed something: $before\n${w.all()}" }
+}
+
+/// Another program locks, saves or records something once the first original is a .bak.
+/// Everything goes back but what that program wrote.
+pub fn write_live_undone(w: WriteLive, target: str, slow: str, want: str) -> str
+    needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { DrawingError,std.sys.IoError } {
+    let _ = wlv_firm(w)?
+    if slow == "refs/Second.bak" { std.sys.Fs.rename(w.path("plans/First.bak"),w.path(slow))? }
+    w.grow(slow)?
+    let before = w.all()
+    let (text,ok,acted) = w.raced(wlv_place(w),slow,target)?
+    if !acted { return "It never got to $slow: $text" }
+    if ok || !text.contains(want) { return "After $target changed it says $text" }
+    if text.contains("recover") { return "It couldn't put everything back: $text" }
+    wlv_same(before,w.all(),target)
+}
+
+// The two listings, but for the lines of the path that changed.
+priv fn wlv_same(before: str, after: str, target: str) -> str {
+    let was: Set<str> = Set.new()
+    for line in before.split("\n") { let _ = was.insert(line.clone()) }
+    let now: Set<str> = Set.new()
+    for line in after.split("\n") {
+        let _ = now.insert(line.clone())
+        if !was.contains(line) && !line.contains(target) { return "It left $line" }
+    }
+    for line in before.split("\n") { if !now.contains(line) && !line.contains(target) { return "It lost $line" } }
+    ""
+}
+
+/// An update of issued copies, with a competing change to the source or to the record.
+pub fn write_live_update(w: WriteLive, target: str) -> str needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { DrawingError,std.sys.IoError } {
+    let dxf = cases_dxf(wlv_xref())?
+    let sha = cases_sha(dxf)
+    w.put("ref.dxf",dxf)?
+    w.put("sub/sheet.dxf",dxf)?
+    w.plan("one.json","ref.dxf",sha,"first.dwg")?
+    w.plan("two.json","ref.dxf",sha,"next.dwg")?
+    w.plan("sub/sheet.json","sheet.dxf",sha,"new.dwg")?
+    let job: Vec<str> = ["write-job","--project-dir",w.dir.clone(),"--out",w.path("issued")]
+    let first = job.clone()
+    for arg in ["--edit",w.path("ref.dxf"),w.path("one.json")] { first.push(arg.clone()) }
+    let (text,ok) = w.s.run(first)?
+    if !ok { return "The first issue failed: $text" }
+    w.grow("issued/previous.png")?
+    let picture = cases_sha(std.sys.Fs.read(w.path("issued/previous.png"))?)
+    let record = std.text.from_utf8_lossy(std.sys.Fs.read(w.path("issued/.tsdraft-write.json"))?)
+    let kept = "\"pictures\":{\"previous.png\":{\"sha256\":\"$picture\",\"sheet\":\"../ref.dxf\"}}"
+    let doc = read_document(record)?
+    w.put("issued/.tsdraft-write.json","{\"copies\":${standard_raw(cad_field(doc.root(),"copies"))},$kept}")?
+    for arg in ["--update","--edit",w.path("ref.dxf"),w.path("two.json"),"--edit",w.path("sub/sheet.dxf"),w.path("sub/sheet.json")] { job.push(arg.clone()) }
+    if target == "lock" {
+        w.put("issued/.tsdraft-update.lock/kept","a write in progress")?
+        let before = w.all()
+        let (told,done) = w.s.run(job)?
+        if done || !told.contains("already in progress") { return "It says $told" }
+        return if w.all() == before { "" } else { "It changed something" }
+    }
+    let before = w.all()
+    let (told,done,acted) = w.raced(job,"issued/ref.dxf",target)?
+    if !acted { return "It never replaced the copy: $told" }
+    if done || !told.contains("changed") { return "After $target changed it says $told" }
+    wlv_same(before,w.all(),target)
+}
+
+/// Four writes at once of one new folder: one makes it, and the others say it is there.
+pub fn write_live_contended(w: WriteLive) -> str needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { DrawingError,std.sys.IoError } {
+    let dxf = cases_dxf(wlv_xref())?
+    w.put("plans/ref.dxf",dxf)?
+    for i in 0..4 { w.plan("plans/p$i.json","ref.dxf",cases_sha(dxf),"new$i.dwg")? }
+    std.sys.Fs.make_dir_all("${w.dir}-said")?
+    let _ = sess_sh("""
+        cd "$$0"
+        for i in 0 1 2 3; do ../bin/tsdraft write-job --project-dir "$$0/plans" --out "$$0/race" --edit plans/ref.dxf plans/p$$i.json > "$$0-said/$$i" 2>&1 & done
+        wait
+        """,w.dir)
+    let made = 0u64
+    for i in 0..4 {
+        let text = sess_file("${w.dir}-said/$i")
+        if text.contains("\"written\":true") { made += 1 } else if !text.contains("already exists") { return "One says $text" }
+    }
+    if made != 1 { return "$made writes made the folder" }
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(w.dir)? { names.push(entry.name.clone()) }
+    names.sort()
+    if names == ["plans","race"] { "" } else { "It left ${std.text.join(names,", ")}" }
+}
+
+/// Every check by name, and what went wrong, or nothing.
+pub fn write_live(s: Sess) -> Vec<(str,str)> needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { DrawingError,std.sys.IoError } {
+    let out: Vec<(str,str)> = []
+    let names = ["a write in place keeps the old files as .bak and their modes","in place, a lock refuses the job","in place, a read-only file refuses the job",
+        "in place, a link at the .bak refuses the job","a lock that comes during a write in place undoes it","a source saved during a write in place undoes it",
+        "a record changed during a write in place undoes it","an update waits for no other write","a source saved during an update undoes it","a record changed during an update undoes it","of four writes of one new folder, one makes it"]
+    for i in 0..names.len() {
+        let w = WriteLive { s:s.clone(),dir:"${s.dir}/write$i" }
+        std.sys.Fs.make_dir_all(w.dir)?
+        let why = match i {
+            0 => write_live_placed(w)?
+            1 => write_live_refused(w,"lock")?
+            2 => write_live_refused(w,"mode")?
+            3 => write_live_refused(w,"link")?
+            4 => write_live_undone(w,"refs/sEcOnD.DwL2","plans/First.bak","sEcOnD.DwL2 beside ")?
+            5 => write_live_undone(w,"refs/Second.dwg","plans/First.bak","changed")?
+            6 => write_live_undone(w,"issue/.tsdraft-write.json","refs/Second.bak","changed")?
+            7 => write_live_update(w,"lock")?
+            8 => write_live_update(w,"ref.dxf")?
+            9 => write_live_update(w,"issued/.tsdraft-write.json")?
+            _ => write_live_contended(w)?
+        }
+        out.push((names[i].clone(),move why))
+    }
+    move out
+}

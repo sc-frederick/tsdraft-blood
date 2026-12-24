@@ -1,0 +1,215 @@
+// The cases of cli/test/write.test.ts, write-in-place.test.ts, write-sheets.test.ts
+// and xref-file.test.ts that no saved run in reference/runs repeats.
+namespace tsdraft
+
+/// The plan's file at this path, and an edit of it that moves its circle.
+priv fn cases_firm(c: Cases, name: str) -> CasePlan needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    let p = cases_plan()?
+    c.put(name,p.dxf)?
+    move p
+}
+
+priv fn cases_moved(c: Cases, edit: str, p: CasePlan, file: str, name: str = "rev-1", sha: str = "", more: str = "") needs { std.sys.Fs } fails { std.sys.IoError } {
+    // cases_move is a whole edit of plan.dxf named rev-1.
+    let text = cases_move(p).replace("file: \"plan.dxf\"","file: \"$file\"").replace("name: \"rev-1\"","name: \"$name\"$more")
+    c.put(edit,if sha.is_empty() { text } else { text.replace(p.sha,sha) })?
+}
+
+/// The DXF files, copies and locks of a folder.
+priv fn cases_held(c: Cases, folder: str = "") -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for name in c.names(folder)? { if !name.ends_with(".blood") && name != "home" && name != "out" { out.push(name.clone()) } }
+    move out
+}
+
+@timeout(secs: 150)
+test "write refuses an edit file that is not one, a second edit of a file, and a file it does not edit" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let p = cases_firm(c,"PLAN.dxf")?
+        c.put("PLAN.dgn",p.dxf)?
+        cases_moved(c,"a.blood",p,"PLAN.dxf","a")?
+        cases_moved(c,"b.blood",p,"PLAN.dxf","b")?
+        cases_moved(c,"c.blood",p,"PLAN.dgn","c")?
+        c.put("d.blood","pub fn drawing() -> DrawingBuilder { create_drawing() }\n")?
+        let both = c.run(["write",c.path("a.blood"),c.path("b.blood"),"--out",c.path("copies")])?
+        assert both.code != 0 && "${both.out}${both.err}".contains("Two edits name the same source")
+        let dgn = c.run(["write",c.path("c.blood"),"--out",c.path("copies")])?
+        assert dgn.code != 0 && "${dgn.out}${dgn.err}".contains(".dgn")
+        let drawing = c.run(["write",c.path("d.blood"),"--out",c.path("copies")])?
+        assert drawing.code != 0 && "${drawing.out}${drawing.err}".contains("edit")
+        assert !c.has("copies/PLAN.dxf") && !c.has("copies/PLAN.dgn") && c.text("PLAN.dxf")? == p.dxf
+    }
+}
+
+@timeout(secs: 150)
+test "--in-place refuses a source with a lock beside it, and a changed one, and writes nothing" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let p = cases_firm(c,"PLAN.dxf")?
+        let inode = std.sys.Fs.lstat(c.path("PLAN.dxf"))?.file_id()
+        c.put("plan.DWL2","")?
+        cases_moved(c,"rev-1.blood",p,"PLAN.dxf")?
+        let (code,locked) = c.write("rev-1.blood",["--in-place"])?
+        assert code == 2 && !locked.b("files.0.written") && locked.s("files.0.refusedBy") == "lock"
+        assert locked.s("files.0.reason").contains("plan.DWL2 beside ") && locked.s("files.0.reason").contains("says a CAD program has it open")
+        assert cases_held(c)? == ["PLAN.dxf","plan.DWL2"]
+        std.sys.Fs.remove(c.path("plan.DWL2"))?
+        cases_moved(c,"stale.blood",p,"PLAN.dxf","rev-1","0".repeat(64))?
+        let (failed,changed) = c.write("stale.blood",["--in-place"])?
+        assert failed == 2 && changed.s("files.0.refusedBy") == "sha256"
+        assert changed.s("files.0.reason").contains("changed after the edit was planned")
+        assert std.sys.Fs.lstat(c.path("PLAN.dxf"))?.file_id() == inode && c.text("PLAN.dxf")? == p.dxf
+        assert cases_held(c)? == ["PLAN.dxf"]
+    }
+}
+
+@timeout(secs: 150)
+test "--in-place writes every file of a job or none" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let p = cases_firm(c,"A.dxf")?
+        c.put("B.dxf",p.dxf)?
+        cases_moved(c,"a.blood",p,"A.dxf","a")?
+        // The edit of B names a sheet that is not there, and then a hash that is not the file's.
+        cases_moved(c,"b.blood",p,"B.dxf","b","",", sheets: [\"A-102.dxf\"]")?
+        cases_moved(c,"stale.blood",p,"B.dxf","s","0".repeat(64))?
+        for other in ["b.blood","stale.blood"] {
+            let ran = c.run(["write",c.path("a.blood"),c.path(other),"--in-place"])?
+            assert ran.code == 2
+            assert c.text("A.dxf")? == p.dxf && c.text("B.dxf")? == p.dxf && cases_held(c)? == ["A.dxf","B.dxf"]
+        }
+        cases_moved(c,"b.blood",p,"B.dxf","b")?
+        let both = c.run(["write",c.path("a.blood"),c.path("b.blood"),"--in-place"])?
+        assert both.code == 0
+        assert c.text("A.bak")? == p.dxf && c.text("B.bak")? == p.dxf && c.text("A.dxf")? != p.dxf && c.text("B.dxf")? != p.dxf
+    }
+}
+
+@timeout(secs: 150)
+test "--in-place refuses a path a rename would not write as the firm's file" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let p = cases_firm(c,"job/PLAN.dxf")?
+        let source = c.path("job/PLAN.dxf")
+        cases_moved(c,"one.blood",p,"job/PLAN.dxf","one")?
+        // A link to the file, which the rename would replace.
+        std.sys.Fs.symlink(source,c.path("LINKED.dxf"))?
+        cases_moved(c,"linked.blood",p,"LINKED.dxf")?
+        let (_,linked) = c.write("linked.blood",["--in-place"])?
+        assert linked.s("files.0.refusedBy") == "path" && linked.s("files.0.reason").contains("is a link")
+        // A second name of the same file.
+        std.sys.Fs.link_os(std.path.OsPath.from_str(source),std.path.OsPath.from_str(c.path("job/SAME.dxf")))?
+        cases_moved(c,"same.blood",p,"job/SAME.dxf")?
+        let (_,same) = c.write("same.blood",["--in-place"])?
+        assert same.s("files.0.reason").contains("one of 2 names of its file")
+        std.sys.Fs.remove(c.path("job/SAME.dxf"))?
+        // One file edited twice, through a link to its folder.
+        std.sys.Fs.symlink(c.path("job"),c.path("folder"))?
+        cases_moved(c,"two.blood",p,"folder/PLAN.dxf","two")?
+        let two = c.run(["write",c.path("one.blood"),c.path("two.blood"),"--in-place"])?
+        assert two.code != 0 && c.text("job/PLAN.dxf")? == p.dxf
+        // A .bak that is a folder, or a link to a file of the user's.
+        std.sys.Fs.make_dir_all(c.path("job/PLAN.bak"))?
+        let (_,folder) = c.write("one.blood",["--in-place"])?
+        assert folder.s("files.0.reason").contains("PLAN.bak is there and is no file")
+        let _ = sess_sh("rmdir \"$$0\"",c.path("job/PLAN.bak"))
+        c.put("elsewhere.txt","a file of the user's")?
+        std.sys.Fs.symlink(c.path("elsewhere.txt"),c.path("job/PLAN.bak"))?
+        let (_,bak) = c.write("one.blood",["--in-place"])?
+        assert bak.s("files.0.reason").contains("PLAN.bak is a link") && c.text("elsewhere.txt")? == "a file of the user's"
+        std.sys.Fs.remove(c.path("job/PLAN.bak"))?
+        cases_mode(source,"444")
+        let (_,locked) = c.write("one.blood",["--in-place"])?
+        assert locked.s("files.0.reason").contains("is read-only")
+        cases_mode(source,"640")
+        assert c.text("job/PLAN.dxf")? == p.dxf && c.names("job")? == ["PLAN.dxf"]
+        // Nothing in its way now. The new file has the old one's mode.
+        let (code,_) = c.write("one.blood",["--in-place"])?
+        assert code == 0 && c.text("job/PLAN.bak")? == p.dxf && (std.sys.Fs.lstat(source)?.mode & 511u16) == 416u16
+    }
+}
+
+@timeout(secs: 150)
+test "a sheet whose PDF cannot be written leaves no PNG of it and no copy" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let p = cases_firm(c,"plan.dxf")?
+        cases_moved(c,"rev-1.blood",p,"plan.dxf")?
+        std.sys.Fs.make_dir_all(c.path("out/plan.layout-Sheet.pdf"))?
+        let ran = c.run(["write",c.path("rev-1.blood")])?
+        assert ran.code == 2 && "${ran.out}${ran.err}".contains("plan.layout-Sheet.pdf")
+        assert !c.has("out/plan.layout-Sheet.png") && !c.has("out/plan.dxf")
+        // With the path free again the same write passes.
+        let _ = sess_sh("rmdir \"$$0\"",c.path("out/plan.layout-Sheet.pdf"))
+        let (code,_) = c.write("rev-1.blood")?
+        assert code == 0 && c.has("out/plan.layout-Sheet.png") && c.has("out/plan.dxf")
+    }
+}
+
+@timeout(secs: 150)
+test "an xref of a file to itself draws nothing, by a link or a hard link too" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let d = create_drawing(units: "ft")
+        d.text((0.0,0.0),"HOST",height: 1.0)
+        for (name,at) in [("SELF",20.0f64),("HOST",40.0f64),("HARD",60.0f64)] {
+            d.xref(name,"$name.dwg",attach: true)
+            d.insert(name,(at,0.0))
+        }
+        c.put("plan.dxf",cases_dxf(d)?.replace("SELF.dwg","self.dxf").replace("HOST.dwg","./plan.dxf").replace("HARD.dwg","hard.dxf"))?
+        std.sys.Fs.symlink(c.path("plan.dxf"),c.path("self.dxf"))?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(c.path("plan.dxf")),std.path.OsPath.from_str(c.path("hard.dxf")))?
+        let (_,state) = c.render("plan.dxf")?
+        assert state.b("ok") && c.text("plan.svg")?.split(">HOST<").len() == 2
+    }
+}
+
+@timeout(secs: 150)
+test "an edit with other parameters is told which to take, in render and in write" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let p = cases_firm(c,"plan.dxf")?
+        c.put("rev-1.blood",cases_edit(p.sha,"",", read: ReadDrawing, xrefs: ReadReferences, more: str"))?
+        for (word,out) in [("render","out"),("write","copy")] {
+            let ran = c.run([word.clone(),c.path("rev-1.blood"),"--out",c.path(out)])?
+            assert ran.code != 0 && "${ran.out}${ran.err}".contains("Expected pub fn edit(mut e: EditBuilder, read: ReadDrawing, xrefs: ReadReferences). The last two are optional")
+        }
+        assert !c.has("copy/plan.dxf")
+    }
+}
+
+@timeout(secs: 150)
+test "a copy stays when the record beside it can't be saved, and the reason says no later write replaces it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        c.put("plan.dxf","the source")?
+        c.put("made","the copy")?
+        // Another write's record, there since the copy's path was checked.
+        c.put("copy/.tsdraft-write.json","{\"copies\":{}}")?
+        let (to,source) = (c.path("copy/plan.dxf"),c.path("plan.dxf"))
+        let checked = RenderCopy { path:to.clone(),source:source.clone(),input:command_input(source)?,id:write_identity(source)? }
+        let why = try { owned_publish(to,std.sys.Fs.read(c.path("made"))?,checked,[])?; "" } catch {
+            DrawingError { message } => message
+            std.sys.IoError { path, .. } => path
+        }
+        assert why == "$to holds the copy, but the record beside it could not be saved, so no later write replaces it: another write changed it"
+        assert c.text("copy/plan.dxf")? == "the copy" && c.text("copy/.tsdraft-write.json")? == "{\"copies\":{}}"
+    }
+}
