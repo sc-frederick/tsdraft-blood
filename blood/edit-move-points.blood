@@ -1,0 +1,112 @@
+// A move or a copy's transform, or a stretch, on points: scaled, then turned
+// or mirrored about its pivot, then moved. src/edit/transform.ts is the
+// reference.
+namespace tsdraft
+
+@derive(Copy)
+priv struct LePoint { x:f64=0.0,y:f64=0.0 }
+
+priv fn le_pair_of(v:std.json.DocNode) -> LePoint fails { DrawingError } {
+    if !v.is_array() || v.len()!=2 { fail drawing_error("Expected a two-coordinate DWG point") }
+    let a=v.at(0) ?? fail drawing_error("Missing edit point")
+    let b=v.at(1) ?? fail drawing_error("Missing edit point")
+    let x=a.as_f64() ?? fail drawing_error("Invalid edit coordinate")
+    let y=b.as_f64() ?? fail drawing_error("Invalid edit coordinate")
+    if !x.is_finite() || !y.is_finite() || x.abs()>=1e100 || y.abs()>=1e100 { fail drawing_error("Invalid edit point") }
+    LePoint { x,y }
+}
+
+priv fn le_point_of(node:std.json.DocNode,key:str) -> LePoint fails { DrawingError } {
+    let v=node.get(key) ?? fail drawing_error("Missing point $key")
+    le_pair_of(v)?
+}
+
+priv fn le_number_of(n:std.json.DocNode,k:str,fallback:f64=0.0) -> f64 fails { DrawingError } {
+    let v=n.get(k) ?? return fallback
+    let x=v.as_f64() ?? fail drawing_error("Expected edit number $k")
+    if !x.is_finite() || x.abs()>=1e100 { fail drawing_error("Invalid edit number") }
+    x
+}
+
+priv struct LeMove {
+    about:LePoint=LePoint {}
+    by:LePoint=LePoint {}
+    scale:f64=1.0
+    turn:f64=0.0
+    cosine:f64=1.0
+    sine:f64=0.0
+    mirror:bool=false
+    stretch:bool=false
+    a:LePoint=LePoint {}
+    b:LePoint=LePoint {}
+}
+
+priv fn le_move(s:std.json.DocNode,kind:str) -> LeMove fails { DrawingError } {
+    let t=LeMove {}
+    if kind=="stretch" {
+        let w=s.get("window") ?? fail drawing_error("Missing DWG stretch window")
+        t.stretch=true
+        t.by=le_point_of(s,"by")?
+        t.a=le_pair_of(w.at(0) ?? fail drawing_error("Missing stretch corner"))?
+        t.b=le_pair_of(w.at(1) ?? fail drawing_error("Missing stretch corner"))?
+        return t
+    }
+    if kind!="move" && kind!="copy" { fail drawing_error("Unsupported DWG operation $kind") }
+    let tr=s.get("transform") ?? fail drawing_error("Missing DWG transform")
+    if tr.get("by").is_some() { t.by=le_point_of(tr,"by")? }
+    if tr.get("about").is_some() { t.about=le_point_of(tr,"about")? }
+    t.turn=le_number_of(tr,"rotate")?%360.0
+    t.scale=le_number_of(tr,"scale",1.0)?
+    if t.scale<=0.0 { fail drawing_error("Invalid DWG scale") }
+    if tr.get("mirror") is .Some(line) {
+        t.mirror=true
+        t.about=le_pair_of(line.at(0) ?? fail drawing_error("Missing mirror axis"))?
+        let b=le_pair_of(line.at(1) ?? fail drawing_error("Missing mirror axis"))?
+        let dx=b.x-t.about.x
+        let dy=b.y-t.about.y
+        let most=if dx.abs()>dy.abs() { dx.abs() } else { dy.abs() }
+        if most==0.0 || t.turn!=0.0 || t.scale!=1.0 { fail drawing_error("Invalid DWG mirror") }
+        dx/=most
+        dy/=most
+        let length=dx*dx+dy*dy
+        t.cosine=(dx*dx-dy*dy)/length
+        t.sine=if dx==0.0 || dy==0.0 { 0.0 } else { 2.0*dx*dy/length }
+        t.turn=dw_degrees(js_atan2(t.sine,t.cosine))
+        if t.turn<0.0 { t.turn+=360.0 }
+    } else if t.turn==90.0 || t.turn== -270.0 { t.cosine=0.0; t.sine=1.0 }
+    else if t.turn.abs()==180.0 { t.cosine= -1.0 }
+    else if t.turn==270.0 || t.turn== -90.0 { t.cosine=0.0; t.sine= -1.0 }
+    else if t.turn!=0.0 {
+        let a=t.turn*std.f64.PI/180.0
+        t.cosine=js_cos(a)
+        t.sine=js_sin(a)
+    }
+    t
+}
+
+priv fn le_between(x:f64,a:f64,b:f64) -> bool { (a<=x && x<=b) || (b<=x && x<=a) }
+
+priv fn le_moved(t:LeMove,x:f64,y:f64,vector:bool=false,unit:bool=false) -> LePoint fails { DrawingError } {
+    let p=LePoint { x,y }
+    if t.stretch && !(le_between(x,t.a.x,t.b.x) && le_between(y,t.a.y,t.b.y)) { return p }
+    let a=if vector { LePoint {} } else { t.about }
+    if !vector && t.scale!=1.0 {
+        p.x=a.x+(p.x-a.x)*t.scale
+        p.y=a.y+(p.y-a.y)*t.scale
+    }
+    if t.mirror || t.turn!=0.0 {
+        let dx=p.x-a.x
+        let dy=p.y-a.y
+        if t.mirror {
+            p.x=a.x+(dx*t.cosine+dy*t.sine)
+            p.y=a.y+(dx*t.sine-dy*t.cosine)
+        } else {
+            p.x=a.x+(dx*t.cosine-dy*t.sine)
+            p.y=a.y+(dx*t.sine+dy*t.cosine)
+        }
+    }
+    if vector && !unit { p.x*=t.scale; p.y*=t.scale }
+    if !vector && (t.by.x!=0.0 || t.by.y!=0.0) { p.x+=t.by.x; p.y+=t.by.y }
+    if !p.x.is_finite() || !p.y.is_finite() { fail drawing_error("DWG transform overflow") }
+    p
+}

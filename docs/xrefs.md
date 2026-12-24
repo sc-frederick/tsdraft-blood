@@ -205,8 +205,8 @@ establish a cycle across files.
 ## The preview
 
 Write `xrefs()` beside `drawing()` to give the drawings that the pictures show, as in the sheet
-above. Without it, `tsdraft render --xref BASE=base.dwg` takes one from a file, and
-`--project-xrefs` finds them all from their paths.
+above. For a DXF, a DWG or an edit file, a render finds them from their paths, and
+`tsdraft render --xref BASE=base.dwg` takes one from another place.
 
 Each insert produces a `<g data-entity data-layer data-block data-xref>` group with the path in
 `data-xref`. The group places the supplied model space at the insert using the layer rules above.

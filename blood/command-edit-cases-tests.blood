@@ -1,0 +1,103 @@
+// The cases of cli/test/edit.test.ts: what a render and a write of an edit file do.
+namespace tsdraft
+
+@timeout(secs: 150)
+test "render draws an edit file's source after the edit, and a picture of what it changes" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let p = cases_plan()?
+        c.put("plan.dxf",p.dxf)?
+        c.put("rev-1.blood",cases_edit(p.sha,"""
+                e.erase(["${p.tag}"])?
+                e.translate(["${p.circle}"], xy(20.0, 0.0))?
+                e.change("${p.wall}", EntityChange { color: .Some(.Index(5)) })?
+                let more = e.model()?
+                more.drawing.on("A-ANNO") { d => d.line((0.0, 0.0), (5.0, 5.0)) }
+                e.append(more)?
+            """))?
+        let got = c.render("rev-1.blood",["--changes"])?
+        assert cases_fine(got)
+        let state = got.1
+        let edited = c.text("rev-1.svg")?
+        assert !edited.contains("data-id=\"${p.tag}\"")
+        assert edited.contains("<circle cx=\"70\" cy=\"30\"")
+        assert state.s("outputs.changes.svg") == c.path("rev-1.changes.svg")
+        assert state.s("outputs.changes.png") == c.path("rev-1.changes.png")
+        let marked = c.text("rev-1.changes.svg")?
+        for mark in ["erased","moved-from","moved","added"] { assert marked.contains("data-change=\"$mark\"") }
+        assert state.all("outputs.changes.layouts").len() == 1 && state.s("outputs.changes.layouts.0.name") == "Sheet"
+        assert c.text("rev-1.layout-Sheet.changes.svg")?.contains("data-change=\"moved\"")
+        assert state.s("edit.source") == c.path("plan.dxf") && state.b("edit.applied")
+        // The wall counts as moved: it is drawn again, as the circle is.
+        assert state.n("edit.erased") == 1.0 && state.n("edit.moved") == 2.0
+        let said = state.all("edit.statements")
+        for (i,kind,handle) in [(0u64,"erase",p.tag.clone()),(1,"move",p.circle.clone()),(2,"change",p.wall.clone())] {
+            assert said[i].s("kind") == kind && said[i].s("handles.0") == handle
+            assert said[i].s("call.file") == c.path("rev-1.blood") && said[i].n("call.line") == (i+3).to_f64()
+        }
+        // The move's box holds the circle where it was and where it goes.
+        assert said[1].raw("box") == "{\"min\":[45,25],\"max\":[75,35]}"
+        assert said[1].s("layouts.0.name") == "Sheet"
+        assert said[2].raw("box") == "{\"min\":[0,0],\"max\":[100,60]}"
+    }
+}
+
+@timeout(secs: 150)
+test "edit.moved counts a text whose value changes, which moves nothing" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let p = cases_plan()?
+        c.put("plan.dxf",p.dxf)?
+        c.put("text.blood",cases_edit(p.sha,"    e.change(\"${p.tag}\", EntityChange { text: .Some(.Value(\"NOTE\")) })?"))?
+        let got = c.render("text.blood",["--changes"])?
+        assert cases_fine(got)
+        assert got.1.n("edit.erased") == 0.0 && got.1.n("edit.moved") == 1.0
+        assert c.text("text.changes.svg")?.contains("data-change=\"moved\"")
+    }
+}
+
+@timeout(secs: 150)
+test "an edit planned on other bytes is an error, and the pictures draw the file as it is" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let p = cases_plan()?
+        c.put("plan.dxf",p.dxf)?
+        c.put("stale.blood",cases_edit("0".repeat(64),"    e.erase([\"${p.tag}\"])?"))?
+        let (code,state) = c.render("stale.blood")?
+        assert code == 2 && state.b("ok")
+        assert !state.b("edit.applied") && state.n("edit.erased") == 0.0 && state.n("edit.moved") == 0.0
+        assert state.s("diagnostics.0.rule") == "edit-hash"
+        assert state.s("diagnostics.0.message").contains("draw it as it is, without the edit")
+        assert c.text("stale.svg")?.contains("data-id=\"${p.tag}\"")
+    }
+}
+
+@timeout(secs: 150)
+test "lintEdit's errors come with their calls, and write refuses the edit, naming them" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let p = cases_plan()?
+        c.put("plan.dxf",p.dxf)?
+        c.put("missing.blood",cases_edit(p.sha,"    e.erase([\"${p.tag}\"])?\n    e.erase([\"FFFFF\"])?"))?
+        let (code,state) = c.render("missing.blood")?
+        assert code == 2
+        let missing = cases_rules(state,"edit-missing")?
+        assert missing.len() == 1 && missing[0].s("severity") == "error" && missing[0].n("statement") == 1.0
+        assert missing[0].s("handle") == "FFFFF" && missing[0].n("call.line") == 4.0
+        // The statement that applies is drawn.
+        assert state.n("edit.erased") == 1.0
+        let (wrote,job) = c.write("missing.blood",["--out",c.path("out")])?
+        assert wrote == 2 && !job.b("files.0.written")
+        assert job.s("files.0.reason").starts_with("lintEdit gives an error for the edit, the first edit-missing")
+        let said = job.all("files.0.diagnostics")
+        assert said.len() == 1 && said[0].s("rule") == "edit-missing" && said[0].n("call.line") == 4.0
+    }
+}

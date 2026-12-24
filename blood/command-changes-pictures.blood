@@ -42,8 +42,10 @@ priv fn change_fit(b: CliFrameBox, wide: f64, tall: f64) -> (u64,u64) {
     (std.num.max(1.0f64,(b.w*scale+0.5).floor()).to_u64(),std.num.max(1.0f64,(b.h*scale+0.5).floor()).to_u64())
 }
 
-// Cells of the page that differ, joined where they touch or nearly do.
-priv fn change_areas(a: ChangeRaster, b: ChangeRaster) -> Vec<ChangeCells> {
+priv struct ChangeHits { across: u64, down: u64, hit: Vec<bool> }
+
+// The cells of the page that differ.
+priv fn change_hits(a: ChangeRaster, b: ChangeRaster) -> ChangeHits {
     let across = (a.w+CHANGE_CELL-1)/CHANGE_CELL
     let down = (a.h+CHANGE_CELL-1)/CHANGE_CELL
     let hit: Vec<bool> = Vec.filled(across*down,false)
@@ -58,13 +60,44 @@ priv fn change_areas(a: ChangeRaster, b: ChangeRaster) -> Vec<ChangeCells> {
             if p[i] != q[i] || p[i+1] != q[i+1] || p[i+2] != q[i+2] { hit[(y/CHANGE_CELL)*across+x/CHANGE_CELL] = true }
         }
     }
+    ChangeHits { across,down,hit:move hit }
+}
+
+// Those cells joined where they touch or nearly do.
+priv fn change_areas(a: ChangeRaster, b: ChangeRaster) -> Vec<ChangeCells> {
+    let cells = change_hits(a,b)
     let areas: Vec<ChangeCells> = []
-    for y in 0..down {
-        for x in 0..across { if hit[y*across+x] { areas.push(ChangeCells { low_x:x,low_y:y,high_x:x+1,high_y:y+1 }) } }
+    for y in 0..cells.down {
+        for x in 0..cells.across { if cells.hit[y*cells.across+x] { areas.push(ChangeCells { low_x:x,low_y:y,high_x:x+1,high_y:y+1 }) } }
         // Joining as rows come keeps the list short.
         change_join(mut areas,3)
     }
     move areas
+}
+
+// Those cells by the pieces they make, so that what is inside a long outline is a piece of its own.
+priv fn change_pieces(a: ChangeRaster, b: ChangeRaster) -> Vec<ChangeCells> {
+    let cells = change_hits(a,b)
+    let out: Vec<ChangeCells> = []
+    for start in 0..cells.hit.len() {
+        if !cells.hit[start] { continue }
+        cells.hit[start] = false
+        let open: Vec<u64> = [start]
+        let piece = ChangeCells { low_x:cells.across,low_y:cells.down,high_x:0,high_y:0 }
+        while (try open.pop()) is .Ok(i) {
+            let x = i%cells.across
+            let y = i/cells.across
+            piece = change_both(piece,ChangeCells { low_x:x,low_y:y,high_x:x+1,high_y:y+1 })
+            for v in y.saturating_sub(1)..std.num.min(y+2,cells.down) {
+                for u in x.saturating_sub(1)..std.num.min(x+2,cells.across) {
+                    let k = v*cells.across+u
+                    if cells.hit[k] { cells.hit[k] = false; open.push(k) }
+                }
+            }
+        }
+        out.push(move piece)
+    }
+    move out
 }
 
 priv fn change_near(a: ChangeCells, b: ChangeCells, gap: u64) -> bool {
@@ -113,6 +146,65 @@ priv fn change_paste(mut to: Vec<u8>, width: u64, part: ChangeRaster, x: u64, y:
         let at = ((y+row)*width+x)*4
         for i in 0..part.w*4 { to[at+i] = part.pixels[from+i] }
     }
+}
+
+priv const CHANGE_FRAMES: u64 = 12
+priv const CHANGE_HEAD: u64 = 18
+
+// The pixels of an area that differ, and nothing around them.
+priv fn change_tight(a: ChangeRaster, b: ChangeRaster, area: ChangeCells) -> ChangeCells {
+    let p = a.pixels.view_of()
+    let q = b.pixels.view_of()
+    let out = ChangeCells { low_x:a.w,low_y:a.h,high_x:0,high_y:0 }
+    for y in area.low_y*CHANGE_CELL..std.num.min(area.high_y*CHANGE_CELL,a.h) {
+        for x in area.low_x*CHANGE_CELL..std.num.min(area.high_x*CHANGE_CELL,a.w) {
+            let i = (y*a.w+x)*4
+            if p[i] == q[i] && p[i+1] == q[i+1] && p[i+2] == q[i+2] { continue }
+            out.low_x = std.num.min(out.low_x,x)
+            out.low_y = std.num.min(out.low_y,y)
+            out.high_x = std.num.max(out.high_x,x+1)
+            out.high_y = std.num.max(out.high_y,y+1)
+        }
+    }
+    move out
+}
+
+// Frame what differs, the same places in both. A frame around all that is shown says nothing.
+priv fn change_mark(mut a: ChangeRaster, mut b: ChangeRaster) {
+    let areas = change_pieces(a,b)
+    let gap = 1u64
+    while areas.len() > CHANGE_FRAMES { change_join(mut areas,gap); gap = gap*2 }
+    let frames: Vec<ChangeCells> = []
+    for area in areas { frames.push(change_tight(a,b,area)) }
+    for f in frames {
+        if (f.high_x-f.low_x)*10 > a.w*9 && (f.high_y-f.low_y)*10 > a.h*9 { continue }
+        change_frame(mut a,f)
+        change_frame(mut b,f)
+    }
+}
+
+priv fn change_frame(mut to: ChangeRaster, f: ChangeCells) {
+    let left = f.low_x.saturating_sub(7)
+    let top = f.low_y.saturating_sub(7)
+    let right = std.num.min(f.high_x+7,to.w)
+    let bottom = std.num.min(f.high_y+7,to.h)
+    for y in top..bottom {
+        for x in left..right {
+            if x >= left+2 && x+2 < right && y >= top+2 && y+2 < bottom { continue }
+            let i = (y*to.w+x)*4
+            to.pixels[i] = 255
+            to.pixels[i+1] = 106
+            to.pixels[i+2] = 0
+        }
+    }
+}
+
+// The line over a half that says which one it is.
+priv fn change_head(text: str, w: u64) -> ChangeRaster fails { DrawingError } {
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $w $CHANGE_HEAD\"><rect x=\"0\" y=\"0\" width=\"$w\" height=\"$CHANGE_HEAD\" fill=\"#444444\"/><text x=\"6\" y=\"13\" font-family=\"JetBrains Mono\" font-size=\"12\" fill=\"#ffffff\">$text</text></svg>"
+    let letters = cr_text(CliProjectFonts {},svg)?
+    let pixels = px_render(svg,w,CHANGE_HEAD,1.0,move letters) ?? fail drawing_error("Cannot draw a heading")
+    ChangeRaster { w,h:CHANGE_HEAD,pixels:move pixels }
 }
 
 // How much of a model to show around a change: enough to read its text, at the
@@ -207,7 +299,7 @@ priv fn change_picture(old: str, new: str, fonts: CliProjectFonts, reach: Vec<Ge
     for box in boxes {
         let (bw,bh) = change_fit(box,CHANGE_WIDE,std.num.max(tall,320.0))
         width = std.num.max(width,2*bw+CHANGE_LINE)
-        height += bh+(if height == 0 { 0 } else { CHANGE_LINE })
+        height += CHANGE_HEAD+bh+(if height == 0 { 0 } else { CHANGE_LINE })
     }
     let pixels: Vec<u8> = Vec.filled(width*height*4,255)
     // Whatever no picture covers, and the line between the two, is grey.
@@ -215,8 +307,14 @@ priv fn change_picture(old: str, new: str, fonts: CliProjectFonts, reach: Vec<Ge
     let top = 0u64
     for box in boxes {
         let (bw,bh) = change_fit(box,CHANGE_WIDE,std.num.max(tall,320.0))
-        change_paste(mut pixels,width,change_raster(old,box,bw,bh,fonts)?,0,top)
-        change_paste(mut pixels,width,change_raster(new,box,bw,bh,fonts)?,bw+CHANGE_LINE,top)
+        let before = change_raster(old,box,bw,bh,fonts)?
+        let after = change_raster(new,box,bw,bh,fonts)?
+        change_mark(mut before,mut after)
+        change_paste(mut pixels,width,change_head("before",bw)?,0,top)
+        change_paste(mut pixels,width,change_head("after",bw)?,bw+CHANGE_LINE,top)
+        top += CHANGE_HEAD
+        change_paste(mut pixels,width,before,0,top)
+        change_paste(mut pixels,width,after,bw+CHANGE_LINE,top)
         top += bh+CHANGE_LINE
     }
     let png = image.png_encode(image.Image { w:width.to_u32(),h:height.to_u32(),pixels:move pixels }) ?? fail drawing_error("Cannot write the PNG")
