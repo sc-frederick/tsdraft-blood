@@ -25,7 +25,7 @@ pub fn drawing() -> DrawingBuilder fails { DrawingError } {
 [BUILDER-STYLE.md](BUILDER-STYLE.md) says how the drawing calls are written.
 
 ```sh
-tsdraft render plate.blood          # pictures and a JSON report in out/
+tsdraft render plate.blood          # pictures in out/, and what changed since the last render
 tsdraft render plate.blood --pdf --dxf plate.dxf --dwg plate.dwg
 tsdraft dev plate.blood             # live preview in a browser
 ```
@@ -54,7 +54,7 @@ drawing, a CAD file or an MCP request never runs anything.
 - `tsdraft render house/` draws the one file in `house/` that has `drawing()`,
   with every other file in the folder. Files with a `drawing()` or `edit()` of
   their own, tests, hidden files and `out/` are left out.
-- Text the drawing prints with `dbg(...)` goes in the report's `log`.
+- Text the drawing prints with `dbg(...)` comes at the end of the answer, and in `log` with `--json`.
 
 A file can also export these, each beside `drawing()`:
 
@@ -90,7 +90,7 @@ reads of the file's xrefs. `EditSource` also takes `units`, `ratio`, `sheets`,
 
 ## Errors
 
-The report's `error` has `name`, `message`, `file`, `line` and `column`.
+With `--json` the report's `error` has `name`, `message`, `file`, `line` and `column`.
 
 | `name` | Meaning |
 | --- | --- |

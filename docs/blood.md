@@ -39,7 +39,7 @@ pub fn drawing() -> DrawingBuilder fails { DrawingError } {
 
 - **The file** has `pub fn drawing()`, which returns `d` on its last line. It needs no imports, and no `namespace`.
 - **Numbers.** Lengths, angles and scales are `f64` and need a decimal point: `12.0`. Colors and counts are whole: `3`. `i.to_f64()`
-  turns a count into a length. Use `x.sqrt()`, `x.abs()`, `std.num.max(a, b)`, `std.f64.PI`, and `sin`, `cos`, `tan`, `atan2` and `hypot` in radians.
+  turns a count into a length. In text `12.0` reads "12.0": `std.text.fmt_f64_fixed(x, 0)` gives "12". Use `x.sqrt()`, `x.abs()`, `std.num.max(a, b)`, `std.f64.PI`, and `sin`, `cos`, `tan`, `atan2` and `hypot` in radians.
 - **Points** are `(x, y)`, with parts `p.0` and `p.1`. `ORIGIN` is `(0.0, 0.0)`.
 - **Options** follow the arguments as `name: value`, in any order, in snake case. There are no `{ }` or `.Some()` around them.
 - **Variables** are `let x = 1.0`, and can change: `x += 1.0`. A `const` at the top of the file needs its type.

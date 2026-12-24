@@ -1,0 +1,158 @@
+// The last render of a drawing that was answered, kept in the user's cache.
+// The next one compares with it, and takes the PNGs that would come out the
+// same. A lost or broken record only means there is nothing to compare with.
+namespace tsdraft
+
+priv const LAST_FORMAT: str = "tsdraft.last-render.1"
+priv const LAST_KEEP: u64 = 128
+priv const LAST_LIMIT: u64 = 268435456
+
+priv struct LastPicture {
+    /// A sheet's name, and nothing for the model.
+    name: str
+    stem: str
+    svg: str
+    /// What decides every pixel of its PNG, and a hash of the file it gave.
+    key: str = ""
+    png: str = ""
+    /// What the report says about the PNG.
+    fields: str = ""
+}
+
+priv struct RenderLast {
+    /// When it was answered, in milliseconds.
+    at: u64 = 0
+    doc: str = "{}"
+    problems: str = "[]"
+    pictures: Vec<LastPicture> = []
+}
+
+/// What a render in progress keeps for the next, and has from the last.
+priv struct RenderTrack {
+    on: bool = false
+    last: Option<RenderLast> = .None
+    /// The PNG just drawn, until its picture's name is known.
+    drawn: Option<(str,str,str)> = .None
+    pictures: Vec<LastPicture> = []
+    /// The drawing before anything was left out of its pictures.
+    whole: str = ""
+    problems: str = "[]"
+    mark: str = ""
+    changed: Option<Changed> = .None
+}
+
+priv fn last_hash(parts: [str]) -> str {
+    let hash = std.hash.Blake3.new()
+    for part in parts { hash.update("${part.len()}:"); hash.update(part) }
+    let digest = hash.finish()
+    std.enc.hex_str_in(digest[0..16],.Lower)
+}
+
+priv fn last_digest(bytes: [u8]) -> str {
+    let hash = std.hash.Blake3.new()
+    hash.update(bytes)
+    let digest = hash.finish()
+    std.enc.hex_str_in(digest[0..16],.Lower)
+}
+
+// One record for each way to look at a drawing whose pictures would differ.
+priv fn last_path(req: RenderRequest) -> str needs { std.sys.Env, std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    let folder = blood_own("last-1")?
+    let edit = if req.edit.is_empty() { "" } else { std.sys.Fs.resolve(req.edit)? }
+    std.path.join(folder,last_hash([LAST_FORMAT,std.sys.Fs.resolve(req.file)?,req.with.clone(),edit,"${req.draw_no_plot}"]))
+}
+
+priv fn last_read(path: str) -> Option<RenderLast> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path,LAST_LIMIT) ?? return .None
+    let text = std.text.from_utf8_slice(bytes) ?? return .None
+    let at = text.find("\n") ?? return .None
+    let head = std.json.Doc.parse(text[0..at]) ?? return .None
+    let root = head.root()
+    if cad_str(root,"format") != LAST_FORMAT { return .None }
+    at += 1
+    let last = RenderLast { at:cad_field(root,"at").as_u64() ?? return .None }
+    last.doc = last_part(text,mut at,cad_field(root,"doc")) ?? return .None
+    last.problems = last_part(text,mut at,cad_field(root,"problems")) ?? return .None
+    let list = cad_field(root,"pictures")
+    let it = list.elems()
+    while it.next(list) is .Some(n) {
+        let svg = last_part(text,mut at,cad_field(n,"svg")) ?? return .None
+        last.pictures.push(LastPicture { name:cad_str(n,"name"),stem:cad_str(n,"stem"),svg:move svg,key:cad_str(n,"key"),png:cad_str(n,"png"),fields:cad_str(n,"fields") })
+    }
+    if at != text.len() { return .None }
+    .Some(move last)
+}
+
+priv fn last_part(text: str, mut at: u64, size: std.json.DocNode) -> Option<str> {
+    let end = at+(size.as_u64() ?? return .None)
+    if end > text.len() || !text.is_char_boundary(end) { return .None }
+    let out = text[at..end].clone()
+    at = end
+    .Some(move out)
+}
+
+priv fn last_write(path: str, last: RenderLast) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let head = DxJson {}
+    head.text("format",LAST_FORMAT)
+    head.put("at","${last.at}")
+    head.put("doc","${last.doc.len()}")
+    head.put("problems","${last.problems.len()}")
+    let rows: Vec<str> = []
+    for p in last.pictures {
+        let row = DxJson {}
+        for (key,value) in [("name",p.name.clone()),("stem",p.stem.clone()),("key",p.key.clone()),("png",p.png.clone()),("fields",p.fields.clone())] { row.text(key,value) }
+        row.put("svg","${p.svg.len()}")
+        rows.push(row.json())
+    }
+    head.array("pictures",rows)
+    let out = head.json()
+    out.push("\n")
+    out.push(last.doc)
+    out.push(last.problems)
+    for p in last.pictures { out.push(p.svg) }
+    let folder = std.path.parent(path) ?? "."
+    std.sys.Fs.write_atomic(path,out)?
+    last_prune(folder)
+}
+
+priv fn last_prune(folder: str) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder) ?? return
+    if entries.len() <= LAST_KEEP { return }
+    let aged: Vec<(i64,str)> = []
+    for item in entries {
+        let path = std.path.join(folder,item.name)
+        let info = std.sys.Fs.lstat(path) ?? continue
+        aged.push((info.modified.ns,move path))
+    }
+    aged.sort_by() { a,b => a.0.cmp(b.0) }
+    for i in 0..aged.len()-std.num.min(aged.len(),LAST_KEEP) { let _ = try std.sys.Fs.remove(aged[i].1) }
+}
+
+/// Everything that decides a PNG: the picture, its size, its fonts and the code that draws it.
+priv fn last_key(track: RenderTrack, svg: str, width: f64, measure: bool, fonts: CliProjectFonts) -> str {
+    let parts: Vec<str> = [track.mark.clone(),"$width/$measure",svg.clone()]
+    for face in fonts.faces {
+        parts.push("${face.key}/${face.family}/${face.face}/${face.bold}/${face.cap}")
+        parts.push(last_digest(face.bytes.view_of()))
+    }
+    last_hash(parts)
+}
+
+/// The PNG of the last render, if this one would be the same and the file still is.
+priv fn last_png(track: RenderTrack, path: str, stem: str, key: str) -> Option<(std.bytes.Bytes,str)> needs { std.sys.Fs } {
+    let .Some(last) = track.last else { return .None }
+    for p in last.pictures {
+        if p.key != key || p.stem != stem || p.png.is_empty() { continue }
+        let bytes = std.sys.Fs.read_regular_bounded(path,LAST_LIMIT) ?? return .None
+        if last_digest(bytes) != p.png { return .None }
+        return .Some((move bytes,p.fields.clone()))
+    }
+    .None
+}
+
+priv fn last_picture(mut track: RenderTrack, name: str, stem: str, svg: str) {
+    if !track.on { return }
+    let (key,png,fields) = track.drawn ?? ("","","")
+    track.drawn = .None
+    track.pictures.push(LastPicture { name:name.clone(),stem:stem.clone(),svg:svg.clone(),key,png,fields })
+}

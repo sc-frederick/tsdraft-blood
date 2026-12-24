@@ -61,7 +61,7 @@ async function make(file, refs = [], sheets = false, size = 1) {
 function run(file, args = automatic, refused = false) {
   const target = join(cwd, "render-" + ++runs);
 
-  const result = spawnSync(binary, ["render", path(file), ...args, "--out", target], {
+  const result = spawnSync(binary, ["render", "--json", path(file), ...args, "--out", target], {
     cwd,
     env: { PATH: "" },
     encoding: "utf8",
