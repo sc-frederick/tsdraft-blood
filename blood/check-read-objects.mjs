@@ -23,6 +23,9 @@ import { withFields, mtextHandles } from "../test/fields-dxf.ts";
 import { partDrawing, PART_AREA } from "../test/part-drawing.ts";
 import { frameData, frameFile } from "../test/ole-drawing.ts";
 import { withArrays } from "./check-import-dwg-fields.mjs";
+import { readDWGBytes } from "../src/read/dwg/reader.ts";
+import { objectReader } from "./object-read.mjs";
+import { containerReader } from "./read-container.mjs";
 import { readObject } from "./read-objects.mjs";
 import { checkIterableReads } from "./check-iterable-reads.mjs";
 
@@ -178,10 +181,16 @@ async function marks(compare) {
 
 export async function checkReadObjects(call, examples = false) {
   await checkIterableReads(call, identities);
+  const reader = objectReader(call);
+  const container = containerReader(call);
 
   async function compare(label, input, options, dwg = false) {
     const expected = await (dwg ? readDWG : readDXF)(input, options);
-    const actual = readObject(call, input, options, dwg);
+
+    const actual = dwg
+      ? readDWGBytes(input, options, undefined, undefined, reader, container).read
+      : readObject(call, input, options);
+
     assert.ok(actual, label + " must come from Blood");
     assert.deepStrictEqual(actual, expected, label);
     identities(expected, actual, label);
@@ -358,35 +367,11 @@ export async function checkReadObjects(call, examples = false) {
 
   const never = () => assert.fail("must defer before calling Blood");
 
-  const accessor = {
-    get geometry() {
-      return assert.fail("read options accessor");
-    },
-  };
-
-  const plan = Buffer.from(toDWG(drawing));
-  assert.equal(readObject(never, plan, accessor, true), undefined);
   await compare("options from a getter", text, {
     get geometry() {
       return true;
     },
   });
-  assert.equal(
-    readObject(
-      never,
-      plan,
-      {
-        geometry: true,
-        only: {
-          get layouts() {
-            return assert.fail("read nested accessor");
-          },
-        },
-      },
-      true,
-    ),
-    undefined,
-  );
   assert.equal(
     readObject(never, {
       get [Symbol.asyncIterator]() {
@@ -395,7 +380,6 @@ export async function checkReadObjects(call, examples = false) {
     }),
     undefined,
   );
-  assert.equal(readObject(never, text, {}, true), undefined);
 
   for (const [input, options] of [
     [text, { geometry: true, only: { layouts: ["missing"] } }],
@@ -409,7 +393,6 @@ export async function checkReadObjects(call, examples = false) {
     });
   }
 
-  assert.equal(readObject(call, Buffer.from(text), {}, true), undefined);
   assert.equal(
     readObject(() => undefined, text, {}),
     undefined,

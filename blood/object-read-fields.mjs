@@ -363,6 +363,7 @@ const firstBatch = 8;
 const mostBatch = 128;
 const batchBytes = 8192;
 // How many records to look through for a batch's.
+
 const reach = 1024;
 
 export function fieldReader(call) {
@@ -374,6 +375,7 @@ export function fieldReader(call) {
   function decode(raw, plan, remaining, held, takes) {
     const { format, reader, offset, bytes, size, type } = raw;
     const data = reader.data;
+
     if (!takes) held.types.add(type);
     const wanted = takes ?? ((other) => held.types.has(other));
     held.count = held.used * 2 >= held.places.size ? Math.min(mostBatch, held.count * 2) : 1;
@@ -509,6 +511,9 @@ export function fieldReader(call) {
 
     if (most === 255 && values.finite) finite(rec);
     const result = { rec, layout, words: words + values.extra };
+
+    // A large record is read once, so its bytes need not wait for another.
+    if (values.data.length > 48 * 1024) held.places.clear();
 
     if (!takes || values.v.getUint32(next, true) === unlisted) return result;
     const references = [];

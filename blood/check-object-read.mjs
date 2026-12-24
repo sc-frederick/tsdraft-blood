@@ -171,6 +171,13 @@ export async function checkObjectRead(engine) {
 
       return result;
     },
+    start(raw, layout, left, takes) {
+      const result = reader.start(raw, layout, left, takes);
+      assert.ok(result?.references, "start of " + raw.type);
+      decoded++;
+
+      return result;
+    },
   };
 
   const direct = await readDWGDocument(workshop, full, undefined, undefined, strict);

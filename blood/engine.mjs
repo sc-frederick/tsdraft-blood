@@ -1,6 +1,7 @@
 // All operations use the same two-slice ABI. A call owns the returned bytes.
 // Nothing in this module depends on Node or modifies the global tsdraft API.
 import { isString } from "../src/guards.ts";
+import { readDWGDocument } from "../src/read/dwg/reader.ts";
 import { DEFAULT_PAGE_SIZE } from "../src/write/dwg/container.ts";
 import { toDXFR2018 } from "./dxf-r2018.mjs";
 import { toSVG } from "./render.mjs";
@@ -23,7 +24,7 @@ import { paragraphLayoutAPI } from "./paragraph-layout.mjs";
 import { paragraphAPI } from "./paragraph.mjs";
 import { measureAPI } from "./measure.mjs";
 import { toDXFR12 } from "./dxf-r12.mjs";
-import { readDWGInput, readObject } from "./read-objects.mjs";
+
 import { importedAPI } from "./imported.mjs";
 import { readAPI } from "./read-model.mjs";
 import { editAuditAPI, registerAuditEditors } from "./edit-audit.mjs";
@@ -307,11 +308,16 @@ export function createAdapters(call) {
       return within(() => toDWG(drawing, call));
     },
     async readDWG(input, options) {
-      const whole = readObject(call, input, options, true);
+      const read = await readDWGDocument(
+        input,
+        options,
+        undefined,
+        storedPage,
+        reader,
+        decodeContainer,
+      );
 
-      if (whole) return whole;
-
-      return await readDWGInput(call, input, options, storedPage, reader, decodeContainer);
+      return read.read;
     },
     editDXF,
     dxfEditor: {

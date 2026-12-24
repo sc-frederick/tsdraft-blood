@@ -709,6 +709,7 @@ export function buildDocument(
     const known = reader?.start?.(raw, fields, room(), entity ? isEntity : isObject);
 
     if (known) budget?.take(known.words, "");
+
     const start: { rec: Rec | undefined; problem?: string | undefined } =
       known ?? decodeObject(raw, classNames, fields, false, budget);
 
