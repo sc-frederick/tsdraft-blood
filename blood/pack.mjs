@@ -152,7 +152,8 @@ export const call = lazyCaller(() => ${addon} ?? wasm());
     `import { call } from "./call.js";
 import { createEngine } from "./engine.mjs";
 import { quickest } from "./quickest.mjs";
-export const engine = quickest(createEngine(call));
+export const blood = createEngine(call);
+export const engine = quickest(blood);
 `,
   );
   writeFileSync(

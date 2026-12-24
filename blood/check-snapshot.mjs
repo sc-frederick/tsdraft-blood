@@ -143,12 +143,13 @@ const [bloods, ours] = [true, false];
 
 const cases = [
   ["plain texts", plain(texts(1)), [ours, ours, ours]],
-  ["texts in many viewports", plain(texts(1000), 9), [ours, bloods, bloods]],
+  ["texts in many viewports", plain(texts(1000), 9), [ours, bloods, ours]],
   ["texts over the limit", plain(texts(1500), 9), [ours, ours, ours]],
   ["a table", plain([table]), [bloods, bloods, bloods]],
-  ["dimensions", plain(dimensions), [bloods, bloods, ours]],
+  ["dimensions", plain(dimensions), [bloods, ours, ours]],
+  ["dimensions in many viewports", plain(dimensions, 9), [bloods, bloods, ours]],
   ["leaders", plain(some(1000, { kind: "leader" })), [bloods, bloods, bloods]],
-  ["patterned hatches", plain(some(40, { kind: "hatch", pattern: {} })), [ours, bloods, bloods]],
+  ["patterned hatches", plain(some(40, { kind: "hatch", pattern: {} })), [ours, bloods, ours]],
   ["solid hatches", plain(some(3000, { kind: "hatch" })), [ours, ours, ours]],
   ["one long polyline", plain([polyline(points, 1)], 9), [ours, ours, ours]],
   ["an xref in many viewports", { ...plain([], 9), xrefs: [{}] }, [ours, bloods, bloods]],
@@ -181,7 +182,7 @@ const routed = quickest({
   drawingSummaries: record("drawingSummaries"),
 });
 
-for (const [, value] of [cases[0], cases[2], cases[4]]) {
+for (const [, value] of [cases[0], cases[2], cases[5]]) {
   routed.inOneRun(undefined, value, [], () => {
     routed.dimensionWarnings(undefined, value, {}, false, () => calls.push("ours"));
     routed.drawingSummaries(undefined, value, () => calls.push("ours"));

@@ -41,9 +41,9 @@ function listOf(object, field) {
   return Array.isArray(value) && !isProxy(value) ? value : undefined;
 }
 
-/** The entities of a list, those with text to lay out, and the time to draw them all in lines. */
+/** The entities of a list, its leaders with thirds of table cells, and the time to draw all in lines. */
 function count(list) {
-  const found = { own: list.length, laidOut: 0, dimensions: 0, work: list.length };
+  const found = { own: list.length, notes: 0, dimensions: 0, work: list.length };
 
   for (let i = 0; i < list.length; i++) {
     const entity = Object.getOwnPropertyDescriptor(list, i)?.value;
@@ -53,15 +53,14 @@ function count(list) {
     else if (kind === "hatch") {
       if (valueOf(entity, "pattern") !== undefined) found.work += weights.pattern;
     } else if (kind === "leader") {
-      found.laidOut++;
+      found.notes++;
       found.work += weights.leader - 1;
     } else if (kind === "table") {
       const rows = listOf(entity, "rows")?.length ?? 0;
       const cells = rows * (listOf(entity, "columns")?.length ?? 0);
-      found.laidOut += cells / 3;
+      found.notes += cells / 3;
       found.work += weights.cell * cells;
     } else if (isString(kind) && kind.endsWith("-dimension")) {
-      found.laidOut++;
       found.dimensions++;
       found.work += weights.dimension - 1;
     }
@@ -97,8 +96,8 @@ const none = { text: false, pictures: false, checks: false };
 
 /**
  * The jobs of a drawing that Blood is quicker at. `text` is lint and toDXF, for which viewports
- * change nothing. `checks` are the command's checks of texts and dimensions, where Blood is slower
- * at dimensions. A drawing that can't be read here goes to Blood, which judges it for itself.
+ * change nothing. `checks` are the command's checks of texts and dimensions, where Blood is quicker
+ * at leaders and tables only. A drawing that can't be read here goes to Blood, which judges it for itself.
  */
 export function bloodsJobs(drawing) {
   if (!isProxy) return all;
@@ -117,14 +116,16 @@ export function bloodsJobs(drawing) {
   const counts = lists.map(count);
   const sum = (field) => counts.reduce((total, found) => total + found[field], 0);
   const own = sum("own");
-  const text = sum("laidOut") >= 400 + own / 50;
-  const xrefs = listOf(drawing, "xrefs")?.length !== 0;
+  const [notes, dimensions] = [sum("notes"), sum("dimensions")];
+  const enough = 400 + own / 50;
+  const text = notes + dimensions >= enough;
   const work = sum("work") + viewports * counts[0].work;
-  const pictures = text || work >= load + pack * own || (xrefs && viewports > views);
+  const xrefs = listOf(drawing, "xrefs")?.length !== 0;
+  const pictures = notes >= enough || work > load + pack * own || (xrefs && viewports > views);
 
-  if (!pictures || overLimit(lists, own)) return none;
+  if (!(text || pictures) || overLimit(lists, own)) return none;
 
-  return { text, pictures, checks: sum("dimensions") <= own / 10 };
+  return { text, pictures, checks: pictures && notes >= own / 50 && dimensions <= own / 10 };
 }
 
 /** The engine, with TypeScript for the jobs it is quicker at. */
