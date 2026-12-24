@@ -87,9 +87,11 @@ assert.deepEqual(toDWG(drawing), expected(drawing));
 console.log(used);
 `;
 
-// Refuses the environment and the addon as Deno does without --allow-env and --allow-ffi.
+// Refuses tsdraft's settings and the addon as Deno does without --allow-env and --allow-ffi.
 const refuse = `const no = () => { throw Object.assign(new Error("Requires access"), { name: "NotCapable" }); };
-process.env = new Proxy({}, { get: no });
+process.env = new Proxy(process.env, {
+  get: (env, name) => (String(name).startsWith("TSDRAFT_") ? no() : env[name]),
+});
 process.dlopen = no;
 `;
 
