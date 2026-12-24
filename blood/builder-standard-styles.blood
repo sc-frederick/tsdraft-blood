@@ -5,43 +5,54 @@ namespace tsdraft
 priv fn author_text_role(id: str, n: std.json.DocNode) -> (TextStyle,f64) fails { DrawingError } {
     let name = cad_str(n,"styleName",id.ascii_upper_str())
     let height = cad_num(n,"height")
-    if !(height > 0.0 && height.is_finite()) { fail drawing_error("Invalid text role height") }
     let style = TextStyle { name:move name,font:cad_str(n,"font"),
         width_factor:.Some(cad_num(n,"widthFactor",1.0)),oblique_angle:.Some(cad_num(n,"obliqueAngle")) }
     (move style,height)
 }
 
-priv fn author_role(mut d: DrawingBuilder, role: str) -> (str,f64) fails { DrawingError } {
+// A role's style, its height on paper, and the style's record once it is used.
+priv fn author_role_spec(d: DrawingBuilder, role: str) -> (TextStyle,f64) fails { DrawingError } {
     let (id,json) = author_standard_entry(d,"textRoles",role)?
     let doc = read_json(json)?
-    let (style,height) = author_text_role(id,doc.root())?
+    author_text_role(id,doc.root())?
+}
+
+priv fn author_role_style(mut d: DrawingBuilder, move style: TextStyle) -> str fails { DrawingError } {
     let key = author_record_key("textStyles",style.name)
     if d.records.get_cloned(key) is .Some(record) {
         let held = read_json(record)?
         let n = held.root()
         if cad_str(n,"font") != style.font || cad_num(n,"widthFactor",1.0) != (style.width_factor ?? 1.0)
             || cad_num(n,"obliqueAngle") != (style.oblique_angle ?? 0.0) {
-            fail drawing_error("Text style ${style.name} differs from the role")
+            fail author_named("textStyles",style.name,"text-style","the drawing has a text style of this name with another font, width factor or oblique angle. Pass its name, or change it with textStyle()")
         }
-        return (cad_str(n,"name"),height)
+        return cad_str(n,"name")
     }
     let name = style.name.clone()
     put_text_style(mut d, move style)?
-    (move name,height)
+    move name
+}
+
+priv fn author_role(mut d: DrawingBuilder, role: str) -> (str,f64) fails { DrawingError } {
+    let (style,height) = author_role_spec(d,role)?
+    (author_role_style(mut d,move style)?,height)
 }
 
 priv fn author_role_fields(mut d: DrawingBuilder,role: str,view: Option<str>) -> (str,f64,Option<str>) fails { DrawingError } {
+    let (style,height) = author_role_spec(d,role)?
     if !d.space.name.is_empty() {
-        if view.is_some() { fail drawing_error("Leave view out in a block or layout") }
-        let (style,height) = author_role(mut d,role)?
-        return (move style,height,.None)
+        if view.is_some() { fail refusal("role", DRAWN_ROLE_VIEW_ON_PAPER) }
+        return (author_role_style(mut d,move style)?,height,.None)
     }
-    let id = view ?? fail drawing_error("A model annotation needs its view")
+    let id = view ?? fail refusal("role", DRAWN_ROLE_WITHOUT_VIEW)
     let shown = author_declared_view(d,id)?
-    let (style,height) = author_role(mut d,role)?
-    let size = view_length(shown.shown,height)?
-    if size == 0.0 { fail drawing_error("Scaled text height rounds to zero") }
-    (move style,size,.Some(shown.id.clone()))
+    let size = author_on_paper(shown.shown,height,"height")?
+    (author_role_style(mut d,move style)?,size,.Some(shown.id.clone()))
+}
+
+// A length on paper at a view's scale. One written as 0 is refused by what it sizes.
+priv fn author_on_paper(v: DrawingView, length: f64, label: str) -> f64 fails { DrawingError } {
+    view_length(v,length) catch { DrawingError { message, rule, .. } => { fail refusal(rule, "$label: $message") } }
 }
 
 priv fn author_style_string(n: std.json.DocNode,key: str) -> Option<str> {
@@ -60,13 +71,13 @@ priv fn author_style_at(d: DrawingBuilder,id: str,n: std.json.DocNode,view: str,
     author_outside_block(d,"annotation")?
     let base = if leader { cad_str(n,"styleName",id.ascii_upper_str()) } else { id.ascii_upper_str() }
     if !d.space.paper.is_empty() {
-        if !view.is_empty() { fail drawing_error("A sheet annotation takes no view") }
+        if !view.is_empty() { fail refusal(if leader { "leader-style" } else { "dimension-style" }, if leader { DRAWN_LEADER_VIEW_ON_PAPER } else { DRAWN_DIMENSION_VIEW_ON_PAPER }) }
         let (units,_,_) = rule_paper(d.space.paper)
         return (cad_str(n,"layoutName",base),move units,1.0)
     }
+    if view.is_empty() { fail refusal(if leader { "leader-style" } else { "dimension-style" }, if leader { DRAWN_LEADER_WITHOUT_VIEW } else { DRAWN_DIMENSION_WITHOUT_VIEW }) }
     let shown = author_declared_view(d,view)?
-    let scale = view_length(shown.shown,1.0)?
-    if scale == 0.0 { fail drawing_error("Annotation scale rounds to zero") }
+    let scale = author_on_paper(shown.shown,1.0,"scale")?
     let name = "$base-${shown.scale}"
     if n.get("scaleNames") is .Some(names) {
         let it = names.fields()
@@ -80,16 +91,21 @@ priv fn author_style_at(d: DrawingBuilder,id: str,n: std.json.DocNode,view: str,
     (move name,d.units.clone(),scale)
 }
 
+priv fn author_writing_lacks(d: DrawingBuilder, id: str, units: str) -> str {
+    let title = if d.standard is .Some(s) { s.title.clone() } else { "" }
+    "The dimension style ${std.json.encode(id)} of $title has no writing for ${std.json.encode(units)}, the units it is drawn in. Add one, as writing: { $units: { precision: 2 } }, to the style in defineStandard, or use a style that has one"
+}
+
 /// Ensure the requested style exists and return the name to put on a
 /// dimension. Omit the style id for the default and the view on paper.
-priv fn put_standard_dimension_style(mut d: DrawingBuilder, view: str = "", style: str = "") -> str fails { DrawingError } {
+priv fn put_standard_dimension_style(mut d: DrawingBuilder, view: str = "", style: str = UNSET_TEXT) -> str fails { DrawingError } {
     let (id,json) = author_standard_entry(d,"dimensionStyles",style)?
     let doc = read_json(json)?
     let n = doc.root()
     let (name,units,scale) = author_style_at(d,id,n,view,false)?
-    if d.names.contains(author_record_key("dimensionStyles",name)) { return name }
     let writing = cad_field(n,"writing")
-    let w = writing.get(units) ?? fail drawing_error("Dimension style $id has no writing for $units")
+    let w = writing.get(units) ?? fail refusal("dimension-style", author_writing_lacks(d,id,units))
+    if d.names.contains(author_record_key("dimensionStyles",name)) { return name }
     let (text,height) = author_role(mut d,cad_str(n,"role"))?
     put_dimension_style(mut d, DimensionStyle {
         name: name.clone(),text_style: .Some(move text),text_height: height,scale: .Some(scale),
@@ -109,7 +125,7 @@ priv fn put_standard_dimension_style(mut d: DrawingBuilder, view: str = "", styl
     name
 }
 
-priv fn put_standard_leader_style(mut d: DrawingBuilder, view: str = "", style: str = "") -> str fails { DrawingError } {
+priv fn put_standard_leader_style(mut d: DrawingBuilder, view: str = "", style: str = UNSET_TEXT) -> str fails { DrawingError } {
     let (id,json) = author_standard_entry(d,"leaderStyles",style)?
     let doc = read_json(json)?
     let n = doc.root()
