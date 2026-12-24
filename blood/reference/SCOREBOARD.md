@@ -7,7 +7,7 @@ Each track keeps its own row. Cases are test cases ported, failing in Blood, and
 | 1 reference     | 0    | 0       | 225 scripts | Harness and capture work. `check-*.mjs` not yet ported |
 | 2 drawing-tests | 515  | 146     | 55          | By case in [DRAWING-TESTS.md](DRAWING-TESTS.md). Left: `bounded` (37), `intent` (1), the shape sweep (7 shares), `guide`, `docs-prose` and `time-limit` |
 | 3 reading-tests |      |         |             |                                                        |
-| 4 builder       | 283 | 36 calls | 0 | Every method is in. Tests replayed whole of 661, and builder calls that differ, with why in [BUILDER-GAPS.md](../BUILDER-GAPS.md) |
+| 4 builder       | 530  | 37      | 0           | Of 661 replayed tests, those that pass whole, and the builder's calls that differ. [BUILDER-GAPS.md](../BUILDER-GAPS.md) says why |
 | 5 command       |      |         |             |                                                        |
 | 6 agents        |      |         |             |                                                        |
 | 7 examples      | 5    | 0       | 1           | Kitchen, site plan, shower (2) and the 15-sheet plan set. Copperleaf is left |
