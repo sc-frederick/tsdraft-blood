@@ -18,6 +18,9 @@ const weights = { insert: 2, dimension: 2.5, leader: 8, cell: 4, pattern: 1000 }
 const load = 30_000;
 const pack = 2;
 
+/** The lines drawn, bytes of DXF and bytes of DWG up to which TypeScript ends before Blood is loaded. */
+const least = { plot: 4000, dxf: 256 * 1024, dwg: 32 * 1024 };
+
 /** The viewports that make a drawing with xrefs Blood's, as what an xref holds isn't known here. */
 const views = 8;
 
@@ -91,13 +94,13 @@ function overLimit(lists, own) {
   return bytes !== undefined && (bytes / entities.length) * own > drawingLimit;
 }
 
-const all = { text: true, pictures: true, checks: true };
+const all = { text: true, pictures: true, checks: true, plot: true };
 const none = { text: false, pictures: false, checks: false };
 
 /**
  * The jobs of a drawing that Blood is quicker at. `text` is lint and toDXF, for which viewports
  * change nothing. `checks` are the command's checks of texts and dimensions, where Blood is quicker
- * at leaders and tables only. A drawing that can't be read here goes to Blood, which judges it for itself.
+ * at leaders and tables only. `plot` is toPDF. A drawing that can't be read here goes to Blood, which judges it for itself.
  */
 export function bloodsJobs(drawing) {
   if (!isProxy) return all;
@@ -123,14 +126,40 @@ export function bloodsJobs(drawing) {
   const xrefs = listOf(drawing, "xrefs")?.length !== 0;
   const pictures = notes >= enough || work > load + pack * own || (xrefs && viewports > views);
 
-  if (!(text || pictures) || overLimit(lists, own)) return none;
+  const plot = work > least.plot || xrefs;
 
-  return { text, pictures, checks: pictures && notes >= own / 50 && dimensions <= own / 10 };
+  if (!(text || pictures) || overLimit(lists, own)) return { ...none, plot };
+  const checks = pictures && notes >= own / 50 && dimensions <= own / 10;
+
+  return { text, pictures, checks, plot };
+}
+
+const lengthOf = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype),
+  "byteLength",
+).get;
+
+/** True for a file given whole, as text or bytes, of no more than `most`. */
+function short(input, most) {
+  if (isString(input)) return input.length <= most;
+
+  return ArrayBuffer.isView(input) && !(input instanceof DataView) && lengthOf.call(input) <= most;
+}
+
+/** True for options that may give a picture, page or font, which take longer than a small drawing. */
+function givesFiles(options) {
+  if (options === undefined) return false;
+
+  return (
+    !isRecord(options) ||
+    isProxy?.(options) ||
+    ["images", "underlays", "fonts"].some((name) => Object.hasOwn(options, name))
+  );
 }
 
 /** The engine, with TypeScript for the jobs it is quicker at. */
 export function quickest(engine) {
-  const { lint, toDXF, inOneRun, drawingPictures } = engine;
+  const { lint, toDXF, toPDF, readDXF, readDWG, inOneRun, drawingPictures } = engine;
 
   // Nothing changes the drawing of a run while the run lasts.
   let run;
@@ -156,6 +185,12 @@ export function quickest(engine) {
     ...checks,
     lint: (drawing, options) => (jobs(drawing).text ? lint : tsdraft.lint)(drawing, options),
     toDXF: (drawing, options) => (jobs(drawing).text ? toDXF : tsdraft.toDXF)(drawing, options),
+    toPDF: (drawing, options) =>
+      (givesFiles(options) || jobs(drawing).plot ? toPDF : tsdraft.toPDF)(drawing, options),
+    readDXF: (input, options) =>
+      (isProxy && short(input, least.dxf) ? tsdraft.readDXF : readDXF)(input, options),
+    readDWG: (input, options) =>
+      (isProxy && short(input, least.dwg) ? tsdraft.readDWG : readDWG)(input, options),
     inOneRun(library, drawing, given, job, reference) {
       const outer = run;
       run = { drawing, jobs: jobs(drawing) };

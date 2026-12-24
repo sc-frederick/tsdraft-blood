@@ -155,9 +155,14 @@ const cases = [
   ["an xref in many viewports", { ...plain([], 9), xrefs: [{}] }, [ours, bloods, bloods]],
 ];
 
-for (const [name, value, [text, pictures, checks]] of cases) {
-  assert.deepEqual(bloodsJobs(value), { text, pictures, checks }, name);
+for (const [name, value, expected] of cases) {
+  const { text, pictures, checks } = bloodsJobs(value);
+  assert.deepEqual([text, pictures, checks], expected, name);
 }
+
+assert.equal(bloodsJobs(plain(some(2000, { kind: "line" }), 1)).plot, ours);
+
+assert.equal(bloodsJobs(plain(some(2000, { kind: "line" }), 2)).plot, bloods);
 
 const guarded = {
   ...plain([]),
@@ -166,7 +171,7 @@ const guarded = {
   },
 };
 
-assert.deepEqual(bloodsJobs(guarded), { text: bloods, pictures: bloods, checks: bloods });
+assert.ok(Object.values(bloodsJobs(guarded)).every(Boolean));
 
 assert.ok(current.drawingBytes(cases[1][1], omit));
 

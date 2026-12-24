@@ -18,6 +18,9 @@ const ownEntries = ["dist/index.js", "src/index.ts", "blood/index.js"].map((entr
   join(realpathSync.native(fileURLToPath(new URL("../../..", import.meta.url))), entry),
 );
 
+/** The module that looks for Blood's addon in a package of its own, which may not be installed. */
+const addonLoader = /[\\/]blood[\\/]addon\.mjs$/;
+
 /** Each module URL the build loaded. */
 const loaded = new Set<string>();
 
@@ -199,7 +202,8 @@ const hooks: Parameters<typeof registerHooks>[0] = {
         scope(asked!);
 
         if (!links.has(asked!)) links.set(asked!, version);
-      } else closed = false;
+      } else if (!parent || !addonLoader.test(fileURLToPath(parent))) closed = false;
+      else if (asked !== undefined && !links.has(asked)) links.set(asked, version);
     }
 
     const result = nextResolve(specifier, context);
