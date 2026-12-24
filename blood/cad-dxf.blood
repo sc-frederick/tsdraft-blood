@@ -8,12 +8,20 @@ priv fn cad_field(n: std.json.DocNode, key: str) -> std.json.DocNode from { n } 
 }
 
 priv fn cad_count(n: std.json.DocNode, key: str) -> u64 {
-    if n.get(key) is .Some(v) { return v.len() }
+    if n.get(key) is .Some(v) && (v.is_array() || v.is_object()) { return v.len() }
     0
 }
 
+// A value that is no string is no name, and doesn't leave the field to its fallback.
 priv fn cad_str(n: std.json.DocNode, key: str, fallback: str = "") -> str {
-    if n.get(key) is .Some(v) { return v.as_str() ?? fallback.clone() }
+    if n.get(key) is .Some(v) && !v.is_null() { return v.as_str() ?? "" }
+    fallback.clone()
+}
+
+// What a field names, as JavaScript reads one that may be missing but not null: a value that is no
+// string names nothing.
+priv fn cad_set(n: std.json.DocNode, key: str, fallback: str) -> str {
+    if n.get(key) is .Some(v) { return (v.as_str() ?? "").clone() }
     fallback.clone()
 }
 
@@ -24,8 +32,50 @@ priv fn cad_choice(n: std.json.DocNode, key: str, fallback: str) -> str {
 }
 
 priv fn cad_num(n: std.json.DocNode, key: str, fallback: f64 = 0.0) -> f64 {
-    if n.get(key) is .Some(v) { return v.as_f64() ?? fallback }
+    if n.get(key) is .Some(v) { return v.as_f64() ?? { if v.is_null() { fallback } else { js_number(v) } } }
     fallback
+}
+
+// A number that must be there, or NaN where it is missing.
+priv fn cad_need(n: std.json.DocNode, key: str) -> f64 { cad_num(n,key,if n.get(key).is_none() { std.f64.NAN } else { 0.0 }) }
+
+// The number JavaScript makes of a value that is no number a double holds. Only a drawing lint
+// refuses has one, and its picture is drawn as tsdraft 0.9.1 drew it.
+priv fn js_number(v: std.json.DocNode) -> f64 {
+    if v.is_number() { return if standard_raw(v).starts_with("-") { -std.f64.INFINITY } else { std.f64.INFINITY } }
+    if v.is_null() { return 0.0 }
+    if v.as_bool() is .Some(on) { return if on { 1.0 } else { 0.0 } }
+    if v.is_array() {
+        if v.len() == 0 { return 0.0 }
+        if v.len() > 1 { return std.f64.NAN }
+        let one = v.at(0) ?? return 0.0
+        return one.as_f64() ?? js_number(one)
+    }
+    if v.as_str() is .Some(text) {
+        let bare = text.trim()
+        if bare.is_empty() { return 0.0 }
+        return std.num.parse_f64(bare) ?? std.f64.NAN
+    }
+    std.f64.NAN
+}
+
+// The text JavaScript makes of a value.
+priv fn js_text(v: std.json.DocNode) -> str {
+    if v.is_null() { return "null" }
+    if v.as_bool() is .Some(on) { return if on { "true" } else { "false" } }
+    if v.is_number() { return js_shown(v.as_f64() ?? js_number(v)) }
+    if v.is_array() {
+        let parts: Vec<str> = []
+        let it = v.elems()
+        while it.next(v) is .Some(item) { parts.push(if item.is_null() { "" } else { js_text(item) }) }
+        return std.text.join(parts,",")
+    }
+    v.as_str() ?? "[object Object]"
+}
+
+priv fn cad_text_of(n: std.json.DocNode, key: str, fallback: str = "") -> str {
+    if n.get(key) is .Some(v) && !v.is_null() { return js_text(v) }
+    fallback.clone()
 }
 
 priv fn cad_bool(n: std.json.DocNode, key: str, fallback: bool = false) -> bool {
@@ -33,9 +83,17 @@ priv fn cad_bool(n: std.json.DocNode, key: str, fallback: bool = false) -> bool 
     fallback
 }
 
+// Whether JavaScript takes a field as true.
+priv fn cad_truth(n: std.json.DocNode, key: str) -> bool {
+    let .Some(v) = n.get(key) else { return false }
+    if v.is_null() { return false }
+    if v.is_str() { return !(v.as_str() ?? "").is_empty() }
+    v.as_bool() ?? (v.as_f64() ?? 1.0) != 0.0
+}
+
 priv fn cad_at(n: std.json.DocNode, i: u64) -> f64 {
-    if n.at(i) is .Some(v) { return v.as_f64() ?? 0.0 }
-    0.0
+    if n.at(i) is .Some(v) { return v.as_f64() ?? js_number(v) }
+    std.f64.NAN
 }
 
 priv fn cad_pair(n: std.json.DocNode) -> GeoPoint {
@@ -43,7 +101,7 @@ priv fn cad_pair(n: std.json.DocNode) -> GeoPoint {
 }
 
 priv fn cad_point(n: std.json.DocNode, key: str, fallback: f64 = 0.0) -> GeoPoint {
-    if n.get(key) is .Some(v) { return cad_pair(v) }
+    if n.get(key) is .Some(v) { if fallback == 0.0 || !v.is_null() { return cad_pair(v) } }
     GeoPoint { x: fallback, y: fallback }
 }
 
@@ -107,6 +165,8 @@ priv struct CadFile {
     priv deferred: Vec<(u64, u64)> = [],
     priv table_handles: Vec<str> = [],
     priv reactors: Vec<(str, str)> = [],
+    priv kept: Option<CadKept> = .None,
+    priv tags: Map<u64, Vec<CadTag>> = Map.new(),
     priv seed: u64,
     priv count: u64 = 0,
     // At least the bytes the text of the records takes, and those a scene keeps of its layouts.
@@ -118,7 +178,7 @@ priv struct CadFile {
 }
 
 priv fn cad_write_check(w: CadFile) fails { DrawingError } {
-    if w.invalid { fail drawing_error("Invalid R2018 field or duplicate handle") }
+    if w.invalid && !w.collect { fail drawing_error("Invalid R2018 field or duplicate handle") }
     if w.records > CAD_RECORDS || (w.collect && w.capacity + w.data.len() > CAD_TEXT) { fail drawing_error("R2018 record or output limit exceeded") }
 }
 

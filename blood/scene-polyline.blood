@@ -4,6 +4,7 @@ priv struct SceneSide {
     priv a: GeoPoint
     priv b: GeoPoint
     priv arc: Option<SceneArc>
+    priv bulge: f64 = 0.0
     priv widths: GeoPoint
     priv normal: GeoPoint
     priv chord: f64
@@ -17,7 +18,7 @@ priv fn scene_side(a: GeoPoint,b: GeoPoint,bulge: f64,widths: GeoPoint) -> Scene
     let arc = scene_bulge(a,b,bulge)
     let length = if arc is .Some(r) { (r.radius+widths.x.max(widths.y)/2.0)*r.sweep.abs() } else { chord }
     let normal = if chord == 0.0 { delta } else { GeoPoint { x: -delta.y/chord,y: delta.x/chord } }
-    SceneSide { a,b,arc,widths,normal,chord,length,wide: widths.x > 0.0 || widths.y > 0.0 }
+    SceneSide { a,b,arc,bulge,widths,normal,chord,length,wide: widths.x > 0.0 || widths.y > 0.0 }
 }
 
 priv fn scene_side_point(s: SceneSide,t: f64,side: f64) -> GeoPoint {
@@ -66,7 +67,7 @@ priv fn scene_edge(arc: SceneArc,m: CadMatrix,l: SceneLook,t0: f64,t1: f64,offse
     endpoint: Option<GeoPoint> = .None) -> str fails { DrawingError } {
     let (rx,ry,turn) = scene_round(m,(arc.radius+offset).abs())?
     let ccw = (arc.sweep > 0.0) == (t1 > t0)
-    let flag = cad_flag(ccw == (m.a*m.d >= m.b*m.c),1)
+    let flag = cad_flag(ccw == !(m.a*m.d < m.b*m.c),1)
     let command = " A ${scene_number(rx)?} ${scene_number(ry)?} ${scene_number(turn)?} 0 $flag"
     let path = ""
     if (arc.sweep*(t1-t0)).abs() > std.f64.PI {
@@ -142,54 +143,102 @@ priv fn scene_bands(sides: [SceneSide],closed: bool,m: CadMatrix,l: SceneLook,pe
     }
 }
 
-// Explicit zero widths or bulges still render as a plain polyline.
-priv fn scene_has_bands(e: std.json.DocNode, dashed: bool) -> bool {
-    if cad_num(e,"width") > 0.0 { return true }
-    if e.get("widths") is .Some(widths) {
+// A number of a polyline's side as written, and 0 for anything else.
+priv fn scene_side_number(v: Option<std.json.DocNode>) -> f64 {
+    let .Some(node) = v else { return 0.0 }
+    let x = node.as_f64() ?? return 0.0
+    if x.is_finite() { cad_round(x) } else { 0.0 }
+}
+
+// True for a polyline with a side that is an arc or has a width. A list of
+// bulges or widths that has not one item for each side counts as none.
+priv fn scene_has_bands(e: std.json.DocNode) -> bool {
+    let widths = cad_field(e,"widths")
+    let bulges = cad_field(e,"bulges")
+    let wide = scene_side_number(e.get("width")) > 0.0
+    if !wide && !widths.is_array() && !bulges.is_array() { return false }
+    let points = cad_field(e,"points")
+    if !points.is_array() { return false }
+    let open: u64 = if cad_truth(e,"closed") { 0 } else { 1 }
+    if points.len() <= open { return false }
+    if wide { return true }
+    let count = points.len()-open
+    if bulges.is_array() && bulges.len() == count {
+        let arcs = bulges.elems()
+        while arcs.next(bulges) is .Some(v) { if scene_side_number(.Some(v)) != 0.0 { return true } }
+    }
+    if widths.is_array() && widths.len() == count {
         let pairs = widths.elems()
         while pairs.next(widths) is .Some(v) {
-            let pair = cad_pair(v)
-            if pair.x > 0.0 || pair.y > 0.0 { return true }
-        }
-    }
-    if dashed && e.get("bulges") is .Some(bulges) {
-        let arcs = bulges.elems()
-        while arcs.next(bulges) is .Some(v) {
-            if (v.as_f64() ?? 0.0) != 0.0 { return true }
+            if v.is_array() && (scene_side_number(v.at(0)) > 0.0 || scene_side_number(v.at(1)) > 0.0) { return true }
         }
     }
     false
 }
 
+// The box of a polyline with an arc or a width: its points as given, and the
+// arcs and filled sides of the points as written.
+priv fn scene_band_box(points: std.json.DocNode, sides: [SceneSide], closed: bool, mut box: GeoBox) {
+    let it = points.elems()
+    // A corner that is no point stands where another is, so it widens nothing.
+    let known: Option<GeoPoint> = .None
+    while it.next(points) is .Some(v) {
+        let pt = cad_pair(v)
+        box.include(pt)
+        if known.is_none() && scene_kept(v) { known = .Some(pt) }
+    }
+    if sides.is_empty() { return }
+    let given = points.elems()
+    let data = std.bytes.Bytes.with_capacity(64+56*sides.len())
+    data.push_u64_le(if closed { 1 } else { 0 })
+    for i in 0..sides.len()+(if closed { 0u64 } else { 1u64 }) {
+        let last = i == sides.len()
+        let side = sides[if last { i-1 } else { i }]
+        let pt = if last { side.b } else { side.a }
+        let own = known ?? pt
+        if given.next(points) is .Some(v) && scene_kept(v) { own = cad_pair(v) }
+        for x in [own.x,own.y,pt.x,pt.y,if last { 0.0 } else { side.bulge },if last { 0.0 } else { side.widths.x },if last { 0.0 } else { side.widths.y }] {
+            data.push_u64_le(x.to_bits())
+        }
+    }
+    let out = [0u8;32]
+    // One too far to bound that way counts for its points alone.
+    if geometry_impl(data,mut out) != 32 { return }
+    box.include(geo_point(out,0))
+    box.include(geo_point(out,16))
+}
+
 priv fn scene_poly_picture(mut shx: SceneShapes, root: std.json.DocNode,e: std.json.DocNode,s: Scene,m: CadMatrix,l: SceneLook,
     pen: ScenePen,mark: SceneTag,mut box: GeoBox) -> str fails { DrawingError } {
-    let scratch = scene_scratch()
-    if s.reading { let _ = try cad_polyline(mut scratch,e,false,mut box) } else { cad_polyline(mut scratch,e,false,mut box)? }
-    if l.measure { return "" }
     let list = cad_field(e,"points")
     let points = list.elems()
-    let first = cad_rounded(cad_pair(points.next(list) ?? fail drawing_error("Missing polyline points")))
-    let a = first
+    let corners: Vec<GeoPoint> = []
+    while points.next(list) is .Some(v) { corners.push(GeoPoint { x: scene_side_number(v.at(0)),y: scene_side_number(v.at(1)) }) }
+    let closed = cad_truth(e,"closed")
+    let count = if closed { corners.len() } else { corners.len()-1 }
     let widths = cad_field(e,"widths")
     let pairs = widths.elems()
-    let width = cad_round(cad_num(e,"width"))
+    let each_width = widths.is_array() && widths.len() == count
+    let width = scene_side_number(e.get("width")).max(0.0)
     let bulges = cad_field(e,"bulges")
     let arcs = bulges.elems()
-    let closed = cad_bool(e,"closed")
-    let count = if closed { list.len() } else { list.len()-1 }
+    let each_bulge = bulges.is_array() && bulges.len() == count
     let sides: Vec<SceneSide> = []
     let tapered = false
     let longest: f64 = 0.0
-    for _ in 0..count {
-        let b = if points.next(list) is .Some(v) { cad_rounded(cad_pair(v)) } else { first }
-        let pair = if pairs.next(widths) is .Some(v) { cad_rounded(cad_pair(v)) } else { GeoPoint { x: width,y: width } }
-        let bulge = if arcs.next(bulges) is .Some(v) { cad_round(v.as_f64() ?? 0.0) } else { 0.0 }
-        let side = scene_side(a,b,bulge,pair)
-        if pair.x != pair.y { tapered = true }
+    for i in 0..count {
+        let pair = GeoPoint { x: width,y: width }
+        if each_width && pairs.next(widths) is .Some(v) && v.is_array() {
+            pair = GeoPoint { x: scene_side_number(v.at(0)).max(0.0),y: scene_side_number(v.at(1)).max(0.0) }
+        }
+        let bulge = if each_bulge { scene_side_number(arcs.next(bulges)) } else { 0.0 }
+        let side = scene_side(corners[i],corners[(i+1)%corners.len()],bulge,pair)
+        if side.chord > 0.0 && pair.x != pair.y { tapered = true }
         longest = longest.max(side.length)
         sides.push(side)
-        a = b
     }
+    scene_band_box(list,sides,closed,mut box)
+    if l.measure { return "" }
     let parts: Vec<str> = []
     if s.patterns.get_view(pen.line) is .Some(values) {
         let p = scene_dashes(values.view_of(),l.dash/(m.a*m.d-m.b*m.c).abs().sqrt(),s.marked.contains(pen.line))
@@ -199,6 +248,7 @@ priv fn scene_poly_picture(mut shx: SceneShapes, root: std.json.DocNode,e: std.j
         }
     }
     if parts.is_empty() { scene_bands(sides,closed,m,l,pen,mut parts)? }
+    if parts.is_empty() { return "<g ${scene_tag_str(mark)}/>" }
     if parts.len() == 1 {
         let only = parts[0]
         if only.ends_with("/>") { return "${only[0..only.len()-2]} ${scene_tag_str(mark)}/>" }

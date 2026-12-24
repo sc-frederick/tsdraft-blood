@@ -142,14 +142,14 @@ priv fn inspect_line_sides(data: [u8],text: [u8],i: u64) -> (f64,f64,f64,f64) {
 }
 
 priv fn inspect_lines(mut space: InspectSpace,place: InspectPlace,layout: CadLayout,value: str,at: GeoPoint,
-    dir: GeoPoint,m: CadMatrix,mut log: Inspection,owner: u64 = 0,masked: bool = false,dimension: bool = false) {
+    dir: GeoPoint,m: CadMatrix,mut log: Inspection,owner: u64 = 0,masked: bool = false,dimension: Option<u64> = .None) {
     let data = layout.bytes.view_of()
     let text = std.bytes.Bytes.new()
     if lay_number(data,8) < 0.0 {
         for c in value.chars() { text.push_u16_le(c.to_u16()) }
     } else { text.push_bytes(data[data.len()-2*lay_whole(data,8)..data.len()]) }
     let pos = 18+4*layout.count
-    let group = space.texts.len()
+    let group = dimension ?? space.texts.len()
     for _ in 0..lay_whole(data,5) {
         let i = pos
         let count = lay_whole(data,i+7)
@@ -157,7 +157,7 @@ priv fn inspect_lines(mut space: InspectSpace,place: InspectPlace,layout: CadLay
         if count == 0 { continue }
         if !inspect_spend(mut log,16+count+place.id.len()+place.layer.len()+place.attribute.len()) { break }
         let label = inspect_slice(text,data,i)
-        if dimension && label.trim().is_empty() { continue }
+        if dimension.is_some() && label.trim().is_empty() { continue }
         let (a,b,c,d) = inspect_line_sides(data,text,i)
         let y = lay_number(data,i+2)
         let top = y+lay_number(data,i+5)
@@ -167,41 +167,16 @@ priv fn inspect_lines(mut space: InspectSpace,place: InspectPlace,layout: CadLay
     }
 }
 
-priv fn inspect_columns(mut note: CadNote,e: std.json.DocNode) fails { DrawingError } {
-    if e.get("columns") is .Some(c) {
-        let count = cad_num(c, "count", 1000.0)
-        if count < 1.0 || count > 1000.0 || count.round() != count || cad_count(c, "heights") > 1000 || note.width <= 0.0 {
-            fail drawing_error("Invalid paragraph columns")
-        }
-        note.columns = count.to_u64()
-        note.gutter = cad_round(cad_num(c, "gutter", 5.0*cad_round(note.height)))
-        if c.get("heights") is .Some(list) {
-            let it = list.elems()
-            while it.next(list) is .Some(h) { note.heights.push(cad_round(h.as_f64() ?? 0.0)) }
-        } else {
-            note.flags |= 64 | cad_flag(c.get("count").is_some(), 32)
-            note.heights.push(cad_round(cad_num(c, "height")))
-        }
-        if note.heights.is_empty() || note.gutter < 0.0 || note.gutter > 1e15 { fail drawing_error("Invalid paragraph column dimensions") }
-        for h in note.heights { if h < 0.0 || h > 1e15 { fail drawing_error("Invalid column height") } }
-    }
-}
-
 priv fn inspect_paragraph(mut space: InspectSpace,place: InspectPlace,e: std.json.DocNode,p: CadPlan,m: CadMatrix,mut log: Inspection) fails { DrawingError } {
     let style = cad_style(p, cad_str(e, "style", "Standard"))?
     let at = cad_point(e, "at")
     let angle = cad_num(e, "rotation")
     let value = cad_str(e, "value")
-    let note = CadNote { height: cad_num(e, "height"), width: cad_num(e, "width"), spacing: cad_num(e, "lineSpacing", 1.0),
-        flags: cad_flag(cad_str(e, "lineSpacingStyle") == "exactly", 4),
-        align: match cad_str(e, "align") { "center" => 1, "right" => 2, _ => 0 },
-        down: match cad_str(e, "valign") { "middle" => 1, "bottom" => 2, _ => 0 } }
-    cad_positive(note.height, "paragraph height")?
-    if note.width < 0.0 || note.spacing < 0.25 || note.spacing > 4.0 { fail drawing_error("Invalid paragraph size") }
-    inspect_columns(mut note,e)?
+    let note = scene_note_of(e)
+    if note.height <= 0.0 { return }
     let layout = cad_layout_file(p.styles[style], value, note, log.read.enabled || cad_plain_file_breaks(value), p.styles[style].supplied.view_of(), true)?
     let dir = cad_turn(angle)
-    let (_,mask) = cad_mask(e)?
+    let (_,mask) = scene_text_mask(e)
     inspect_lines(mut space,place,layout,value,at,dir,m,mut log,0,mask > 0.0)
 }
 
@@ -209,10 +184,11 @@ priv fn inspect_attribute(mut space: InspectSpace,place: InspectPlace,attr: std.
     base: GeoPoint,origin: GeoPoint,scale: GeoPoint,angle: f64,outer: CadMatrix,mut log: Inspection) fails { DrawingError } {
     let size = cad_rounded(scale)
     let m = cad_matrix(cad_rounded(origin),size,cad_round(angle),cad_rounded(base))
-    let rise = cad_place(mut t,m)?
+    let rise = cad_place(mut t,m,true)?
     if size.x.abs() != size.y.abs() { t.value = "\\W${std.text.fmt_f64_fixed(t.width,4)};${t.value}" }
-    let note = CadNote { height: t.height, width: cad_round(cad_num(attr,"width"))*rise,
-        spacing: cad_num(attr,"lineSpacing",1.0), align: t.align, down: 3-t.vertical,
+    let width = cad_round(cad_num(attr,"width"))*rise
+    let note = CadNote { height: if t.height > 0.0 { t.height } else { 0.0 }, width: if width > 0.0 { width } else { 0.0 },
+        spacing: scene_line_spacing(attr), align: t.align, down: 3-t.vertical,
         flags: cad_flag(cad_str(attr,"lineSpacingStyle") == "exactly",4) }
     let placed = outer
     if t.mirror { placed.a = -placed.a; placed.b = -placed.b }
@@ -225,10 +201,10 @@ priv fn inspect_table(mut space: InspectSpace,place: InspectPlace,root: std.json
     let name = cad_str(e,"style")
     let .Some(cursor) = p.table_styles.get_cloned(author_key(name)) else {
         // No table picture means neither cell text nor grid strokes.
-        if log.unstyled_tables { return }
-        fail drawing_error("Unknown inspection table style $name")
+        return
     }
     let style = cursor.next(cad_field(root,"tableStyles")) ?? root
+    if !log.read.enabled && scene_grid(e,style) != .Drawn { return }
     let symbols: std.BTreeMap<u64,GeoBox> = std.BTreeMap.new()
     let budget: u64 = 2000000
     let g = cad_grid_shape(e,style,p,"","",blocks,mut symbols,mut budget,true)?
@@ -254,7 +230,7 @@ priv fn inspect_table(mut space: InspectSpace,place: InspectPlace,root: std.json
         let x = match cell.note.align { 0 => left+g.hm, 2 => right-g.hm, _ => (left+right)/2.0 }
         let y = match cell.note.down { 0 => top-g.vm, 2 => bottom+g.vm, _ => (top+bottom)/2.0 }
         let at = cad_map(own,GeoPoint { x,y })
-        let .Some(layout) = cell.layout else { fail drawing_error("Table cell lost its text layout") }
+        let .Some(layout) = cell.layout else { continue }
         // A cell breaks a word wider than itself, but the reference inspects
         // its text as a paragraph, which keeps the word whole.
         if lay_whole(layout.bytes.view_of(),5) > 1 {

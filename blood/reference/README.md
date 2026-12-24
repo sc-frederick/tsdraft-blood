@@ -64,15 +64,15 @@ blood build tsdraft.reference.main --dev -o dist/reference
 dist/reference schedule 12 out   # writes out.input, out.want and out.got
 ```
 
-16 lint answers in `model.zst` and one picture in `live-render.zst` are Blood's own. Each drawing has an
-error. TypeScript also warned that a viewport shows none of it, or threw a `TypeError` on a null entity.
+16 lint answers in `model.zst` are Blood's own. Each drawing has an error, and TypeScript also warned
+that a viewport shows none of it.
 
 Reads are different. The 906 calls to `tsdraft_import_*` hold TypeScript's own answer to the saved
 input, with its keys sorted, and the replay sorts Blood's before it compares. A read may list its
 keys in another order, never give another value. `node blood/reference/record-reads.mjs NAME` works
 them out again, from the inputs alone.
 
-Blood gives nothing for 4,936 of the 127,700 calls, 3.9%. [DECLINED.md](DECLINED.md) has the reason for
+Blood gives nothing for 4,924 of the 127,700 calls, 3.9%. [DECLINED.md](DECLINED.md) has the reason for
 each, and a test holds that page to the calls.
 
 ## Program runs
@@ -142,6 +142,10 @@ value. [shape-sweep_tests.blood](../shape-sweep_tests.blood) makes them again, a
 3,433 more, with values no JSON holds. What the comparison lets pass is
 [below](#what-the-comparisons-let-pass).
 
+`data/library/sweep-pictures.zst` has the checksum of each picture npm drew: 3,796 different ones, of
+model space and of each sheet. npm drew the model space of 8,260 of the drawings that `toDXF` refuses.
+The test compares Blood's with them.
+
 To list what differs, build `tsdraft.sweep_check.main` and run it with a share, such as `1 7`.
 `node blood/reference/capture.mjs sweep` records it again.
 
@@ -183,13 +187,14 @@ The shape sweep, 13,181 drawings with five lint answers each:
 
 | What | Count |
 | ---- | ----: |
-| `1e999` in a drawing both refuse: JavaScript reads Infinity and Blood no number, so the words differ. `toDXF` too, in 593 | 1,723 answers |
-| The warning that a viewport shows none of the drawing, in a drawing with an error, where only one gives it | 2,404 answers |
-| Lines on how small or large an item plots, for an item an error names. The tests count them | 32 lines |
-| Pictures of a drawing that lint refuses. The tests count them: only TypeScript draws 3,575, only Blood draws 4,761 where TypeScript threw a `TypeError` or `RangeError`, and 730 where it threw one and Blood says what is wrong | 9,066 pictures |
+| `1e999` in a drawing both refuse: JavaScript reads Infinity and Blood no number, so the words differ. `toDXF` too, in 593 | 1,687 answers |
+| The warning that a viewport shows none of the drawing, in a drawing with an error, where only one gives it | 1,848 answers |
+| Lines on how small or large an item plots, for an item an error names. The tests count them | 31 lines |
+| Whether `toSVG` draws a drawing that lint refuses. The tests count them: only TypeScript draws 129, only Blood draws 824 where TypeScript threw a `TypeError` or `RangeError`, and 4,667 where each refuses in its own words | 5,620 pictures |
+| Drawings that lint refuses and TypeScript draws, whose pictures differ. [SWEEP-PICTURES.md](SWEEP-PICTURES.md) lists each with its reason | 273 drawings |
 
-The sweep recorded whether `toSVG` drew, and not the picture. Drawings that lint refuses were drawn by both
-commands and compared apart, in [DECLINED.md](DECLINED.md#drawings-that-lint-refuses).
+Drawings that lint refuses were also drawn by both commands and compared, in
+[DECLINED.md](DECLINED.md#drawings-that-lint-refuses).
 
 The saved library calls, 127,700 in `calls/`:
 
@@ -197,7 +202,7 @@ The saved library calls, 127,700 in `calls/`:
 | ---- | ----: |
 | `tsdraft_import_*`, compared with keys sorted | 906 |
 | Outputs over 8 KB, compared by SHA-256, which lets nothing pass | 1,405 |
-| Calls Blood gives nothing for, by [reason](DECLINED.md) | 4,936 |
+| Calls Blood gives nothing for, by [reason](DECLINED.md) | 4,924 |
 
 The saved runs, 5,323 in `runs/`:
 

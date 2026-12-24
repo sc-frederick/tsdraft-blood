@@ -83,8 +83,7 @@ A call listed here gives another answer in Blood for the reason given. The rest 
 - `standard-lint/15` call 2: The value is one JSON can't hold: a getter, a hidden or inherited field, NaN or V8's own words for bad JSON.
 - `standard-lint/28` call 10: The call goes inside the TypeScript library, and Blood has no function like it. A later call of the test shows its result.
 - `text-font/03` call 6: The call takes a copy of the font object. Blood takes the font's file.
-- `bounded/05` call 72: The box a file would hold, of a text or paragraph that no file holds. lint refuses the drawing, and Blood gives no box for it. Its picture is the same.
-- `bounded/06` call 11, 14, 107, 145, 212, 223, 275, 314, 326, 366, 388, 426, 447, 460, 510, 516, 525: A block that inserts itself. lint refuses the drawing. Each engine stops going round at another place, so the box of the picture differs. call 38, 39, 208, 209, 536, 537: The view box differs by 0.000001, in its last digit. call 46, 47, 50, 51, 204, 205: npm's view box is wider round a block inside a turned block: npm turns the box of a block's whole picture, and Blood each point of it. The items are the same. call 112, 213, 214, 363, 364, 378, 379, 399, 400, 506, 507: One ellipse, written with a turn of 90 degrees and not -90, from the sign of a rounding error. It draws the same.
+- `bounded/06` call 11, 14, 107, 145, 212, 223, 275, 314, 326, 366, 388, 426, 447, 460, 510, 516, 525: A block that holds itself, which lint refuses. npm turns the box of each block at each insert, so its box is larger than what is drawn. Blood boxes what is drawn.
 - `bounded/12` call 7: An inner function that gives a box alone. The test gave npm a small limit, so its box holds only the part it had walked. `limits/` has what npm gives without that limit.
 - `bounded/13` call 5: The recording holds no result this long.
 - `bounded/16` call 211: The call goes inside the TypeScript library, and Blood has no function like it. A later call of the test shows its result.
@@ -93,20 +92,16 @@ A call listed here gives another answer in Blood for the reason given. The rest 
 - `bounded/19` call 10, 11: Each engine counts its own work, so they stop at different places. Both stop in time. call 14: An inner function that gives a box alone. The test gave npm a small limit, so its box holds only the part it had walked. `limits/` has what npm gives without that limit.
 - `bounded/26` call 7, 15, 128: An inner function that gives a box alone. The test gave npm a small limit, so its box holds only the part it had walked. `limits/` has what npm gives without that limit.
 - `bounded/27` call 2: One object is in many places. JSON writes a copy in each, so there is nothing shared to count.
-- `bounded/31` call 41, 138, 144, 150: The box a file would hold, of a text or paragraph that no file holds. lint refuses the drawing, and Blood gives no box for it. Its picture is the same.
 - `large/bounded-21` call 3: The test gave npm a small limit, so its box holds only the part it had walked. `limits/` has what npm gives without that limit.
 - `large/bounded-26` call 8: The test gave npm a small limit, so its box holds only the part it had walked. `limits/` has what npm gives without that limit.
 - `large/bounded-32` call 1, 2, 5, 9: The test gave npm a small limit, so its box holds only the part it had walked. `limits/` has what npm gives without that limit.
 - `large/polylines-23` call 2: npm stops at its limit on one list that many polylines share. JSON holds a copy in each, so Blood has nothing shared to count.
-- `limits/bounded-01` call 1: The message leaves out the viewport and layout where it stopped. Not fixed yet.
-- `limits/bounded-05` call 1: The box a file would hold, of a text or paragraph that no file holds. lint refuses the drawing, and Blood gives no box for it. Its picture is the same.
-- `limits/bounded-06` call 1, 2, 3, 4: A block that inserts itself. lint refuses the drawing. Each engine stops going round at another place, so the box of the picture differs.
-- `limits/bounded-12` call 1: npm counts the work of a box in units of its own, and stops at another place than Blood, which takes the box from its picture. toSVG gives the same in both. call 2: The message leaves out the entity where it stopped. Not fixed yet.
+- `limits/bounded-06` call 1, 2, 3, 4: A block that holds itself, which lint refuses. npm turns the box of each block at each insert, so its box is larger than what is drawn. Blood boxes what is drawn.
+- `limits/bounded-12` call 1: npm counts the work of a box in units of its own, and stops at another place than Blood, which takes the box from its picture. toSVG gives the same in both.
 - `limits/bounded-17` call 1, 2: npm counts the work of a box in units of its own, and stops at another place than Blood, which takes the box from its picture. toSVG gives the same in both.
-- `limits/bounded-26` call 2, 3, 17, 18: inspectText refuses blocks nested more than 512 deep, and npm checks them. Known limit of Blood. call 9, 19: npm counts the work of a box in units of its own, and stops at another place than Blood, which takes the box from its picture. toSVG gives the same in both. call 11, 12, 21, 22: The message leaves out the viewport and layout where it stopped. Not fixed yet. call 13: Blood names a dimension's text by its first line alone, and npm by both. Not fixed yet. call 14, 15: Both refuse the picture, each at a limit of its own: npm's of 500,000,000 characters, or of its work on boxes, and Blood's of 32,000,000 steps, or of characters.
-- `limits/bounded-31` call 4, 7, 10, 13, 16, 27, 30, 33, 36, 39, 43, 47, 50, 54, 58, 62, 66, 75, 91, 95, 98, 101: The message leaves out the viewport and layout where it stopped. Not fixed yet. call 11, 18, 21, 22, 24, 41, 67, 76, 77, 79, 81, 82, 84, 85, 86, 88, 102, 104: One faulty paragraph makes Blood refuse the whole call, naming the fault. npm passes over it. lint refuses the drawing in both. Not fixed yet. call 80: npm says that its checks stopped, and where. Blood lists the paragraph's fault in that place. Both report the drawing.
+- `limits/bounded-26` call 2, 3, 17, 18: inspectText refuses blocks nested more than 512 deep, and npm checks them. Known limit of Blood. call 9, 19: npm counts the work of a box in units of its own, and stops at another place than Blood, which takes the box from its picture. toSVG gives the same in both. call 13: Blood names a dimension's text by its first line alone, and npm by both. Not fixed yet. call 14, 15: Both refuse the picture, each at a limit of its own: npm's of 500,000,000 characters, or of its work on boxes, and Blood's of 32,000,000 steps, or of characters.
+- `limits/bounded-31` call 80: npm says that its checks stopped, and where. Blood lists the paragraph's fault in that place. Both report the drawing.
 - `limits/bounded-32` call 1: Each engine counts its own work, so they stop at different places. Both stop in time.
-- `limits/bounded-35` call 2: One hatch with no points makes Blood refuse the whole sheet. npm leaves the hatch out. Not fixed yet.
 - `limits/inspect-26` call 1: Each engine counts its own work, so they stop at different places. Both stop in time.
 - `limits/large-bounded-19` call 1, 3: Each engine counts its own work, so they stop at different places. Both stop in time. call 2: npm's list of messages is over 70 MB. Blood gives no verdict on a list that long, so the drawing isn't passed.
 - `limits/large-bounded-26` call 2, 3: inspectText refuses blocks nested more than 512 deep, and npm checks them. Known limit of Blood.
@@ -150,10 +145,9 @@ A call listed here gives another answer in Blood for the reason given. The rest 
 ## Stopped at a limit the test set
 
 A test may give a call a small limit. Each engine counts its work its own way, so where npm stopped, the
-replay lets Blood stop elsewhere or not at all. That was so for 152 calls of 27 tests. npm was asked each of them
+replay lets Blood stop elsewhere or not at all. That was so for 145 calls of 27 tests. npm was asked each of them
 again with its own limits, and Blood is compared with that answer in `data/library/limits/`.
 
-- `blocks/10` call 16
 - `bounded/01` call 9
 - `bounded/08` calls 7, 10
 - `bounded/11` calls 2, 3, 6, 9, 12
@@ -162,10 +156,11 @@ again with its own limits, and Blood is compared with that answer in `data/libra
 - `bounded/19` call 12
 - `bounded/26` calls 3, 4, 5, 8, 9, 10, 13, 16, 17, 18, 46, 50, 51, 124, 125, 126, 129, 130, 131
 - `bounded/27` call 62
-- `bounded/31` calls 1, 2, 5, 6, 7, 11, 12, 13, 17, 18, 20, 23, 24, 25, 29, 30, 31, 32, 35, 38, 39, 42, 43, 44, 48, 49, 50, 54, 55, 57, 60, 61, 62, 66, 67, 68, 72, 73, 74, 75, 78, 79, 80, 81, 84, 85, 86, 90, 91, 92, 93, 96, 97, 98, 99, 102, 103, 104, 105, 108, 109, 110, 111, 114, 115, 117, 120, 123, 124, 127, 128, 130, 133, 134, 136, 139, 140, 141, 142, 145, 146, 148, 151, 152, 154, 157, 158, 159, 160, 163, 164, 165, 169, 170, 171, 175, 176, 178, 181, 182
+- `bounded/31` calls 1, 2, 5, 6, 7, 11, 12, 13, 17, 18, 23, 24, 25, 29, 30, 31, 35, 38, 42, 43, 44, 48, 49, 50, 54, 55, 57, 60, 61, 62, 66, 67, 68, 72, 73, 74, 78, 79, 80, 81, 84, 85, 86, 90, 91, 92, 93, 96, 97, 98, 99, 102, 103, 104, 105, 108, 109, 110, 111, 114, 115, 120, 123, 124, 127, 128, 130, 133, 134, 136, 139, 140, 141, 142, 145, 146, 151, 152, 154, 157, 158, 159, 160, 163, 164, 165, 169, 170, 171, 175, 176, 181, 182
 - `bounded/32` calls 6, 21
 - `bounded/35` calls 1, 2
 - `bounded/37` call 2
+- `blocks/10` call 16
 - `grid-figure/02` call 8
 - `images/23` call 12
 - `inspect/26` call 2006
@@ -180,6 +175,18 @@ again with its own limits, and Blood is compared with that answer in `data/libra
 - `tables/23` call 476
 - `viewport-notes/02` call 12
 - `viewport-notes/06` call 109
+
+## Slower than npm
+
+These calls take Blood longer than the test's limit, because npm stops at a limit on its work and Blood
+works on. Each has a time of its own in `SPEED_ALLOWED` in [library-speed.blood](../library-speed.blood).
+
+- `bounded/19` call 14: 400 dimensions share a prefix of 100,000 letters. npm stops its box after two of them. Blood lays out all 400.
+- `large/bounded-32` call 5, 9: The box of 1,000 paragraphs of 36,000 characters, each of another width. npm stops at paragraph 112. Blood lays out all of them.
+- `large/bounded-32` call 6, 10: The pictures of the same paragraphs. npm refuses them at paragraph 56, and Blood once the picture has 500,000,000 characters.
+
+`large/bounded-26` call 6 and 7 have a time of their own too, but aren't slower than npm. The test had npm
+stop at 5,000,000 characters. Blood goes on to 500,000,000, and npm takes longer than Blood to get there.
 
 ## Recorded again
 

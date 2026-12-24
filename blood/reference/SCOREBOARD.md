@@ -5,7 +5,7 @@ Each track keeps its own row. Cases are test cases ported, failing in Blood, and
 | Track           | Done | Failing | Left        | Notes                                                  |
 | --------------- | ---- | ------- | ----------- | ------------------------------------------------------ |
 | 1 reference     | 225  | 0       | 0           | Scripts. 13 are replaced but not yet deleted. [Below](#the-check-scripts), with the saved runs and calls |
-| 2 drawing-tests | 696  | 0       | 0           | Of 708, with 12 in [DROPPED.md](DROPPED.md#2-drawing-tests). 670 are replayed, 19 written by hand and 7 are the shares of the shape sweep. 556 of the replayed match in full. The other 114 leave out calls: 87 that differ for a reason, 83 the Blood compiler refuses, 537 on values the recording doesn't hold, and in 18 tests all but a sample. 152 calls stopped at a limit their test set, and are compared again without it. [DRAWING-TESTS.md](DRAWING-TESTS.md) has each |
+| 2 drawing-tests | 696  | 0       | 0           | Of 708, with 12 in [DROPPED.md](DROPPED.md#2-drawing-tests). 670 are replayed, 19 written by hand and 7 are the shares of the shape sweep. 557 of the replayed match in full. The other 113 leave out calls: 59 that differ for a reason, 83 the Blood compiler refuses, 537 on values the recording doesn't hold, and in 18 tests all but a sample. 145 calls stopped at a limit their test set, and are compared again without it. [DRAWING-TESTS.md](DRAWING-TESTS.md) has each |
 | 3 reading-tests | 410  | 0       | 0           | Of 414, 4 are in [DROPPED.md](DROPPED.md#3-reading-tests). 380 are replayed and 30 have a test by hand, by case in [READING-TESTS.md](READING-TESTS.md) |
 | 4 builder       | 638  | 0       | 0           | Whole tests, of the 661 replayed for drawing-tests outside `bounded`, so not to be added to row 2. [BUILDER-GAPS.md](../BUILDER-GAPS.md) names the other 23 |
 | 5 command       | 170  | 0       | 0           | Of 276 cases, by case in [COMMAND-TESTS.md](COMMAND-TESTS.md): 109 are saved runs of npm's command, 42 Blood tests and 19 live checks. 106 are in [DROPPED.md](DROPPED.md#5-command) |
@@ -31,13 +31,13 @@ be deleted, and so can `cli-dev-watch-driver.blood`, which only one of them used
 
 ### Calls Blood declined
 
-Of the 127,700 saved library calls, 122,764 give the saved output. Blood gives nothing for the other
-4,936, and [DECLINED.md](DECLINED.md) has the reason for each. `reference-declined_tests.blood` fails
+Of the 127,700 saved library calls, 122,776 give the saved output. Blood gives nothing for the other
+4,924, and [DECLINED.md](DECLINED.md) has the reason for each. `reference-declined_tests.blood` fails
 on a declined call that has none.
 
 | Label | Calls |
 | ----- | ----- |
-| Not a gap | 4,936 |
+| Not a gap | 4,924 |
 | Leftover fast-path limit | 0 |
 | Real gap | 0 |
 

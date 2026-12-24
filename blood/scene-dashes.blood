@@ -109,18 +109,21 @@ priv fn scene_arc_length(m: CadMatrix,l: SceneLook,radius: f64,sweep: f64) -> f6
 priv fn scene_dash_round(mut path: std.bytes.Bytes, p: SceneDashes, m: CadMatrix, l: SceneLook, center: GeoPoint, radius: f64,
     start: f64, sweep: f64, closed: bool) fails { DrawingError } {
     let length = scene_arc_length(m,l,radius,sweep)
-    if length <= 0.0 || (closed && length < p.total) { return }
-    let k = radius*sweep.abs()/length
+    if closed && !(length > 0.0 && length >= p.total) { return }
+    let k = if length > 0.0 { radius*sweep.abs()/length } else { 1.0 }
     let (rx,ry,angle) = scene_round(m,radius)?
-    let flag = cad_flag((sweep > 0.0) == (m.a*m.d >= m.b*m.c),1)
+    let flag = cad_flag(!(sweep < 0.0) == !(m.a*m.d < m.b*m.c),1)
     let arc = "A ${scene_number(rx)?} ${scene_number(ry)?} ${scene_number(angle)?}"
     let way: f64 = if sweep < 0.0 { -1.0 } else { 1.0 }
-    for span in scene_cut(p,length,closed)? {
+    // An arc of no length is one dash.
+    let spans: Vec<GeoPoint> = [GeoPoint { x: 0.0,y: length }]
+    if !(length <= 0.0) { spans = scene_cut(p,length,closed)? }
+    for span in spans {
         if path.len() > SCENE_CHARACTERS { fail drawing_error(SCENE_LONG) }
         let from = span.x*k
         let to = span.y*k
-        let a = scene_pair(m,l,cad_shift(center,cad_vector(start+way*from/radius),radius))?
-        let b = scene_pair(m,l,cad_shift(center,cad_vector(start+way*to/radius),radius))?
+        let a = scene_pair(m,l,cad_shift(center,cad_vector(if radius > 0.0 { start+way*from/radius } else { start }),radius))?
+        let b = scene_pair(m,l,cad_shift(center,cad_vector(if radius > 0.0 { start+way*to/radius } else { start }),radius))?
         if !path.is_empty() { path.push_byte(' ') }
         let large = cad_flag((to-from)/radius > std.f64.PI,1)
         if from == to { path.push_str("M $a L $b") }
@@ -149,6 +152,26 @@ priv struct SceneMark {
     spot: f64 = 0.0
 }
 
+// Whether a linetype's mark has the fields a text or a shape is drawn from.
+priv fn scene_mark_sound(mark: std.json.DocNode) -> bool {
+    if !mark.is_object() { return false }
+    if mark.get("text") is .Some(text) {
+        if !text.is_str() || !scene_number_field(mark.get("height")) || cad_num(mark,"height") <= 0.0 { return false }
+    } else if !scene_whole_field(mark,"glyph") || !cad_field(mark,"file").is_str() || !scene_number_field(mark.get("scale")) ||
+        cad_num(mark,"scale") == 0.0 { return false }
+    if !scene_whole_field(mark,"after") { return false }
+    if mark.get("rotation") is .Some(turn) && !scene_number_field(.Some(turn)) { return false }
+    if mark.get("orient") is .Some(orient) && !lint_has(["relative","upright","absolute"],orient.as_str() ?? "") { return false }
+    if mark.get("style") is .Some(style) && !style.is_str() { return false }
+    let offset = mark.get("offset") ?? return true
+    offset.is_array() && offset.len() == 2 && scene_number_field(offset.at(0)) && scene_number_field(offset.at(1))
+}
+
+priv fn scene_whole_field(n: std.json.DocNode, key: str) -> bool {
+    let v = (n.get(key) ?? return false).as_f64() ?? return false
+    v.is_finite() && v.round() == v
+}
+
 priv fn scene_marked(mut shx: SceneShapes, mut letters: Vec<str>, root: std.json.DocNode, p: SceneDashes, values: [f64], s: Scene,
     m: CadMatrix, l: SceneLook, pen: ScenePen, pts: [GeoPoint], ends: [f64], closed: bool, pieces: [SceneSide]) fails { DrawingError } {
     let length = ends[ends.len()-1]
@@ -173,14 +196,19 @@ priv fn scene_marked(mut shx: SceneShapes, mut letters: Vec<str>, root: std.json
         let placed: Vec<SceneMark> = []
         let scan = marks.elems()
         let any = false
+        // Of two marks at one length only the first is drawn.
+        let used: std.BTreeSet<u64> = std.BTreeSet.new()
         while scan.next(marks) is .Some(mark) {
+            let place = cad_num(mark,"after",-1.0)
+            if !scene_mark_sound(mark) || place < 0.0 || place >= values.len().to_f64() || !used.insert(place.to_u64()) {
+                placed.push(SceneMark {})
+                continue
+            }
             let text = mark.get("text").is_some()
             let glyph: Option<(u64,u64)> = if text { .None } else { scene_glyph(mut shx,mark)? }
             if text || glyph.is_some() { any = true }
-            let after = cad_num(mark,"after")
-            if after < 0.0 || after >= values.len().to_f64() { fail drawing_error("Invalid SVG linetype mark") }
-            let end = offsets[after.to_u64()+1]
-            let last = after.to_u64() == (p.first+values.len()-1)%values.len() && end > 0.0
+            let end = offsets[place.to_u64()+1]
+            let last = place.to_u64() == (p.first+values.len()-1)%values.len() && end > 0.0
             let spot = if last { p.total } else { (((end-shift)%total+total)%total)*p.scale }
             placed.push(SceneMark { text,glyph,last,spot })
         }
@@ -341,9 +369,10 @@ priv struct SceneLine {
 priv fn scene_dashed(mut shx: SceneShapes, root: std.json.DocNode, e: std.json.DocNode, kind: str, s: Scene, m: CadMatrix, l: SceneLook,
     pen: ScenePen, mark: SceneTag, flat: [GeoPoint], sides: [GeoPoint]) -> Option<str> fails { DrawingError } {
     if kind == "arc" || kind == "circle" {
-        let start = cad_num(e,"startAngle")
-        let sweep = if kind == "circle" { 360.0 } else { author_turn(cad_num(e,"endAngle")-start) }
-        let arc = SceneArc { center: cad_point(e,"center"), radius: cad_num(e,"radius"),
+        let whole = kind == "circle"
+        let start = if whole { 0.0 } else { cad_need(e,"startAngle") }
+        let sweep = if whole { 360.0 } else { author_turn(cad_need(e,"endAngle")-start) }
+        let arc = SceneArc { center: cad_point(e,"center"), radius: cad_need(e,"radius"),
             start: start*std.f64.PI/180.0, sweep: sweep*std.f64.PI/180.0 }
         return scene_dash_line(mut shx,root,SceneLine { arc: .Some(arc), closed: kind == "circle" },s,m,l,pen,mark)?
     }
@@ -409,7 +438,7 @@ priv fn scene_dash_course(mut shx: SceneShapes, root: std.json.DocNode, line: Sc
 priv fn scene_dash_along(mut shx: SceneShapes, root: std.json.DocNode, line: SceneLine, pts: [GeoPoint], s: Scene, m: CadMatrix, l: SceneLook,
     pen: ScenePen, mark: SceneTag, p: SceneDashes, shrink: f64) -> Option<str> fails { DrawingError } {
     let .Some(values) = s.patterns.get_view(pen.line) else { return .None }
-    if p.total <= 0.0 { return .None }
+    if !(p.total > 0.0) { return .None }
     let path = std.bytes.Bytes.new()
     let letters: Vec<str> = []
     let closed = line.closed

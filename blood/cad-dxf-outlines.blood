@@ -14,15 +14,37 @@ priv struct CadOutline {
 priv const OUTLINE_ITEMS: u64 = 4096
 priv const OUTLINE_DEPTH: u64 = 8
 
+// Only a number is a number to an outline, and only a pair a point.
+priv fn cad_outline_number(n: std.json.DocNode, key: str) -> f64 {
+    let v = n.get(key) ?? return std.f64.NAN
+    if v.is_number() { cad_num(n,key) } else { std.f64.NAN }
+}
+
+priv fn cad_outline_point(v: Option<std.json.DocNode>) -> GeoPoint {
+    let lost = GeoPoint { x: std.f64.NAN, y: std.f64.NAN }
+    let .Some(n) = v else { return lost }
+    if !n.is_array() { return lost }
+    let out = lost
+    if n.at(0) is .Some(x) && x.is_number() { out.x = x.as_f64() ?? js_number(x) }
+    if n.at(1) is .Some(y) && y.is_number() { out.y = y.as_f64() ?? js_number(y) }
+    out
+}
+
+priv fn cad_outline_add(mut o: CadOutline, pt: GeoPoint) {
+    if pt.x.is_finite() && pt.y.is_finite() { cad_include(mut o.box, pt) }
+}
+
 priv fn cad_segment(mut o: CadOutline, a: GeoPoint, b: GeoPoint) {
-    cad_include(mut o.box, a)
-    cad_include(mut o.box, b)
-    if (a.y > 0.0 && b.y > 0.0) || (a.y < 0.0 && b.y < 0.0) { return }
+    cad_outline_add(mut o, a)
+    cad_outline_add(mut o, b)
+    if !((a.y <= 0.0 && b.y >= 0.0) || (a.y >= 0.0 && b.y <= 0.0)) { return }
     if a.y == b.y {
+        if !a.x.is_finite() || !b.x.is_finite() { return }
         o.left = std.f64.min(o.left, std.f64.min(a.x, b.x))
         o.right = std.f64.max(o.right, std.f64.max(a.x, b.x))
     } else {
         let x = a.x+(b.x-a.x)*(-a.y)/(b.y-a.y)
+        if !x.is_finite() { return }
         o.left = std.f64.min(o.left, x)
         o.right = std.f64.max(o.right, x)
     }
@@ -33,20 +55,20 @@ priv fn cad_outline_poly(mut o: CadOutline, m: CadMatrix, e: std.json.DocNode) f
     let bulges = cad_field(e, "bulges")
     let vertices = points.elems()
     let arcs = bulges.elems()
-    let first = cad_pair(vertices.next(points) ?? fail drawing_error("Empty leader outline polyline"))
+    let first = cad_outline_point(.Some(vertices.next(points) ?? return))
     let a = first
     let n = std.num.min(points.len(), OUTLINE_ITEMS)
     let stop = if n > 2 && cad_bool(e, "closed") { n+1 } else { n }
     for i in 1..stop {
         let b = first
-        if i < n { if vertices.next(points) is .Some(pt) { b = cad_pair(pt) } }
+        if i < n { if vertices.next(points) is .Some(pt) { b = cad_outline_point(.Some(pt)) } }
         let bulge = if arcs.next(bulges) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
         if bulge == 0.0 { cad_segment(mut o, cad_map(m, a), cad_map(m, b)) }
         else {
             let dx = b.x-a.x
             let dy = b.y-a.y
             let chord = js_hypot(dx, dy)
-            if chord == 0.0 { a = b; continue }
+            if !(chord > 0.0) { a = b; continue }
             let off = (1.0-bulge*bulge)/(2.0*bulge)*(chord/2.0)
             let center = GeoPoint { x: (a.x+b.x)/2.0-dy/chord*off, y: (a.y+b.y)/2.0+dx/chord*off }
             let radius = js_hypot(a.x-center.x, a.y-center.y)
@@ -64,14 +86,15 @@ priv fn cad_outline_poly(mut o: CadOutline, m: CadMatrix, e: std.json.DocNode) f
 }
 
 priv fn cad_outline_round(mut o: CadOutline, m: CadMatrix, e: std.json.DocNode, ellipse: bool) {
-    let center = cad_point(e, "center")
+    let center = if ellipse { cad_point(e, "center") } else { cad_outline_point(e.get("center")) }
     let axis = cad_point(e, "majorAxis")
     let ratio = cad_num(e, "ratio")
-    let radius = cad_num(e, "radius")
-    let start = if ellipse { cad_round(cad_num(e, "startParameter")) } else { cad_num(e, "startAngle") }
-    let finish = if ellipse { cad_round(cad_num(e, "endParameter")) } else { cad_num(e, "endAngle") }
+    let radius = cad_outline_number(e, "radius")
+    let whole = cad_str(e, "kind") == "circle"
+    let start = if ellipse { cad_round(cad_num(e, "startParameter")) } else if whole { 0.0 } else { cad_outline_number(e, "startAngle") }
+    let finish = if ellipse { cad_round(cad_num(e, "endParameter")) } else if whole { 360.0 } else { cad_outline_number(e, "endAngle") }
     let sweep = author_turn(finish-start)
-    if sweep == 0.0 { sweep = 360.0 }
+    if sweep == 0.0 || sweep.is_nan() { sweep = 360.0 }
     let steps: u64 = if ellipse { 32 } else { 64 }
     let last = center
     for i in 0..steps+1 {
@@ -172,7 +195,7 @@ priv fn cad_outline_walk(mut o: CadOutline, root: std.json.DocNode, p: CadPlan, 
         read += 1
         if read > OUTLINE_ITEMS { break }
         match cad_str(e, "kind") {
-            "line" => cad_segment(mut o, cad_map(m, cad_point(e, "from")), cad_map(m, cad_point(e, "to"))),
+            "line" => cad_segment(mut o, cad_map(m, cad_outline_point(e.get("from"))), cad_map(m, cad_outline_point(e.get("to")))),
             "polyline" => {
                 read += std.num.min(cad_count(e, "points"), OUTLINE_ITEMS)
                 cad_outline_poly(mut o, m, e)?
@@ -186,6 +209,7 @@ priv fn cad_outline_walk(mut o: CadOutline, root: std.json.DocNode, p: CadPlan, 
             },
             "insert" => {
                 if open.len() > OUTLINE_DEPTH { continue }
+                if p.drawn && !p.by_name.contains(author_key(cad_str(e, "block"))) { continue }
                 let j = cad_leader_block(p, cad_str(e, "block"))?
                 if open.contains(j) { continue }
                 let at = cad_point(e, "at")
