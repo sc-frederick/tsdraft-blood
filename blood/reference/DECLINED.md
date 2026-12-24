@@ -2,7 +2,7 @@
 
 The saved calls in `calls/` came from a TypeScript package that asked Blood first. Where Blood gave
 nothing, TypeScript answered or refused in its place. TypeScript is gone, so each such call needs a
-reason. 4,925 of the 127,700 calls still give nothing.
+reason. 4,924 of the 127,700 calls still give nothing.
 
 Each group has the function, why it declined and how many calls. `reference-declined_tests.blood` reads
 this page. It fails when a declined call is not here, when a call here is answered now, when a count is
@@ -182,12 +182,12 @@ The command says which, points to `--help` and exits with 64, as npm's does. Sho
 
 - `cli-options` 198-208 307 1205-1207 1215 1216 1231 1232 1240-1245 1253 1268 1290 1291 1299-1301 1309-1316 1324 1326 1334 1342-1344 1352-1355 1370 1378 1386 1394-1396 1404-1409 1417 1432 1440 1441 1449 1478-1480 1488 1489 1504-1506 1514-1519 1527-1535 1543 1565 1566 1574 1575 1583-1588 1603-1610 1618 1619 1627 1628 1643 1651 1666 1674-1677 1692 1693 1701-1704 1712 1720-1723 1731-1737 1745 1753 1754 1762-1767 1782 1797-1805 1813 1821 1836 1844 1859-1862 1870 1892 1900 1908 1916-1919 1941 1942 1950-1953 1968 1983 1991-1995 2010 2011 2019 2020 2028 2043 2044 2094-2096 2118 2119 2127-2129 2137 2145-2151 2166 2181 2182 2197 2212-2218 2226-2228 2250-2253 2261-2269 2277 2278 2286 2294 2295 2303-2306
 
-### plot, vectors, path and svg_parse: an SVG that tsdraft did not draw (90)
+### plot, vectors, path and svg_parse: an SVG that tsdraft did not draw (89)
 
-Pictures changed by hand: other elements, paths and attributes. All 90 were put to `svgToPDF` of TypeScript 0.9.1. It makes a PDF of `path` 0 1 9 and `page` 64, and Blood makes the same one, byte for byte. It refuses the other 86. Blood refuses them too, 84 in the same words. For `path` 49 50, an arc with a radius of 1e30, TypeScript names the number that a page can't hold and Blood names the arc. Shown by `reference-declined-reads_tests.blood` and runs `plot`.
+Pictures changed by hand: other elements, paths and attributes. All 89 were put to `svgToPDF` of TypeScript 0.9.1. It makes a PDF of `path` 0 1 and `page` 64, and Blood makes the same one, byte for byte. It refuses the other 86. Blood refuses them too, 84 in the same words. For `path` 49 50, an arc with a radius of 1e30, TypeScript names the number that a page can't hold and Blood names the arc. Shown by `reference-declined-reads_tests.blood` and runs `plot`.
 
 - `page` 64 74 76 78 79 81 82 84 85 87 88 90 91 93 94 96 97 99 100 102 103 105 106 108 109 111 112 114 115
-- `path` 0 1 9 20 22 24-26 28-30 32-34 36-38 40-42 44-46 48-50 53 54 56-58 60-62 64
+- `path` 0 1 20 22 24-26 28-30 32-34 36-38 40-42 44-46 48-50 53 54 56-58 60-62 64
 - `svg-parser` 5 7-16 18 19 21 22 24-28 30 31 33 34 36 37
 
 ### paragraph: a list numbered past 1,000,000,000,000,000, or by no number (12)

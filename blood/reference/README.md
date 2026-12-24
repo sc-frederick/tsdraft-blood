@@ -72,7 +72,7 @@ input, with its keys sorted, and the replay sorts Blood's before it compares. A 
 keys in another order, never give another value. `node blood/reference/record-reads.mjs NAME` works
 them out again, from the inputs alone.
 
-Blood gives nothing for 4,925 of the 127,700 calls, 3.9%. [DECLINED.md](DECLINED.md) has the reason for
+Blood gives nothing for 4,924 of the 127,700 calls, 3.9%. [DECLINED.md](DECLINED.md) has the reason for
 each, and a test holds that page to the calls.
 
 ## Program runs
@@ -202,7 +202,7 @@ The saved library calls, 127,700 in `calls/`:
 | ---- | ----: |
 | `tsdraft_import_*`, compared with keys sorted | 906 |
 | Outputs over 8 KB, compared by SHA-256, which lets nothing pass | 1,405 |
-| Calls Blood gives nothing for, by [reason](DECLINED.md) | 4,925 |
+| Calls Blood gives nothing for, by [reason](DECLINED.md) | 4,924 |
 
 The saved runs, 5,323 in `runs/`:
 

@@ -31,13 +31,13 @@ be deleted, and so can `cli-dev-watch-driver.blood`, which only one of them used
 
 ### Calls Blood declined
 
-Of the 127,700 saved library calls, 122,775 give the saved output. Blood gives nothing for the other
-4,925, and [DECLINED.md](DECLINED.md) has the reason for each. `reference-declined_tests.blood` fails
+Of the 127,700 saved library calls, 122,776 give the saved output. Blood gives nothing for the other
+4,924, and [DECLINED.md](DECLINED.md) has the reason for each. `reference-declined_tests.blood` fails
 on a declined call that has none.
 
 | Label | Calls |
 | ----- | ----- |
-| Not a gap | 4,925 |
+| Not a gap | 4,924 |
 | Leftover fast-path limit | 0 |
 | Real gap | 0 |
 
