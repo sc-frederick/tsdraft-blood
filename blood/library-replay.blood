@@ -26,6 +26,10 @@ pub struct ReplayReport {
     pub untyped: u64 = 0
     /// Calls with an argument JSON cannot hold, such as a getter or a list with holes.
     pub unfit: u64 = 0
+    /// Steps of TypeScript's own work, which only feed a later call of the test.
+    pub inner: u64 = 0
+    /// Inspections that a test stops after so many steps. The two engines count their own.
+    pub budget: u64 = 0
     pub wrong: Vec<str> = []
 }
 
@@ -37,6 +41,7 @@ priv struct Replay {
     priv open: u64 = 0
     /// Builders that a call the driver cannot make left behind the reference.
     priv behind: Set<str> = Set.new()
+    priv reads: ReplayReads = ReplayReads {}
 }
 
 priv fn replay_known(n: std.json.DocNode, names: [str]) fails { Untyped } {
@@ -393,24 +398,10 @@ priv fn replay_difference(step: std.json.DocNode, answer: Answer) -> Option<str>
             if mark == "undefined" { return if got == "null" { .None } else { .Some("gives $got, wanted nothing") } }
             if mark == "value" { return reference.compare_json("library/values/$id.json",got) }
             let .Some(n) = result else { return .None }
-            if mark == "object" { return replay_object_difference(n,got) }
-            reference.json_difference(standard_raw(n),got)
+            let raw = standard_raw(n)
+            reference.json_difference(if raw.contains("\"$$\":\"object\"") { replay_plain(n) } else { raw },got)
         }
     }
-}
-
-// An object with functions, such as a view: its functions are methods in Blood.
-priv fn replay_object_difference(n: std.json.DocNode, got: str) -> Option<str> {
-    let fields = n.get("fields") ?? return .Some("a damaged object")
-    let want = "{"
-    let it = fields.fields()
-    while it.next(fields) is .Some(field) {
-        if replay_mark(field.value) == "function" { continue }
-        if want.len() > 1 { want.push(",") }
-        want.push("${std.json.encode(field.key_str())}:${standard_raw(field.value)}")
-    }
-    want.push("}")
-    reference.json_difference(want,got)
 }
 
 // Notes on a step whose arguments are values no JSON holds. Whatever Blood reads is JSON.
@@ -435,6 +426,7 @@ priv fn replay_steps(mut r: Replay, steps: std.json.DocNode) needs { std.sys.Fs,
     while it.next(steps) is .Some(step) {
         let name = lint_str(step,"fn")
         if name == "$$limit" || name == "$$more" { continue }
+        if lint_has(REPLAY_INNER,name) { r.report.inner += 1; continue }
         if replay_unfit(step) {
             r.report.unfit += 1
             if step.get("on") is .Some(on) && step.get("error").is_none() { let _ = r.behind.insert(on.as_str() ?? "") }
@@ -443,9 +435,17 @@ priv fn replay_steps(mut r: Replay, steps: std.json.DocNode) needs { std.sys.Fs,
         let text = replay_arguments(step)?
         let args = std.json.Doc.parse(text) ?? fail .Missing { why:"Damaged arguments of $name" }
         let start = std.sys.Clock.now()
-        if step.get("on") is .Some(on) { replay_drawn(mut r,step,name,on.as_str() ?? "",args.root())? }
+        if name == "readDXF" { edits_keep(mut r.reads,step)? }
+        if name == "editDrawing" { replay_edit(mut r,r.reads.clone(),step,args.root())? }
+        else if name == "drawCallouts" { replay_draw_callouts(mut r,step,args.root()) }
+        else if step.get("on") is .Some(on) { replay_drawn(mut r,step,name,on.as_str() ?? "",args.root())? }
         else {
-            let answer = replay_call(name,args.root())
+            let answer = replay_inspect_answer(step,name,args.root()) ?? replay_call(name,args.root())
+            if name.ends_with("Within") && name.starts_with("inspect") && step.get("result") is .Some(result) {
+                if walk_replay_stopped(replay_whole_value(result)?) && !(answer is .Refused(_)) {
+                    if replay_difference(step,answer).is_some() { r.report.budget += 1; continue }
+                }
+            }
             replay_judge(mut r,step,move answer)
         }
         if step.get("ms") is .Some(limit) {
@@ -462,4 +462,12 @@ pub fn replay_test(name: str) -> ReplayReport needs { std.sys.Fs, std.sys.Clock 
     let r = Replay {}
     replay_steps(mut r,cad_field(doc.root(),"steps"))?
     r.report
+}
+
+/// Fail unless every call of a recorded test gives what the reference gave.
+pub fn library_case(name: str) needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { reference.Failure } {
+    let report = replay_test(name)?
+    let out = ""
+    for why in report.wrong { out.push("$why\n") }
+    if !out.is_empty() { std.test.fail_msg("$name: $out") }
 }
