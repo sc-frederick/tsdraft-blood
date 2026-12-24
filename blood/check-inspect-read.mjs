@@ -254,6 +254,22 @@ try {
     });
     const view = await load(sheet.build());
     both(format + " viewport", view, { warnOnScreening: true, checkLeaderTips: true });
+
+    for (const [paperUnits, plotScale] of [
+      [0, 0.5],
+      [1, 25.4],
+      [0, 1 / 25.4],
+    ]) {
+      const page = { media: "CUSTOM", paperSize: [279.4, 215.9], plotRotation: 0 };
+      const layouts = view.layouts.map((l) => ({ ...l, ...page, paperUnits, plotScale }));
+      const all = [...view.model.entities, ...layouts.flatMap((l) => l.entities ?? [])];
+      const added = new Set(all.map((e) => e.handle));
+      const read = { ...view, layouts };
+      const label = format + " plot scale " + plotScale;
+      both(label, read, { warnOnScreening: true, checkLeaderTips: true });
+      compare(label + " added", "inspect-read", read, { added, checkLeaderTips: true });
+    }
+
     const noShaft = structuredClone(view);
 
     for (const item of noShaft.layouts.flatMap((l) => l.entities ?? [])) {
@@ -284,6 +300,17 @@ try {
     );
 
     compare(format + " added in views", "inspect-read", floor, { added, handles: added });
+
+    for (const [paperUnits, plotScale] of [
+      [0, 0.5],
+      [1, 25.4],
+      [1, 40],
+    ]) {
+      const layouts = floor.layouts.map((l) => ({ ...l, paperUnits, plotScale }));
+      const label = format + " added at plot scale " + plotScale;
+      compare(label, "inspect-read", { ...floor, layouts }, { added, handles: added });
+    }
+
     const small = createDrawing({ units: "ft" });
     small.text([0, 0], "NEW", { height: 1.5 });
     small.layout("Civil", { paper: "ARCH D" }, (v) =>

@@ -4,7 +4,16 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { capHeightOf, createDrawing, FONTS, measureText, toSVG, type Font } from "tsdraft";
+import {
+  capHeightOf,
+  createDrawing,
+  FONTS,
+  measureText,
+  readDXF,
+  toDXF,
+  toSVG,
+  type Font,
+} from "tsdraft";
 import {
   capHeight,
   faces,
@@ -305,6 +314,34 @@ test("a TrueType font's bold file is found beside its own, and the PDF is given 
     "Arial Bold": join(dir, "arialbd.ttf"),
   });
 });
+
+test(
+  "a mixed-unit sheet keeps the same PNG pen width at the one-pixel minimum",
+  { skip: pngUnavailable() ?? false },
+  async () => {
+    const d = createDrawing({ units: "in" });
+    d.layout("Plan", { paper: "ANSI B" }, () => {
+      d.line([1, 5], [16, 5], { lineweight: 0.5 });
+    });
+    const read = await readDXF(toDXF(d.build()), { geometry: true });
+
+    for (const [paperUnits, plotScale] of [
+      [0, 1],
+      [1, 25.4],
+    ] as const) {
+      const layout = { ...read.layouts[0]!, paperUnits, plotScale };
+      const svg = toSVG({ ...read, layouts: [layout] }, { layout: "Plan" });
+      const { png } = await toPNG(svg, 850);
+      const pixels = decode(png);
+      let inkWidth = 0;
+
+      for (let y = 0; y < pixels.height; y++) inkWidth += 1 - pixels.at(425, y) / 255;
+
+      // The 0.25 mm default pen widens to one pixel. This line is twice as wide.
+      assert.ok(Math.abs(inkWidth - 2) < 0.1, `scale ${plotScale} printed ${inkWidth} pixels`);
+    }
+  },
+);
 
 /** Pixels to a drawing unit in the pictures below, which are 60 units wide. */
 const SCALE = 50;

@@ -8,6 +8,7 @@ import type {
   WorkbookAnswer,
   WorkbookFrame,
 } from "tsdraft";
+import { sheetPlotScale } from "./framed.ts";
 import { workbookKey } from "./workbook-key.ts";
 
 export { workbookKey };
@@ -152,7 +153,11 @@ export class WorkbookReviews {
 /** A crop on paper. Keep the SVG's upward drawing coordinates and mark the frame
  * in the downward coordinates of its viewBox. Only the hexadecimal handle is printed. */
 export function workbookCrop(svg: string, frame: WorkbookView): string {
-  const [x, bottom, right, top] = frame.box;
+  const scale = sheetPlotScale(svg);
+  const x = frame.box[0] * scale;
+  const bottom = frame.box[1] * scale;
+  const right = frame.box[2] * scale;
+  const top = frame.box[3] * scale;
   const width = right - x;
   const height = top - bottom;
   const size = Math.max(width, height);

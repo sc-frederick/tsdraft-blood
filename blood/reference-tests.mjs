@@ -3,6 +3,7 @@
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import * as reference from "../src/index.ts";
+import { registerAuditEditors } from "./edit-audit.mjs";
 import { wasmEngine } from "./wasm.mjs";
 
 async function selected(backend) {
@@ -18,7 +19,12 @@ async function selected(backend) {
   return wasmEngine(readFileSync(new URL("./dist/tsdraft.wasm", import.meta.url)));
 }
 
-export const engine = await selected(process.env.TSDRAFT_BACKEND);
+const built = await selected(process.env.TSDRAFT_BACKEND);
+
+// fallbacks.mjs loads the counter before this file.
+export const engine = process.env.TSDRAFT_FALLBACKS
+  ? (await import("./fallback-preload.mjs")).counted(built, registerAuditEditors)
+  : built;
 
 const original = new URL("../src/index.ts", import.meta.url).href;
 const tests = new URL("../test/", import.meta.url).href;
