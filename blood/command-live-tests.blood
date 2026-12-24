@@ -1,0 +1,273 @@
+// What only a built command can show: `dev` over HTTP, streams that fail, a
+// limit on file sizes, and that ending the command ends the drawing.
+//
+//   blood build tsdraft.command_live.main --dev -o dist/command-live-check
+//   dist/command-live-check dist/tsdraft
+namespace tsdraft
+
+// Each check is a script that prints what went wrong, or nothing.
+priv const DLV_START: str = """
+    cd "$$0"
+    pid=
+    trap '[ -z "$$pid" ] || kill "$$pid" 2> kill.txt' EXIT
+    fail() { echo "$$1"; exit; }
+    has() { case "$$1" in *"$$2"*) ;; *) fail "$$3: $$1";; esac; }
+    code() { [ "$$1" = "$$2" ] || fail "$$3: exit code $$1, $$(cat err.txt)"; }
+    wait_for() { for i in $$(seq 300); do grep -q "$$2" "$$1" && return; sleep 0.1; done; fail "$$1 never said $$2: $$(cat "$$1" err.txt)"; }
+    serve() {
+        : > dev.txt
+        bin/tsdraft dev "$$@" > dev.txt 2> err.txt &
+        pid=$$!
+        wait_for dev.txt '^build 1 '
+        url=$$(sed -n 's/.*\\(http:[^ ]*\\).*/\\1/p' dev.txt)
+        session=$$(curl -s "$$url/state.json" | sed 's/.*"session":"\\([^"]*\\)".*/\\1/')
+    }
+    end() { kill "$$pid"; wait "$$pid"; pid=; }
+    status() { curl -s -o body.txt -w '%{http_code}' "$$url$$1"; }
+
+    """
+
+priv fn dlv_checks() -> Vec<(str,str)> { [
+    ("dev answers with the build after n, the calls of it, and no other build's", """
+        serve project/drawing.blood
+        has "$$(curl -s "$$url/state.json?after=0")" '"max":[10,1]' "Build 1"
+        [ "$$(status "/calls.json?session=$$session&build=1")" = 200 ] || fail "No calls"
+        has "$$(cat body.txt)" '"entities":["project/drawing.blood:5","project/drawing.blood:6"]' "Calls"
+        [ "$$(status "/calls.json?session=$$session&build=2")" = 409 ] || fail "It has calls of a build to come"
+        (sleep 0.5; echo 'pub const WIDE: f64 = 20.0' > next.txt; mv next.txt shared/helper.blood) &
+        next=$$(curl -s -m 60 -D head.txt "$$url/state.json?after=1&session=$$session")
+        has "$$next" '"build":2' "After an include outside the project was saved"
+        has "$$next" '"max":[20,1]' "After an include outside the project was saved"
+        has "$$(cat head.txt)" "x-tsdraft-session: $$session" "The headers"
+        sleep 1
+        [ "$$(grep -c '^build ' dev.txt)" = 2 ] || fail "One save built more than once: $$(cat dev.txt)"
+        end
+        """),
+    ("dev builds an include in a folder it can't list", """
+        [ "$$(id -u)" != 0 ] || fail skip
+        chmod 111 locked
+        serve locked.blood
+        has "$$(curl -s "$$url/state.json")" '"max":[10,0]' "The build"
+        end
+        chmod 755 locked
+        """),
+    ("dev draws an image once it is there", """
+        bin/tsdraft render plan.json --width 20 --out dots > out.txt 2>&1 || fail "$$(cat out.txt)"
+        serve image.blood
+        has "$$(curl -s "$$url/state.json")" 'is not at' "With no image"
+        (sleep 0.5; cp dots/plan.png late.png) &
+        next=$$(curl -s -m 60 "$$url/state.json?after=1&session=$$session")
+        case "$$next" in *'is not at'*) fail "It wasn't read: $$next";; esac
+        has "$$next" '"build":2' "With the image"
+        end
+        """),
+    ("dev draws an xref once its file is there, and an edit's changes when asked", """
+        serve host.dxf
+        has "$$(curl -s "$$url/state.json")" '"warnings":1' "With no xref"
+        curl -s "$$url/drawing.svg" > first.svg
+        (sleep 0.5; cp later.dxf base.dxf) &
+        has "$$(curl -s -m 60 "$$url/state.json?after=1&session=$$session")" '"build":2' "With the xref"
+        curl -s "$$url/drawing.svg" > next.svg
+        grep -q BACKGROUND first.svg && fail "It drew a file that wasn't there"
+        grep -q BACKGROUND next.svg || fail "The xref isn't drawn"
+        end
+        serve rev.blood
+        state=$$(curl -s "$$url/state.json")
+        has "$$state" "&changes=1" "The edit"
+        [ "$$(status "/drawing.svg?session=$$session&build=1&changes=1")" = 200 ] || fail "No picture of the changes"
+        grep -q 'data-change="erased"' body.txt || fail "Nothing is marked as erased"
+        [ "$$(status "/drawing.svg?session=$$session&build=1&layout=Sheet&changes=1")" = 200 ] || fail "No sheet of the changes"
+        [ "$$(status "/drawing.svg?session=$$session&build=1")" = 200 ] || fail "No picture"
+        grep -q data-change body.txt && fail "The edited drawing has marks"
+        end
+        """),
+    ("dev recovers from a drawing that never ends", """
+        cp project/drawing.blood turn.blood
+        sed -i 's/..\\/shared/shared/' turn.blood
+        cp turn.blood good.blood
+        serve turn.blood --timeout 3000
+        (sleep 0.3; cp loop.blood next.txt; mv next.txt turn.blood) &
+        next=$$(curl -s -m 60 "$$url/state.json?after=1&session=$$session")
+        has "$$next" 'took longer than 3000 ms' "The loop"
+        has "$$next" '"shownBuild":1' "The loop"
+        (sleep 0.3; cp good.blood next.txt; mv next.txt turn.blood) &
+        has "$$(curl -s -m 60 "$$url/state.json?after=2&session=$$session")" '"ok":true' "The mended drawing"
+        end
+        """),
+    ("dev plots the set, and not a drawing that draws what doesn't plot", """
+        serve sheet.blood
+        [ "$$(status /drawing.pdf)" = 200 ] && [ "$$(head -c 5 body.txt)" = %PDF- ] || fail "No PDF: $$(head -c 200 body.txt)"
+        [ "$$(status "/drawing.pdf?layout=No%20such")" = 404 ] || fail "It plots a sheet that isn't there"
+        end
+        serve sheet.blood --draw-no-plot
+        has "$$(curl -s "$$url/state.json")" '--draw-no-plot' "The state"
+        [ "$$(status /drawing.pdf)" = 409 ] || fail "It plots with --draw-no-plot"
+        end
+        """),
+    ("dev answers this machine's own pages only, and shows the last good drawing while a build fails", """
+        cp plan.json good.json
+        serve plan.json
+        asked() { curl -s -o body.txt -w '%{http_code}' "$$@"; }
+        [ "$$(asked -H 'Host: 127.0.0.1.example' "$$url/state.json")" = 403 ] || fail "It answers under another name"
+        [ "$$(asked -H 'Sec-Fetch-Site: cross-site' "$$url/state.json")" = 403 ] || fail "It answers another site's page"
+        [ "$$(asked -X POST "$$url/")" = 405 ] || fail "It takes a POST"
+        [ "$$(status '/state.json?after=-1')" = 400 ] || fail "It takes a build of -1"
+        [ "$$(status '/state.json?after=1&timeout=30')" = 202 ] || fail "A wait doesn't end"
+        [ "$$(status /missing)" = 404 ] || fail "It has /missing"
+        [ "$$(status /)" = 200 ] || fail "It has no page"
+        has "$$(cat body.txt)" "<html" "The page"
+        bin/tsdraft dev plan.json --port "$${url##*:}" > out.txt 2>&1 && fail "Two servers share a port"
+        has "$$(cat out.txt)" "is in use. Give another --port" "A second server"
+        curl -s -N "$$url/events" > events.txt &
+        listener=$$!
+        bin/tsdraft render plan.json --out same > out.txt 2>&1 || fail "$$(cat out.txt)"
+        curl -s "$$url/drawing.svg" > first.svg
+        curl -s "$$url/drawing.png" > first.png
+        cmp first.svg same/plan.svg && cmp first.png same/plan.png || fail "Its pictures aren't render's"
+        (sleep 0.3; echo '{' > next.txt; mv next.txt plan.json) &
+        next=$$(curl -s -m 60 "$$url/state.json?after=1&session=$$session")
+        has "$$next" '"ok":false' "The broken file"
+        has "$$next" '"shownBuild":1' "The broken file"
+        status /drawing.svg > code.txt
+        cmp first.svg body.txt || fail "The last good drawing went"
+        (sleep 0.3; cp good.json next.txt; mv next.txt plan.json) &
+        has "$$(curl -s -m 60 "$$url/state.json?after=2&session=$$session")" '"ok":true' "The mended file"
+        sleep 0.5
+        end
+        wait "$$listener"
+        [ "$$(grep -c '^event: build' events.txt)" = 3 ] || fail "A page heard: $$(cut -c 1-200 events.txt)"
+        """),
+    ("dev ends when its reader goes, fails on a full disk and outlives stderr", """
+        [ -e /dev/full ] || fail skip
+        (bin/tsdraft dev project/drawing.blood 2> err.txt; echo $$? > code.txt) | head -n 1 > dev.txt
+        code "$$(cat code.txt)" 0 "With no reader"
+        [ ! -s err.txt ] || fail "With no reader it says $$(cat err.txt)"
+        bin/tsdraft dev project/drawing.blood > /dev/full 2> err.txt
+        code $$? 1 "With a full disk"
+        has "$$(cat err.txt)" "tsdraft: stdout could not be written: " "With a full disk"
+        bin/tsdraft dev project/drawing.blood > dev.txt 2> /dev/full &
+        pid=$$!
+        wait_for dev.txt '^build 1  ok'
+        end
+        code $$? 0 "With stderr full"
+        """),
+    ("only stdout that fails changes a render's exit code", """
+        [ -e /dev/full ] || fail skip
+        bin/tsdraft render plan.json --json > /dev/full 2> err.txt
+        code $$? 1 "A report"
+        has "$$(cat err.txt)" "tsdraft: stdout could not be written: " "A report"
+        bin/tsdraft --help > out.txt 2> /dev/full; code $$? 0 "Help with stderr full"
+        bin/tsdraft --help > /dev/full 2> err.txt; code $$? 1 "Help"
+        bin/tsdraft draw > /dev/full 2> err.txt; code $$? 64 "Misuse with stdout full"
+        bin/tsdraft draw > out.txt 2> /dev/full; code $$? 64 "Misuse with stderr full"
+        bin/tsdraft dev plan.json --port 65536 > out.txt 2> /dev/full; code $$? 64 "A wrong port with stderr full"
+        (bin/tsdraft render plan.json --json 2> err.txt; echo $$? > code.txt) | head -c 20 > out.txt
+        code "$$(cat code.txt)" 0 "With its reader gone"
+        [ ! -s err.txt ] || fail "With its reader gone it says $$(cat err.txt)"
+        """),
+    ("a picture that can't be written whole leaves the old one and nothing else", """
+        mkdir small
+        echo "an earlier PNG" > small/plan.png
+        (trap '' XFSZ; ulimit -f 4; bin/tsdraft render plan.json --out small --width 1600 --json > out.txt 2> err.txt; echo $$? > code.txt)
+        code "$$(cat code.txt)" 1 "The render"
+        has "$$(cat out.txt)" "Could not write" "The report"
+        [ "$$(cat small/plan.png)" = "an earlier PNG" ] || fail "The old picture went"
+        for name in small/* small/.*; do
+            case "$$name" in small/plan.png|small/plan.svg|small/.|small/..|'small/.*') ;; *) fail "It left $$name";; esac
+        done
+        """),
+    ("a drawing that never ends goes with the command, however that goes", """
+        for signal in KILL HUP TERM; do
+            bin/tsdraft render loop.blood --timeout 600000 > out.txt 2>&1 &
+            pid=$$!
+            for i in $$(seq 300); do pgrep -f "$$PWD/cache/programs-2/built/" > left.txt && break; sleep 0.1; done
+            [ -s left.txt ] || fail "It never started: $$(cat out.txt)"
+            kill -s $$signal "$$pid" 2> kill.txt
+            wait "$$pid" 2> kill.txt
+            pid=
+            for i in $$(seq 50); do pgrep -f "$$PWD/cache/programs-2/built/" > left.txt || break; sleep 0.1; done
+            [ ! -s left.txt ] || fail "SIG$$signal leaves the drawing running"
+        done
+        """),
+    ("a render that is ended keeps a DXF that is there whole", """
+        bin/tsdraft render sheet.blood --out one > out.txt 2>&1 || fail "$$(cat out.txt)"
+        echo "an earlier DXF" > kept.dxf
+        for wait in 0.02 0.05 0.1 0.15 0.2 0.3; do
+            bin/tsdraft render sheet.blood --dxf kept.dxf --pdf --width 3000 --out one > out.txt 2>&1 &
+            pid=$$!
+            sleep $$wait
+            kill "$$pid" 2> kill.txt
+            wait "$$pid" 2> kill.txt
+            pid=
+            [ "$$(cat kept.dxf)" = "an earlier DXF" ] || [ "$$(tail -n 1 kept.dxf | tr -d '\\r')" = EOF ] || fail "After $$wait s the DXF is torn"
+            for name in one/*.png; do
+                [ "$$(tail -c 8 "$$name" | head -c 4)" = IEND ] || fail "After $$wait s $$name is torn"
+            done
+        done
+        """),
+] }
+
+priv const DLV_SHEET: str = """
+    pub fn drawing() -> DrawingBuilder fails { DrawingError } {
+        let d = create_drawing(units: "ft")
+        for i in 0..200 { d.circle((i.to_f64(), 5.0), 3.0) }
+        d.layout("A-1", paper: "ANSI B") { d, sheet => d.viewport((1.0, 1.0), 14.0, 8.0, center: (100.0, 5.0), ratio: 240.0) }
+        d
+    }
+    """
+
+priv fn dlv_files(dir: str) needs { std.sys.Fs } fails { DrawingError,std.sys.IoError } {
+    for name in ["project","shared","locked"] { std.sys.Fs.make_dir_all("$dir/$name")? }
+    let line = "pub fn drawing() -> DrawingBuilder {\n    let d = create_drawing()\n    d.line((0.0, 0.0), (WIDE, 0.0))\n    d\n}\n"
+    let plan = cases_plan()?
+    let host = create_drawing()
+    host.line((0.0,0.0),(4.0,0.0))
+    host.xref("BASE","base.dwg",attach: true)
+    host.insert("BASE",(0.0,0.0))
+    let base = create_drawing()
+    base.text((0.0,2.0),"BACKGROUND",height: 1.0)
+    let small = create_drawing()
+    small.circle((0.0,0.0),1.0)
+    for (name,text) in [("shared/helper.blood","pub const WIDE: f64 = 10.0\n"),("locked/helper.blood","pub const WIDE: f64 = 10.0\n"),
+        ("project/drawing.blood","// include ../shared/helper.blood\npub fn drawing() -> DrawingBuilder {\n    let d = create_drawing()\n\n    d.line((0.0, 0.0), (WIDE, 0.0))\n      d.circle((0.0, 0.0), 1.0)\n    d\n}\n"),
+        ("locked.blood","// include locked/helper.blood\n$line"),
+        ("loop.blood","pub fn drawing() -> DrawingBuilder {\n    let d = create_drawing()\n    let i = 0u64\n    while i < 1 { i = 0u64 }\n    d\n}\n"),
+        ("image.blood","pub fn drawing() -> DrawingBuilder {\n    let d = create_drawing()\n    d.image(\"late.png\", (0.0, 0.0), ImageOptions { pixels: (20.0, 20.0), width: 2.0 })\n    d\n}\n"),
+        ("sheet.blood",DLV_SHEET),("firm.dxf",plan.dxf),("host.dxf",cases_dxf(host)?.replace("base.dwg","base.dxf")),("later.dxf",cases_dxf(base)?),
+        ("rev.blood",cases_edit(plan.sha,"    e.erase([\"${plan.tag}\"])?","","","firm.dxf")),("plan.json",small.build()?)] {
+        std.sys.Fs.write_atomic("$dir/$name",text)?
+    }
+}
+
+pub fn command_live_check(args: [str]) -> u8 needs { std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio } {
+    if args.len() != 1 { std.sys.Stdio.eprintln("Give the built command"); return 64 }
+    dlv_all(args[0]) catch {
+        DrawingError { message } => { std.sys.Stdio.eprintln(message); 1 }
+        std.sys.IoError { kind,path } => { std.sys.Stdio.eprintln("$path: ${kind.message()}"); 1 }
+    }
+}
+
+priv fn dlv_all(command: str) -> u8 needs { std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio } fails { DrawingError,std.sys.IoError } {
+    let tmp = std.r#test.TempDir.with_prefix("tsdraft-dev")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let s = sess_new(std.sys.Fs.resolve(command)?,std.sys.Fs.resolve(tmp.path())?)?
+    s.env.push("TSDRAFT_SESSION=off")
+    // The page dev serves is one of the installed files.
+    let _ = std.sys.Fs.copy_file("page.html","${s.dir}/bin/page.html")?
+    dlv_files(s.dir)?
+    let failed = 0u8
+    for (name,script) in dlv_checks() {
+        let cmd = sess_shell("$DLV_START$script",s.dir)
+        cmd.env = .Some(s.env.clone())
+        cmd.timeout_ns = 180000000000
+        let ran = std.sys.run_bytes(cmd,1048576)?
+        let why = std.text.from_utf8_lossy(ran.stdout).trim().clone()
+        if why == "skip" { std.sys.Stdio.eprintln("SKIPPED $name: this system can't show it"); continue }
+        if why.is_empty() { std.sys.Stdio.eprintln("ok $name") } else { failed = 1; std.sys.Stdio.eprintln("FAILED $name: $why") }
+    }
+    for (name,why) in write_live(s)? {
+        if why.is_empty() { std.sys.Stdio.eprintln("ok $name") } else { failed = 1; std.sys.Stdio.eprintln("FAILED $name: $why") }
+    }
+    if !s.settles(false,0) { failed = 1; std.sys.Stdio.eprintln("FAILED Something is still running") }
+    failed
+}

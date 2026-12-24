@@ -95,12 +95,12 @@ priv fn scene_arc(mut out: std.bytes.Bytes, m: CadMatrix, l: SceneLook, center: 
     }
 }
 
-priv fn scene_poly(mut out: std.bytes.Bytes, e: std.json.DocNode, m: CadMatrix, l: SceneLook, mut box: GeoBox, recovered: bool, live: bool) fails { DrawingError } {
+priv fn scene_poly(mut out: std.bytes.Bytes, e: std.json.DocNode, m: CadMatrix, l: SceneLook, mut box: GeoBox, recovered: bool, live: bool, reading: bool = false) fails { DrawingError } {
     let closed = cad_bool(e, "closed")
     let list = cad_field(e, "points")
     // The command preserves an omitted entity as an empty SVG polyline.
     // Its mark retains the original index and contributes no geometry.
-    if !list.is_array() || (list.len() < 2 && !(live && list.len() == 0) && !(recovered && std.bytes.eq(e.raw_bytes(),OMIT_EMPTY))) {
+    if !list.is_array() || (list.len() < 2 && !reading && !(live && list.len() == 0) && !(recovered && std.bytes.eq(e.raw_bytes(),OMIT_EMPTY))) {
         fail drawing_error("Invalid polyline")
     }
     let it = list.elems()
@@ -140,7 +140,7 @@ priv fn scene_poly(mut out: std.bytes.Bytes, e: std.json.DocNode, m: CadMatrix, 
     if !l.measure { out.push_bytes(b"<path d=\"") }
     let start = out.len()
     let scratch = scene_scratch()
-    cad_polyline(mut scratch,e,false,mut box)?
+    if reading { let _ = try cad_polyline(mut scratch,e,false,mut box) } else { cad_polyline(mut scratch,e,false,mut box)? }
     let count = if closed { pts.len() } else { pts.len()-1 }
     for i in 0..count {
         let a = cad_rounded(pts[i])
@@ -275,11 +275,66 @@ priv fn scene_figure(mut out: std.bytes.Bytes, mut shx: SceneShapes, mut kept: S
     else { scene_curve(mut out,mut shx,root,e,f,kind,s,m,l,pen,mark,mut box)? }
 }
 
+// The mark of an entity that draws nothing.
+priv fn scene_empty(mut out: std.bytes.Bytes, mark: SceneTag) {
+    out.push_bytes(b"<g ")
+    scene_put_tag(mut out,mark)
+    out.push_bytes(b"/>")
+}
+
+priv fn scene_corner_list(e: std.json.DocNode) -> Vec<GeoPoint> {
+    let list = cad_field(e,"points")
+    let it = list.elems()
+    let out: Vec<GeoPoint> = []
+    while it.next(list) is .Some(p) { out.push(cad_pair(p)) }
+    out
+}
+
+// Whether a curve of a read file draws. A spline or an ellipse the rules of a
+// drawing refuse does not, nor does a closed polyline of one point with an arc
+// or a width.
+priv fn scene_curve_drawn(e: std.json.DocNode, kind: str) -> bool {
+    if kind == "polyline" {
+        if cad_count(e,"points") != 1 { return true }
+        return !scene_has_bands(e,true)
+    }
+    if kind != "spline" && kind != "ellipse" { return true }
+    if kind == "ellipse" {
+        for pt in [cad_point(e,"center"),cad_point(e,"majorAxis")] {
+            if !(pt.x.abs() < 1e100 && pt.y.abs() < 1e100) { return false }
+        }
+        if e.get("startParameter").is_some() {
+            let a = cad_num(e,"startParameter")
+            let b = cad_num(e,"endParameter")
+            if !(a >= 0.0 && a < 360.0 && b >= 0.0 && b < 360.0) || cad_round(a)%360.0 == cad_round(b)%360.0 { return false }
+        }
+    } else {
+        for key in ["fitPoints","controlPoints"] {
+            let list = cad_field(e,key)
+            let it = list.elems()
+            while it.next(list) is .Some(v) {
+                let pt = cad_pair(v)
+                if !(pt.x.abs() < 1e100 && pt.y.abs() < 1e100) { return false }
+            }
+        }
+    }
+    let scratch = scene_scratch()
+    let box = cad_empty()
+    if kind == "spline" { cad_spline(mut scratch,e,mut box) catch { DrawingError { .. } => return false } }
+    else { cad_ellipse(mut scratch,e,mut box) catch { DrawingError { .. } => return false } }
+    true
+}
+
 priv fn scene_curve(mut out: std.bytes.Bytes, mut shx: SceneShapes, root: std.json.DocNode, e: std.json.DocNode, f: SceneFields, kind: str, s: Scene, m: CadMatrix,
     l: SceneLook, pen: ScenePen, mark: SceneTag, mut box: GeoBox) fails { DrawingError } {
     let flat: Vec<GeoPoint> = []
     let start = out.len()
     let dashed = s.patterns.contains(pen.line)
+    if s.reading && !scene_curve_drawn(e,kind) {
+        if kind == "polyline" { for pt in scene_corner_list(e) { cad_include(mut box,pt) } }
+        if !l.measure { scene_empty(mut out,mark) }
+        return
+    }
     if kind == "line" {
         let a = scene_field_pair(f.from)
         let b = scene_field_pair(f.to)
@@ -292,7 +347,7 @@ priv fn scene_curve(mut out: std.bytes.Bytes, mut shx: SceneShapes, root: std.js
             out.push_str(scene_poly_picture(mut shx, root,e,s,m,l,pen,mark,mut box)?)
             return
         }
-        scene_poly(mut out,e,m,l,mut box,s.recovered,s.live_svg)?
+        scene_poly(mut out,e,m,l,mut box,s.recovered,s.live_svg,s.reading)?
     } else if kind == "arc" || kind == "circle" {
         let center = cad_point(e, "center")
         let r = cad_num(e,"radius")
@@ -327,12 +382,12 @@ priv fn scene_compose(m: CadMatrix, n: CadMatrix) -> CadMatrix {
         x: origin.x, y: origin.y }
 }
 
-priv fn scene_corners(m: CadMatrix, box: GeoBox, mut into: GeoBox) fails { DrawingError } {
+priv fn scene_corners(m: CadMatrix, box: GeoBox, mut into: GeoBox, loose: bool = false) fails { DrawingError } {
     if box.low.x > box.high.x { return }
     for x in [box.low.x, box.high.x] {
         for y in [box.low.y, box.high.y] {
             let p = cad_map(m, GeoPoint { x, y })
-            if !p.x.is_finite() || !p.y.is_finite() { fail drawing_error("SVG insert transform overflow") }
+            if !loose && (!p.x.is_finite() || !p.y.is_finite()) { fail drawing_error("SVG insert transform overflow") }
             cad_include(mut into,p)
         }
     }

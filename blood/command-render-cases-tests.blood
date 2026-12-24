@@ -1,0 +1,266 @@
+// The cases of cli/test/render.test.ts, coverage.test.ts and write-whole.test.ts
+// that no saved run in reference/runs repeats.
+namespace tsdraft
+
+priv const CASES_PLATE: str = "pub fn drawing() -> DrawingBuilder fails { DrawingError } {\n    let d = create_drawing(units: \"in\")\n    d.rect((0.0, 0.0), 8.0, 4.0)\n    d\n}\n"
+
+/// A drawing as JSON, which needs no compiler.
+priv fn cases_json(width: f64) -> str fails { DrawingError } {
+    let d = create_drawing(units: "in")
+    d.rect((0.0,0.0),width,4.0)
+    d.build()?
+}
+
+@timeout(secs: 150)
+test "a call that is refused gives the error, its file and line, and a non-zero exit" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        c.put("circle.blood",CASES_PLATE.replace("d.rect((0.0, 0.0), 8.0, 4.0)","d.circle((0.0, 0.0), -1.0)"))?
+        let (code,state) = c.render("circle.blood")?
+        assert code == 1 && !state.b("ok") && state.raw("drawing") == "null"
+        assert state.raw("outputs.svg") == "null" && state.raw("outputs.png") == "null" && state.raw("outputs.layouts") == "[]"
+        assert state.s("error.message").starts_with("radius: ")
+        assert state.s("error.file") == c.path("circle.blood") && state.n("error.line") == 3.0
+        // The refusal is a diagnostic too, with its rule and the call.
+        assert state.all("diagnostics").len() == 1 && state.s("diagnostics.0.rule") == "geometry"
+        assert state.s("diagnostics.0.message") == state.s("error.message") && state.n("diagnostics.0.call.line") == 3.0
+        // What the compiler refuses has its place as well.
+        c.put("broken.blood",CASES_PLATE.replace("let d = create","let b = (\n    let d = create"))?
+        let (failed,broken) = c.render("broken.blood")?
+        assert failed == 1 && broken.s("error.file") == c.path("broken.blood") && broken.n("error.line") >= 2.0
+    }
+}
+
+@timeout(secs: 150)
+test "a refused call in an included file is placed in that file" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        c.put("lib/hole.blood","// A hole.\npub fn hole(mut d: DrawingBuilder) {\n    d.circle((1.0, 1.0), -1.0)\n}\n")?
+        c.put("plate.blood","// include lib/hole.blood\n${CASES_PLATE.replace("    d\n}","    hole(mut d)\n    d\n}")}")?
+        let (code,state) = c.render("plate.blood")?
+        assert code == 1 && state.s("error.file") == c.path("lib/hole.blood") && state.n("error.line") == 3.0
+    }
+}
+
+@timeout(secs: 150)
+test "a build that fails leaves no picture from an earlier run in the default folder" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        c.put("out/plan.svg","stale")?
+        c.put("out/plan.png","stale")?
+        // In a folder the user named, a picture this run did not write may be theirs, and stays.
+        c.put("kept/plan.svg","theirs")?
+        c.put("plan.json","1")?
+        let named = c.run(["render",c.path("plan.json"),"--json","--out",c.path("kept")])?
+        assert named.code == 1 && c.text("kept/plan.svg")? == "theirs"
+        let own = c.run(["render",c.path("plan.json"),"--json"])?
+        assert own.code == 1 && !c.has("out/plan.svg") && !c.has("out/plan.png")
+    }
+}
+
+@timeout(secs: 150)
+test "a port past 65535, a second file and a flag of the other command are misuse" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        c.put("plan.json",cases_json(8.0)?)?
+        let plan = c.path("plan.json")
+        let cases: Vec<(Vec<str>,str)> = [
+            (["dev",plan.clone(),"--port","65536"],"--port must be"),
+            (["dev",plan.clone(),plan.clone()],"one drawing file"),
+            (["render",plan.clone(),plan.clone()],"one drawing file"),
+            (["render",plan.clone(),"--port","4610"],"--port goes with dev"),
+            (["dev",plan.clone(),"--out","out"],"--out does not go with dev"),
+            (["render",plan.clone(),"--root","."],"--root goes with write"),
+            (["render",plan.clone(),"--in-place"],"--in-place goes with write"),
+            (["write"],"edit file"),
+            (["write","x.edit.blood","--pdf"],"--pdf does not go with write"),
+            (["write","x.edit.blood","--width","800"],"--width does not go with write"),
+            (["shows","x.dxf","--out","o"],"--out does not go with shows"),
+            (["shows","x.dxf","--timeout","100"],"--timeout does not go with shows"),
+            (["shows","x.dxf","y.dxf"],"shows takes one drawing file")]
+        for (args,said) in cases {
+            let ran = c.run(args.clone())?
+            if ran.code != 64 || !ran.out.is_empty() || !ran.err.contains(said) { dbg("${std.text.join(args," ")}: ${ran.code}, wanted $said, got ${ran.err}${ran.out}"); assert false }
+        }
+    }
+}
+
+@timeout(secs: 150)
+test "render --check has the compiler check what nothing calls" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        c.put("plan.blood","$CASES_PLATE\npub fn spare(mut d: DrawingBuilder) {\n    d.no_such_call(1.0)\n}\n")?
+        let (code,state) = c.render("plan.blood",["--check"])?
+        assert code != 0 && !state.b("check.ok") && state.s("check.diagnostics.0.file") == c.path("plan.blood") && state.n("check.diagnostics.0.line") == 8.0
+        c.put("plan.blood",CASES_PLATE)?
+        assert cases_fine(c.render("plan.blood",["--check"])?)
+    }
+}
+
+@timeout(secs: 150)
+test "render --dxf never names the input or a file that is not a DXF, and leaves it as it was" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let json = cases_json(8.0)?
+        c.put("plan.json",json)?
+        c.put("site.dxf","firm's file")?
+        for (file,to,said) in [("plan.json","plan.json","ends in .dxf"),("site.dxf","site.dxf","A DXF or a DWG is not written again as DXF"),
+            ("site.dxf","other.dxf","A DXF or a DWG is not written again as DXF")] {
+            let ran = c.run(["render",c.path(file),"--dxf",c.path(to)])?
+            assert ran.code == 64 && ran.err.contains(said)
+        }
+        assert c.text("site.dxf")? == "firm's file" && c.text("plan.json")? == json && !c.has("other.dxf")
+    }
+}
+
+@timeout(secs: 150)
+test "render --dxf leaves the path alone when the build fails, and refuses a link to the input" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        c.put("plan.json","{")?
+        c.put("plan.dxf","an earlier copy")?
+        let (code,state) = c.render("plan.json",["--dxf",c.path("plan.dxf")])?
+        assert code == 1 && state.raw("outputs.dxf") == "null" && !state.s("outputs.dxfError").is_empty()
+        assert c.text("plan.dxf")? == "an earlier copy"
+        let json = cases_json(8.0)?
+        c.put("plan.json",json)?
+        std.sys.Fs.symlink(c.path("plan.json"),c.path("linked.dxf"))?
+        let linked = c.run(["render",c.path("plan.json"),"--dxf",c.path("linked.dxf")])?
+        assert linked.code != 0 && c.text("plan.json")? == json && std.sys.Fs.lstat(c.path("linked.dxf"))?.kind == .Symlink
+    }
+}
+
+@timeout(secs: 150)
+test "a picture keeps the mode of the file it replaces, and a name may be as long as a name can be" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        c.put("plan.json",cases_json(8.0)?)?
+        assert cases_fine(c.render("plan.json")?)
+        cases_mode(c.path("plan.svg"),"640")
+        cases_mode(c.path("plan.png"),"600")
+        c.put("plan.json",cases_json(9.0)?)?
+        let long = "${"a".repeat(251)}.dxf"
+        assert cases_fine(c.render("plan.json",["--dxf",c.path(long)])?)
+        assert c.text("plan.svg")?.contains("9")
+        assert (std.sys.Fs.lstat(c.path("plan.svg"))?.mode & 511u16) == 416u16 && (std.sys.Fs.lstat(c.path("plan.png"))?.mode & 511u16) == 384u16
+        assert c.has(long)
+        for name in c.names()? { assert !name.contains("tmp") }
+    }
+}
+
+@timeout(secs: 150)
+test "render gives a sheet and the reopened DXF the same coverage, omitted without the PNG" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let d = create_drawing(units: "in")
+        d.line((0.0,0.0),(30.0,20.0))
+        d.layout("House",paper: "ARCH D") { d, _ => d.line((1.0,6.0),(35.0,6.0)) }
+        c.put("plan.json",d.build()?)?
+        c.put("read.dxf",cases_dxf(d)?)?
+        let (_,drawn) = c.render("plan.json")?
+        let (_,read) = c.render("read.dxf")?
+        let percent = drawn.n("outputs.layouts.0.coverage.occupiedPercent")
+        assert percent > 0.0 && percent < 8.0
+        assert drawn.n("outputs.layouts.0.coverage.empty.0.min.1") >= 6.0
+        assert drawn.raw("outputs.layouts.0.coverage.empty.0.max") == "[36,24]"
+        assert read.raw("outputs.layouts.0.coverage") == drawn.raw("outputs.layouts.0.coverage")
+        let (_,none) = c.render("plan.json",["--pngs","0"])?
+        assert !none.s("outputs.layouts.0.pngError").is_empty() && !none.raw("outputs.layouts.0").contains("coverage")
+    }
+}
+
+test "coverage counts touched cells, not pixels, and gives large empty rectangles from the lower left" {
+    let page: Vec<u8> = []
+    for _ in 0u64..96*64*4 { page.push(255) }
+    assert png_coverage(page,96,64,36.0,24.0) == "{\"columns\":48,\"rows\":32,\"occupiedPercent\":0,\"empty\":[{\"min\":[0,0],\"max\":[36,24],\"percent\":100}]}"
+    // One yellow pixel in each cell of the top quarter.
+    for y in 0u64..8 { for x in 0u64..48 { page[4*(96*(2*y)+2*x)+2] = 0 } }
+    assert png_coverage(page,96,64,36.0,24.0) == "{\"columns\":48,\"rows\":32,\"occupiedPercent\":25,\"empty\":[{\"min\":[0,0],\"max\":[36,18],\"percent\":75}]}"
+    // A stroke with an empty rectangle on either side.
+    let tall: Vec<u8> = []
+    for _ in 0u64..24*48*4 { tall.push(255) }
+    for y in 0u64..48 { tall[4*(24*y+8)] = 0 }
+    assert png_coverage(tall,24,48,210.0,420.0) == "{\"columns\":24,\"rows\":48,\"occupiedPercent\":4.2,\"empty\":[{\"min\":[78.75,0],\"max\":[210,420],\"percent\":62.5},{\"min\":[0,0],\"max\":[70,420],\"percent\":33.3}]}"
+    // Neither a slim strip nor a tiny square is worth naming.
+    for i in 0u64..24*48*4 { tall[i] = if i < 24*2*4 { 255 } else { 0 } }
+    for y in 10u64..13 { for i in 0u64..12 { tall[24*y*4+i] = 255 } }
+    assert png_coverage(tall,24,48,210.0,420.0).ends_with("\"empty\":[]}")
+}
+
+@timeout(secs: 150)
+test "the edge of a blank page never counts as ink, at any width" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let d = create_drawing()
+        d.layout("Sheet",paper: "ANSI B") { _, _ => () }
+        c.put("plan.json",d.build()?)?
+        for width in ["1600","1601","237"] {
+            let ran = c.run(["render",c.path("plan.json"),"--json","--out",c.dir.clone(),"--width",width.clone()])?
+            let sheet = cad_answer(ran.out)?.raw("outputs.layouts.0.coverage")
+            assert sheet.contains("\"occupiedPercent\":0,\"empty\":[{\"min\":[0,0],\"max\":[17,11],\"percent\":100}]")
+        }
+    }
+}
+
+@timeout(secs: 150)
+test "an xref is found by a relative path from its drawing, and by its file name there from any other" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let base = create_drawing()
+        base.text((0.0,2.0),"BACKGROUND",height: 1.0)
+        c.put("model/plan.dxf",cases_dxf(base)?)?
+        c.put("sheets/new.dxf",cases_dxf(base)?)?
+        let host = create_drawing()
+        host.line((0.0,0.0),(4.0,0.0))
+        host.xref("BASE","base.dwg",attach: true)
+        host.insert("BASE",(0.0,0.0))
+        let dxf = cases_dxf(host)?
+        for (path,found) in [("..\\model\\plan.dxf",true),("C:new.dxf",true),("C:\\Jobs\\new.dxf",true),("c:/Jobs/new.dxf",true),("/mnt/jobs/new.dxf",true),
+            ("\\\\server\\jobs\\new.dxf",true),("gone/new.dxf",true),("C:plan.dxf",false)] {
+            c.put("sheets/A-101.dxf",dxf.replace("base.dwg",path))?
+            let (code,_) = c.render("sheets/A-101.dxf",["--pngs","0"])?
+            if code != 0 || c.text("A-101.svg")?.contains("BACKGROUND") != found { dbg("$path: $code"); assert false }
+        }
+    }
+}
+
+@timeout(secs: 150)
+test "xrefs whose drawing is missing or can't be read are counted, and shows gives the reason" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let c = cases_new(tmp.path())?
+        let host = create_drawing(units: "ft")
+        host.line((0.0,0.0),(10.0,0.0))
+        for name in ["BASE","GONE"] { host.xref(name,"${name.clone().ascii_lower_str()}.dwg",attach: true); host.insert(name,(0.0,0.0)) }
+        c.put("host.dxf",cases_dxf(host)?)?
+        c.put("base.dwg","not a drawing at all, and long enough to look at")?
+        let (code,state) = c.render("host.dxf",["--pngs","0"])?
+        assert code == 0
+        assert state.raw("diagnostics").contains("2 of \\\"an xref whose drawing is not given\\\"")
+        let shown = c.run(["shows",c.path("base.dwg")])?
+        assert shown.code == 1 && shown.out.contains("\"skipped\"")
+    }
+}

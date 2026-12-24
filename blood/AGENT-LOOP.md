@@ -99,7 +99,16 @@ usually there.
   user may open. A folder that belongs to another user, or that others may write, isn't used.
 - **It ends** 15 minutes after the last render or save, on `tsdraft session stop`, or when the command
   or its cache is replaced or removed. A lock held for its life means there is never a second one.
+- **A drawing ends with its command.** `render` runs the program through `tsdraft hold`, which Linux ends
+  when the command goes, even by `kill -9`. On macOS a CPU limit does that, and nobody has tested it.
 - `TSDRAFT_SESSION=off` keeps `render` from starting it. Nothing else changes.
+
+From save to answer took 0.04 to 0.7 s once the session had 5 s to compile, and 1 to 3.4 s when `render` was
+called at once. The change report of one changed number was 141 tokens for a set of 15 sheets, where the full
+`--json` report was 223,000. [COMPILER-NOTES.md](COMPILER-NOTES.md#from-save-to-answer) has each time.
+
+`tsdraft dev` doesn't need the session. It compiles by itself, serves the pictures and prints one line for
+each build, `build 3  ok` or the first error.
 
 `tsdraft mcp` uses the same session, and its `render` tool gives the same text with the pictures as images.
 

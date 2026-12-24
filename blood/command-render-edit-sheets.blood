@@ -1,0 +1,88 @@
+// The sheets of other files that an edit names, each drawn with the edited
+// file in place of the xref that is its source.
+namespace tsdraft
+
+priv struct EditSheets {
+    job: JobBundle
+    req: JobRequest
+    fonts: CliProjectFonts
+    left: u64
+}
+
+/// Add their pictures after the drawing's own, named by file and layout. One
+/// that can't be drawn is a warning: the edit's own pictures still stand.
+priv fn render_named_sheets(start: u64, path: str, req: RenderRequest, source: str, text: str, mut made: RenderSet, mut files: RenderQueue)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Process,std.os.Libc } fails { DrawingError,std.sys.IoError } {
+    let edit = edit_document(text)?
+    let sheets = edit.root().get("sheets") ?? return
+    if sheets.len() == 0 || req.window.is_some() || cw_repaths(edit.root()) { return }
+    // No copy is made of a refused edit, and its own errors say why.
+    if made.diagnostics.errors != 0 { return }
+    if req.kind == "read" && req.program.is_empty() { render_sheet_warning(mut made,"The sheets the edit names are drawn from a DXF or DWG file, not from a saved read")?; return }
+    let folder = std.path.parent(if req.edit.is_empty() || req.edit == "-" { path } else { std.sys.Fs.resolve(req.edit)? }) ?? "/"
+    let set = render_sheet_job(start,folder,req,source,text) catch {
+        DrawingError { message } => {
+            render_sheet_warning(mut made,"The sheets the edit names are not drawn, as no copy can be written: $message")?
+            return
+        }
+        e => fail e
+    }
+    let names: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    let it = sheets.elems()
+    while it.next(sheets) is .Some(sheet) {
+        let name = std.path.file_name((sheet.as_str() ?? "").replace("\\","/")) ?? ""
+        let n = names.get_cloned(name) ?? 0
+        names.insert(move name,n+1)
+    }
+    let each = sheets.elems()
+    while each.next(sheets) is .Some(sheet) {
+        let given = (sheet.as_str() ?? "").replace("\\","/")
+        let file = shows_path(folder,given)
+        let name = std.path.file_name(given) ?? given.clone()
+        let label = if (names.get_cloned(name) ?? 0) > 1 { given.clone() } else { name.clone() }
+        let drawn = render_named_sheet(mut set,file,source) catch {
+            DrawingError { message } => { render_sheet_warning(mut made,"The sheet $file was not drawn: $message")?; continue }
+            std.sys.IoError { path: at, kind } => { render_sheet_warning(mut made,"The sheet $file was not drawn: $at: ${kind.message()}")?; continue }
+        }
+        for item in drawn.layouts {
+            made.pictures.layouts.push(LayoutPicture { name:"$label/${item.name}",svg:item.svg.clone(),file:file.clone() })
+        }
+    }
+    dev_files_include(mut files.sources,std.mem.replace(mut set.job.watched,DevFiles {}))?
+}
+
+priv fn render_sheet_warning(mut made: RenderSet, message: str) fails { DrawingError } {
+    let row = DxJson {}
+    row.text("rule","read-picture")
+    row.text("severity","warning")
+    row.text("message",message)
+    render_include(mut made.diagnostics,"[${row.json()}]")?
+}
+
+priv fn render_sheet_job(start: u64, folder: str, req: RenderRequest, source: str, text: str) -> EditSheets
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Process,std.os.Libc } fails { DrawingError,std.sys.IoError } {
+    let options = render_job_request(start,folder,folder,req)?
+    let job = JobBundle {}
+    let _ = job_prepare(options,std.path.join(folder,"edit"),std.sys.Fs.resolve(source)?,text,"",mut job)?
+    let fonts = job_fonts(options,job)?
+    EditSheets { job:move job,req:move options,fonts:move fonts,left:2*PLOT_LIMIT }
+}
+
+priv fn render_named_sheet(mut set: EditSheets, file: str, source: str) -> DrawingPictures
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Process,std.os.Libc } fails { DrawingError,std.sys.IoError } {
+    let _ = job_timeout(set.req)?
+    let dwg = file.ascii_lower_str().ends_with(".dwg")
+    let original = job_load(file,std.num.min(DRAWING_JSON_LIMIT,set.left),mut set.job.watched)?
+    set.left -= original.len()
+    let read = read_document(job_read(original,dwg,read_json("{}")?)?)?
+    let (library,more,metadata) = cli_job_xrefs(job_search(set.req),file,read,set.job.copies)?
+    dev_files_include(mut set.job.watched,move more)?
+    let real = std.sys.Fs.resolve(source)?
+    let details = read_document(metadata)?
+    let found = cad_field(details.root(),"found")
+    let shows = false
+    let it = found.elems()
+    while it.next(found) is .Some(pair) { if (pair.at(1) ?? pair).as_str() == .Some(real.clone()) { shows = true } }
+    if !shows { fail drawing_error("it attaches no xref of $source") }
+    job_draw(set.req,file,read,read_document(library)?,set.fonts,mut set.job.watched)?
+}
