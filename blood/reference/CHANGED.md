@@ -94,17 +94,17 @@ recorded first, with each drawing or edit file saved as JSON. The saved output i
 with that recording file by file. All 170 SVG, 60 DXF and DWG files and 8 backups are the same byte for
 byte, except in `npm-render` 59 and `npm-write` 10 below. PDFs differ in how they are compressed.
 
-In 124 runs the JSON report has the same values too. These 62 differ:
+In 125 runs the JSON report has the same values too. These 60 differ:
 
 - `--brief` is Blood's own report of what changed: 16 runs.
-- `coverage` counts a few cells differently, as Blood draws the PNG itself: `npm-render` 16 17 19 66,
+- `coverage` counts a few cells differently, as Blood draws the PNG itself: `npm-render` 16 17 19 26 29 66,
   `npm-edit` 0 1 2 3 5 16, `npm-write-sheets` 1 4 6.
-- The height of a far-off model's PNG rounds the other way: `npm-render` 67 73.
+- npm's PNG of a model far from the origin has the wrong height, as its renderer loses digits there.
+  Blood's has the height of the same model near the origin: `npm-render` 67 73.
+- A refusal of `--view` has the name `DrawingError`, not `RangeError`: `npm-render` 52.
 - An output folder that is a file gives a report without the drawing: `npm-render` 47 49.
 - A view adds a warning when it has no PNG: `npm-render` 55.
 - A missing file is named in the system's words: `npm-render` 79.
-- `npm-render` 26 and 29 and `npm-read` 0 print something other than npm's report: 26 is checked by hand,
-  and the other two print the drawing and the reading.
 - Blood refuses to draw over a link at a picture's path. npm replaced the link: `npm-render` 59.
 - A drawing given as JSON has no line of source for a refusal to name: `npm-edit` 4.
 - A refused write gives the reason without npm's "The copy could not be written: ", and doesn't list the
@@ -136,6 +136,10 @@ the two `attributes` files, and the source of the library for the others, such a
 A write over its own source is refused in the words of `cli/src/write.ts`:
 
 - `command-write` 1 2 31 32
+
+`shows` names the package version, 0.9.1, as npm's recorded run does. It said 0.1.0:
+
+- `cli-shows` 0 1 2 3 4 5 6 7 8 9 10 12 13 15 16 32
 
 The report has its keys in another order. The values are the ones saved before, compared as JSON:
 

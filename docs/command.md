@@ -186,7 +186,8 @@ TSDRAFT_SESSION=off tsdraft render lot.blood   # render without starting one
 ### The live preview
 
 `tsdraft dev plan.blood` serves the drawing at `http://127.0.0.1:4610`, or the next free port, and
-draws it again on each save. It is for a person watching. An agent uses `render`.
+draws it again on each save. It is for a person watching. An agent uses `render`. It prints a line for
+each build, and ends when what it prints to has closed.
 
 - Tabs switch between model space and the sheets. Layers can be hidden.
 - Click a problem to find its entity. Click an entity to copy its file and line for the agent.
