@@ -65,8 +65,36 @@ stopped at the first, but five errors now come in one answer after 4.4 s instead
 There is no read cache. A DXF of 7 MB with 60,000 entities is read and answered by `shows` in 0.27 s there.
 npm, which did keep its reads, took 2.6 s for it and then 1.1 s from its cache on omabox.
 
-What didn't help, or wasn't tried: a prebuilt library could save about a third at best, by the measurement
-above, and Blood has no way to link one. A library trimmed to what a drawing calls is not tried.
+What didn't help: a prebuilt library could save about a third at best, by the measurement above, and Blood has
+no way to link one.
+
+### A library trimmed to the drawing
+
+The times above were taken with the whole library in the workspace, 740 files and 7.8 MB. It now gets only what a
+drawing's words lead to (`command-blood-trim.blood`): 1.7 MB for one line, 2.3 MB for the shower, 2.4 MB for the
+shower and the 15 sheets together and 5 MB for an edit file, which needs the readers. Medians of 5 on one Boat
+machine, both in turn, called at once, with a DXF:
+
+| Change | Shower, whole | Shower, trimmed | 15 sheets, whole | 15 sheets, trimmed |
+| --- | --- | --- | --- | --- |
+| First render (once) | 4.79 | 4.13 | 5.76 | 5.30 |
+| A number | 2.51 | 1.87 | 1.39 | 1.39 |
+| A new function | 2.46 | 1.99 | 3.20 | 2.80 |
+| A new library call (3 times) | 2.63 | 2.00 | 3.01 | 2.66 |
+| A wrong type | 2.76 | 2.19 | 3.20 | 2.68 |
+| An unknown option | 2.74 | 2.20 | 3.13 | 2.86 |
+| An unknown variable | 3.36 | 2.74 | 4.08 | 2.94 |
+| A misspelt name of the library | 0.78 | 0.45 | 0.84 | 0.50 |
+
+What the command said, the pictures and the DXF were the same each time.
+
+- Leaving out whole files doesn't work. By the names in them 719 of 742 lead to each other, so it goes by
+  declaration.
+- One fixed set for all drawings was 5.1 MB and saved about half as much.
+- The compiler suggests a public name that is one typo away. So when it doesn't know a name, such names are added
+  and it is asked again. If a fault is in the library's own files, it gets all of them.
+- With the object cache (`~/.cache/blood`) turned off, a first build took about 1 s longer for the shower and 1 to
+  2 s for the 15 sheets, trimmed or not. So the very first render on a machine takes that much more than this table.
 
 ## Surprises
 

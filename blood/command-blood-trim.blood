@@ -1,0 +1,402 @@
+// The part of the library that a drawing can reach. The compiler reads all of the library
+// again whenever a function is added, so the workspace gets only what the drawing's words lead
+// to: every public name it writes, and from there all that those declarations name. What is
+// left out can only stop a build, never change one, and blood_ask then puts it back.
+namespace tsdraft
+
+/// What several drawings together lead to is kept up to this size.
+priv const TRIM_BYTES: u64 = 3000000
+
+priv const TRIM_MARKS: [str; 5] = ["pub","priv","shareable","linear","extern"]
+priv const TRIM_KINDS: [str; 12] = ["fn","struct","enum","const","service","layer","trait","type","impl","test","prop","bench"]
+priv const TRIM_TYPES: [str; 5] = ["struct","enum","service","trait","type"]
+
+/// A declaration at the start of a line, with the comments and attributes above it.
+priv struct TrimItem {
+    file: u64 = 0
+    kind: str = ""
+    owner: str = ""
+    name: str = ""
+    shown: bool = false
+    start: u64 = 0
+    end: u64 = 0
+}
+
+priv struct TrimFile { name: str, text: str }
+
+priv fn trim_in(list: [str], word: str) -> bool { for one in list { if one == word { return true } }; false }
+
+priv fn trim_first(line: str) -> u8 { let bytes: [u8] = line; bytes[0] }
+
+priv fn trim_word(line: str, at: u64) -> u64 {
+    let bytes: [u8] = line
+    let end = at
+    while end < bytes.len && (blood_ident(bytes[end]) || bytes[end] == '.') { end += 1 }
+    end
+}
+
+priv fn trim_item(line: str) -> Option<TrimItem> {
+    let item = TrimItem {}
+    let words = std.text.split(line," ")
+    let i = 0u64
+    while i < words.len() && trim_in(TRIM_MARKS,words[i]) { if words[i] == "pub" { item.shown = true }; i += 1 }
+    if i >= words.len() || !trim_in(TRIM_KINDS,words[i]) { return .None }
+    item.kind = words[i].clone()
+    if item.kind == "impl" {
+        // An implementation goes with its type.
+        let at = line.find(" for ") ?? return .Some(move item)
+        item.owner = line[at+5..trim_word(line,at+5)].clone()
+    } else if i+1 < words.len() {
+        let name = words[i+1][0..trim_word(words[i+1],0)].clone()
+        if (try name.rfind(".")) is .Ok(dot) { item.owner = name[0..dot].clone(); name = name[dot+1..name.len()].clone() }
+        item.name = move name
+    }
+    .Some(move item)
+}
+
+/// The declarations of a file, each up to the next one.
+priv fn trim_items(text: str, file: u64) -> Vec<TrimItem> {
+    let items: Vec<TrimItem> = []
+    let lead: Option<u64> = .None
+    let at = 0u64
+    while at < text.len() {
+        let end = text.find_from("\n",at) ?? text.len()
+        let line = text[at..end]
+        let found = if line.is_empty() || !std.text.is_ascii_alpha(trim_first(line)) { Option<TrimItem>.None } else { trim_item(line.clone()) }
+        if found is .Some(item) {
+            item.file = file
+            item.start = lead ?? at
+            if items.len() > 0 { items[items.len()-1].end = item.start }
+            items.push(move item)
+            lead = .None
+        } else if line.starts_with("//") || line.starts_with("@") { if lead is .None { lead = .Some(at) } }
+        else { lead = .None }
+        at = end+1
+    }
+    if items.len() > 0 { items[items.len()-1].end = text.len() }
+    move items
+}
+
+priv struct Trim {
+    files: Vec<TrimFile> = []
+    items: Vec<TrimItem> = []
+    /// Declarations by name, methods by name, and methods by type.
+    tops: Map<str,Vec<u64>> = Map.new()
+    calls: Map<str,Vec<u64>> = Map.new()
+    owned: Map<str,Vec<u64>> = Map.new()
+    /// What was reached so far.
+    named: Set<str> = Set.new()
+    called: Set<str> = Set.new()
+    types: Set<str> = Set.new()
+    kept: Vec<bool> = []
+    next: Vec<u64> = []
+}
+
+priv fn trim_new(move files: Vec<TrimFile>) -> Trim {
+    let t = Trim { files:move files }
+    for f in 0..t.files.len() {
+        // A driver has a namespace of its own, and nothing calls it.
+        let text = t.files[f].text.clone()
+        if !text.starts_with("namespace tsdraft\n") && !text.contains("\nnamespace tsdraft\n") { continue }
+        for item in trim_items(text,f) {
+            let i = t.items.len()
+            // A drawing's program has a main of its own.
+            if item.owner.is_empty() { if !item.name.is_empty() && item.name != "main" { change_queue(mut t.tops,item.name,i) } }
+            else {
+                change_queue(mut t.owned,item.owner,i)
+                change_queue(mut t.calls,item.name,i)
+            }
+            t.items.push(item.clone())
+            t.kept.push(false)
+        }
+    }
+    move t
+}
+
+priv fn Trim.reach(mut t: Trim, i: u64) {
+    if t.kept[i] { return }
+    t.kept[i] = true
+    t.next.push(i)
+}
+
+priv fn Trim.name(mut t: Trim, move word: str) {
+    if !t.named.insert(word.clone()) { return }
+    for i in t.tops.get_cloned(word) ?? [] { t.reach(i) }
+}
+
+priv fn Trim.call(mut t: Trim, move word: str) {
+    if !t.called.insert(word.clone()) { return }
+    for i in t.calls.get_cloned(word) ?? [] { if t.types.contains(t.items[i].owner) { t.reach(i) } }
+}
+
+priv fn Trim.type_of(mut t: Trim, name: str) {
+    if !t.types.insert(name.clone()) { return }
+    for i in t.owned.get_cloned(name) ?? [] {
+        if t.items[i].kind == "impl" || t.called.contains(t.items[i].name) { t.reach(i) }
+    }
+}
+
+// Every word that may name a declaration. What stands in a text or behind code counts too, as
+// telling it apart would take the compiler's own reading.
+priv fn Trim.scan(mut t: Trim, text: str) {
+    let bytes: [u8] = text
+    let i = 0u64
+    let fresh = true
+    while i < bytes.len {
+        let c = bytes[i]
+        if c == '\n' { fresh = true; i += 1; continue }
+        if fresh && c == '/' && i+1 < bytes.len && bytes[i+1] == '/' { i = text.find_from("\n",i) ?? bytes.len; continue }
+        if c != ' ' { fresh = false }
+        if !blood_ident(c) { i += 1; continue }
+        let start = i
+        while i < bytes.len && blood_ident(bytes[i]) { i += 1 }
+        let word = text[start..i]
+        let dot = start > 0 && bytes[start-1] == '.' && !(start > 1 && bytes[start-2] == '.')
+        let after = i
+        while after < bytes.len && bytes[after] == ' ' { after += 1 }
+        let open = after < bytes.len && bytes[after] == '('
+        // A function handed on by its name. One without an underscore is far more often a local.
+        let passed = i < bytes.len && (bytes[i] == ',' || bytes[i] == ')') && word.contains("_")
+        if dot {
+            if open { t.call(word.clone()) }
+            if !text[0..start-1].ends_with("tsdraft") { continue }
+        }
+        if open || passed || (c >= 'A' && c <= 'Z') { t.name(word.clone()) }
+    }
+}
+
+/// Keep what these words of a drawing lead to, and give its size.
+priv fn Trim.keep(mut t: Trim, words: Vec<str>) -> u64 {
+    t.named = Set.new(); t.called = Set.new(); t.types = Set.new()
+    for i in 0..t.kept.len() { t.kept[i] = false }
+    for word in words {
+        for i in t.tops.get_cloned(word) ?? [] { if t.items[i].shown { t.reach(i) } }
+        t.call(word.clone())
+    }
+    let size = 0u64
+    while t.next.len() > 0 {
+        let i = t.next[t.next.len()-1]
+        t.next.truncate(t.next.len()-1)
+        let item = t.items[i].clone()
+        size += item.end-item.start
+        if trim_in(TRIM_TYPES,item.kind) { t.type_of(item.name) }
+        let text = t.files[item.file].text[item.start..item.end].clone()
+        t.scan(text)
+    }
+    size
+}
+
+/// The files with only what was kept, each declaration as it was.
+priv fn Trim.text(t: Trim) -> Vec<TrimFile> {
+    let out: Vec<TrimFile> = []
+    let i = 0u64
+    while i < t.items.len() {
+        let file = t.items[i].file
+        let whole = t.files[file].text
+        let text = whole[0..t.items[i].start].clone()
+        let any = false
+        while i < t.items.len() && t.items[i].file == file {
+            if t.kept[i] { text.push(whole[t.items[i].start..t.items[i].end]); any = true }
+            i += 1
+        }
+        if any { out.push(TrimFile { name:t.files[file].name.clone(),text:move text }) }
+    }
+    move out
+}
+
+/// The names a drawing can write, one to a line, with a dot before a method's.
+priv fn Trim.names(t: Trim) -> str {
+    let list: Vec<str> = []
+    for item in t.items {
+        if !item.shown || item.name.is_empty() || item.name == "main" { continue }
+        list.push(if item.owner.is_empty() { item.name.clone() } else { ".${item.name}" })
+    }
+    list.sort()
+    list.dedup()
+    std.text.join(list,"\n")
+}
+
+/// Which of the library's names stand in these texts.
+priv fn trim_words(texts: [str], known: [str]) -> Vec<str> {
+    let names: Set<str> = Set.new()
+    for name in known { let _ = names.insert(name.clone()) }
+    let found: Set<str> = Set.new()
+    let list: Vec<str> = []
+    for text in texts {
+        let bytes: [u8] = text
+        let i = 0u64
+        while i < bytes.len {
+            if !blood_ident(bytes[i]) { i += 1; continue }
+            let start = i
+            while i < bytes.len && blood_ident(bytes[i]) { i += 1 }
+            let word = text[start..i].clone()
+            if found.contains(word) || !(names.contains(word) || names.contains(".$word")) { continue }
+            let _ = found.insert(word.clone())
+            list.push(move word)
+        }
+    }
+    list.sort()
+    move list
+}
+
+/// Public names that the compiler would offer for one it doesn't know: the same, or one typo away.
+priv fn trim_near(missing: str, known: [str]) -> Vec<str> {
+    let leaf = if (try missing.rfind(".")) is .Ok(dot) { missing[dot+1..missing.len()].clone() } else { missing.clone() }
+    let list: Vec<str> = []
+    for name in known {
+        if !name.starts_with(".") && std.text.damerau_levenshtein(leaf,name,1) is .Some(_) { list.push(name.clone()) }
+    }
+    move list
+}
+
+// Read what a library folder holds for the compiler.
+priv fn trim_library(folder: str) -> Vec<TrimFile> needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    let files: Vec<TrimFile> = []
+    for item in std.sys.Fs.list(folder)? {
+        if !blood_library_file(item.name) || item.name == "package.lock" { continue }
+        let text = blood_text(std.path.join(folder,item.name))?
+        if item.name == "package.blood" { text = blood_manifest(text) }
+        files.push(TrimFile { name:item.name.clone(),text:move text })
+    }
+    move files
+}
+
+/// Give the workspace what these texts lead to, and the names in `more`, if it lacks any of it.
+/// Whether anything changed there.
+priv fn blood_fit(folder: str, work: str, mark: str, texts: [str], more: Vec<str>) -> bool needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    let list = std.path.join(work,"library-names.txt")
+    let old = blood_stamp(work)
+    let held: Vec<str> = []
+    let known = if old.starts_with(mark) { blood_text(list) ?? "" } else { "" }
+    if !known.is_empty() && (try old.find_from("\nkept ",mark.len()-1)) is .Ok(at) {
+        let rest = old[at+6..old.len()].clone()
+        for word in rest.split(" ") { held.push(word.clone()) }
+    }
+    let have: Set<str> = Set.new()
+    for word in held { let _ = have.insert(word.clone()) }
+    let t: Option<Trim> = .None
+    if known.is_empty() {
+        let read = trim_new(trim_library(folder)?)
+        known = read.names()
+        t = .Some(move read)
+    }
+    let words = trim_words(texts,std.text.split(known,"\n"))
+    for word in more { words.push(word.clone()) }
+    let lacking = false
+    for word in words { if !have.contains(word) { lacking = true } }
+    if !lacking && held.len() > 0 { return false }
+    let trim = match t { .Some(read) => move read, .None => trim_new(trim_library(folder)?) }
+    let all = held.clone()
+    for word in words { if have.insert(word.clone()) { all.push(word.clone()) } }
+    // The drawings before this one stay, so that going back to one changes nothing. A name in `more`
+    // comes after them, for the same drawing.
+    if trim.keep(all) > TRIM_BYTES && held.len() > 0 && more.is_empty() { let _ = trim.keep(words); all = move words }
+    let files = trim.text()
+    for file in trim.files { if file.name == "package.blood" { files.push(TrimFile { name:file.name.clone(),text:file.text.clone() }) } }
+    let changed = blood_spread(folder,work,files,"${mark}kept ${std.text.join(all," ")}")?
+    let _ = blood_put(list,known)?
+    changed
+}
+
+/// After a refusal: whether the compiler would say something else with more of the library. If so,
+/// it is there now. A name it doesn't know may be one typo away from one that was left out.
+priv fn blood_widen(folder: str, work: str, mark: str, said: str) -> bool needs { std.sys.Fs } fails { DrawingError, std.sys.IoError } {
+    if !blood_stamp(work).starts_with("${mark}kept ") { return false }
+    // Nothing is wrong with the library, so what it needs was left out.
+    if said.contains("tsdraft/") { blood_install(folder,work,mark)?; return true }
+    let near: Vec<str> = []
+    let known = std.text.split(blood_text(std.path.join(work,"library-names.txt")) ?? "","\n")
+    for text in blood_messages(said) {
+        let p = blood_problem([text.clone()],[],[])
+        if !p.missing.is_empty() { for name in trim_near(p.missing,known) { near.push(name.clone()) } }
+    }
+    !near.is_empty() && blood_fit(folder,work,mark,[],near)?
+}
+
+/// Stage a drawing with as much of the library as it needs, and have the compiler build or check it.
+priv fn blood_ask(task: BloodAsk, sources: [BloodSource], args: [str], watch: bool, mut input: MctInput, limit: u64) -> BloodReply
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { DrawingError, std.sys.IoError } {
+    let until = std.sys.Clock.now()+limit
+    let texts: Vec<str> = [task.entry.clone()]
+    for s in sources { texts.push(s.text.clone()) }
+    let _ = blood_fit(task.library,task.work,task.mark,texts,[])?
+    blood_stage(task.work,sources,task.entry)?
+    let reply = blood_run(task.compiler,task.work,args,watch,mut input,limit)?
+    // A name one typo away first, then all of the library.
+    for _ in 0..2 {
+        if reply.ok || reply.timed_out || !blood_widen(task.library,task.work,task.mark,reply.text)? { break }
+        reply = blood_run(task.compiler,task.work,args,watch,mut input,until.saturating_sub(std.sys.Clock.now()))?
+    }
+    move reply
+}
+
+priv struct BloodAsk {
+    compiler: str
+    library: str
+    mark: str
+    work: str
+    entry: str
+}
+
+priv const TRIM_PART: str = "// Shapes.\nnamespace tsdraft\n\n/// A box.\n@derive(Copy)\npub struct Box { side: f64 }\n\npub fn Box.area(b: Box) -> f64 { trim_square(b.side) }\npub fn Box.name(b: Box) -> str { trim_label(b) }\n\nimpl Show for Box { fn show(b: Box) -> str { \"box\" } }\n\n// Used by area.\npriv fn trim_square(x: f64) -> f64 { x*x }\n\npriv fn trim_label(b: Box) -> str { \"$$SIDE\" }\nconst SIDE: str = \"\"\"\npub text\n\"\"\"\n\npub fn box(side: f64) -> Box { Box { side } }\n\ntest \"a box\" { assert box(2.0).area() == 4.0 }\n"
+
+priv fn trim_sample() -> Trim {
+    trim_new([TrimFile { name:"shapes.blood",text:TRIM_PART.clone() },
+        TrimFile { name:"main.blood",text:"namespace tsdraft.demo\n\npub fn box() {}\n" },
+        TrimFile { name:"other.blood",text:"namespace tsdraft\n\npub fn other() {}\npub fn Box.wide(b: Box) -> bool { other(); true }\n" }])
+}
+
+test "a file splits into its declarations, each with what stands above it" {
+    let items = trim_items(TRIM_PART,0)
+    let said = ""
+    for i in 0..items.len() {
+        said.push("${items[i].kind} ${items[i].owner}.${items[i].name} ${items[i].shown}\n")
+        if i > 0 { assert items[i].start == items[i-1].end }
+    }
+    assert said == "struct .Box true\nfn Box.area true\nfn Box.name true\nimpl Box. false\nfn .trim_square false\nfn .trim_label false\nconst .SIDE false\nfn .box true\ntest . false\n"
+    assert TRIM_PART[items[0].start..items[0].end].starts_with("/// A box.\n@derive(Copy)\n")
+    assert TRIM_PART[items[4].start..items[4].end].starts_with("// Used by area.\n") && items[8].end == TRIM_PART.len()
+}
+
+test "a drawing gets what its words lead to and nothing else" {
+    let t = trim_sample()
+    let _ = t.keep(["box","area"])
+    let files = t.text()
+    assert files.len() == 1 && files[0].name == "shapes.blood"
+    let text = files[0].text
+    assert text.starts_with("// Shapes.\nnamespace tsdraft\n\n/// A box.\n")
+    for part in ["Box.area","trim_square","impl Show for Box","pub fn box"] { assert text.contains(part) }
+    for part in ["Box.name","trim_label","SIDE","test"] { assert !text.contains(part) }
+    let _ = t.keep(["box","name","wide"])
+    let more = t.text()
+    assert more.len() == 2 && more[0].text.contains("const SIDE") && !more[0].text.contains("trim_square")
+    // A method of a type that nothing names stays out.
+    let _ = t.keep(["wide"])
+    assert t.text().is_empty()
+}
+
+test "a drawing's words are the library's public names" {
+    let known = trim_sample().names()
+    assert known == ".area\n.name\n.wide\nBox\nbox\nother"
+    let list = std.text.split(known,"\n")
+    assert std.text.join(trim_words(["let b = box(1.0) // area","trim_square(b.x)"],list)," ") == "area box"
+    assert std.text.join(trim_near("boxx",list)," ") == "box"
+    assert std.text.join(trim_near("tsdraft.othr",list)," ") == "other"
+    assert trim_near("width",list).is_empty()
+}
+
+test "every file of the library is its declarations and what comes before them" {
+    let files = provide { std.sys.Host } { trim_library(".")? }
+    assert files.len() > 500
+    let whole = 0u64
+    for file in files {
+        whole += file.text.len()
+        let items = trim_items(file.text,0)
+        for i in 1..items.len() { assert items[i].start == items[i-1].end }
+        assert items.is_empty() || items[items.len()-1].end == file.text.len()
+    }
+    // A drawing needs well under half of it.
+    let t = trim_new(move files)
+    let some = t.keep(["DrawingBuilder","DrawingError","DrawingModel","build","create_drawing","host_calls","host_failure","host_site","layout","line","text","viewport"])
+    assert some*5 < whole*2 && some > 200000
+}
