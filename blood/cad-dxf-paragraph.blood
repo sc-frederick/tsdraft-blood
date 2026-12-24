@@ -47,6 +47,27 @@ priv fn cad_plain_file_breaks(value: str) -> bool {
         !value.contains("\x7f") && !value.replace("\r\n","").contains("\r")
 }
 
+// The bytes a layout is likely to take: its letters twice over for a value that starts with few codes
+// and doesn't wrap, or more. Where this is too few the layout says so, and is made again.
+priv fn cad_layout_room(value: str, note: CadNote) -> u64 {
+    if note.width != 0.0 || value.len() < 4096 { return 16*value.len() }
+    let codes: u64 = 0
+    for i in 0u64..1024 { if value.byte(i) == '\\' || value.byte(i) < 32 { codes += 1 } }
+    if codes > 8 { 16*value.len() } else { 4*value.len() }
+}
+
+// The last long value laid out for a paragraph, which the next may hold too.
+priv struct CadKept { priv style: u64, priv value: str, priv note: CadNote, priv layout: CadLayout }
+
+priv const CAD_LONG_VALUE: u64 = 4096
+
+priv fn CadKept.holds(k: CadKept, style: u64, value: str, note: CadNote) -> bool {
+    let a = k.note
+    k.style == style && a.height == note.height && a.width == note.width && a.spacing == note.spacing &&
+        a.align == note.align && a.down == note.down && a.flags == note.flags && a.columns == note.columns &&
+        a.gutter == note.gutter && a.heights == note.heights && k.value == value
+}
+
 priv fn cad_layout_file(s: CadStyle, value: str, note: CadNote, inspect_file: bool, metrics: [u8], allow_file_breaks: bool = false) -> CadLayout fails { DrawingError } {
     // A lint probe must see the offending point before rejecting an oversized
     // label. Only short dimension labels without wrapping qualify. The writer
@@ -56,7 +77,13 @@ priv fn cad_layout_file(s: CadStyle, value: str, note: CadNote, inspect_file: bo
     if note.width >= 1e100 || (note.height >= 1e100 && !probe) { fail drawing_error("Paragraph exceeds native layout limits") }
     let breaks = allow_file_breaks && cad_plain_file_breaks(value)
     let text = std.bytes.Bytes.with_capacity(2*value.len())
-    for c in value.chars() {
+    // Most values are ASCII, whose bytes are its units.
+    let plain: u64 = 0
+    while plain < value.len() && value.byte(plain) >= 32 && value.byte(plain) < 128 {
+        text.push_u16_le(value.byte(plain).to_u16())
+        plain += 1
+    }
+    for c in value[plain..value.len()].chars() {
         let line_break = breaks && (c == '\n' || c == '\r')
         if !allow_file_breaks && !s.loose && (c > 65535 || (c < 32 && c != '\t' && !line_break)) { fail drawing_error("Invalid paragraph character") }
         cad_push_unit(mut text,c)
@@ -72,7 +99,7 @@ priv fn cad_layout_file(s: CadStyle, value: str, note: CadNote, inspect_file: bo
     for h in note.heights { data.push_u64_le(h.to_bits()) }
     if supplied { data.push_bytes(metrics[TEXT_FACE..metrics.len]) }
     data.push_bytes(text)
-    let capacity: u64 = 8192 + 16 * value.len()
+    let capacity: u64 = 8192 + cad_layout_room(value, note)
     let out = std.bytes.Bytes.zeroed(capacity)
     let size = lay_run(data, mut out.slice_mut(0, capacity)) ?? 0
     if size == 8 {
@@ -215,7 +242,11 @@ priv fn cad_paragraph(mut w: CadFile, e: std.json.DocNode, p: CadPlan, mut box: 
     let (color, offset) = cad_mask(e)?
     let exactly = cad_str(e, "lineSpacingStyle") == "exactly"
     let note = cad_note(e)?
-    let l = cad_layout(p.styles[i], value, note)?
+    let long = value.len() >= CAD_LONG_VALUE
+    let kept: Option<CadKept> = if long { std.mem.replace(mut w.kept,.None) } else { .None }
+    let known = if kept is .Some(k) { k.holds(i,value,note) } else { false }
+    if !known { kept = .Some(CadKept { style: i,value: value.clone(),note: note.clone(),layout: cad_layout(p.styles[i], value, note)? }) }
+    let .Some(CadKept { layout: l, .. }) = kept else { return }
     cad_add_box(mut box, l.ink, at, dir)
     if offset > 0.0 { cad_add_box(mut box, l.mask, at, dir, (offset-1.0)*note.height) }
     let columns = note.columns > 0
@@ -246,6 +277,7 @@ priv fn cad_paragraph(mut w: CadFile, e: std.json.DocNode, p: CadPlan, mut box: 
         cad_write_word(mut w, c.heights.len())
         for h in c.heights { cad_write_number(mut w, h) }
     }
+    if long { w.kept = move kept }
 }
 
 // lay_run reserves room for long formatted notes. A scene may keep
@@ -279,5 +311,26 @@ test "file line feeds are opt in even when measuring a retained paragraph" {
         // A picture draws what the parser makes of any value. Nothing else does.
         assert (try cad_layout_file(s,bad,note,true,b"",true)).is_ok()
         assert (try cad_layout_file(s,bad,note,true,b"")).is_err()
+    }
+}
+
+test "a long value kept for the next paragraph is laid out again for other sizes, and not for the same" {
+    let value = "AB\\\\P".repeat(2000)
+    let items = ""
+    for (x,height) in [(0u64,1u64),(5,1),(9,2),(9,1)] {
+        items.push("${if items.is_empty() { "" } else { "," }}{\"kind\":\"paragraph\",\"layer\":\"0\",\"at\":[$x,0],\"height\":$height,\"value\":\"$value\",\"rotation\":0}")
+    }
+    let doc = decode_model("{\"format\":0,\"units\":\"in\",\"dxf\":\"R2018\",\"layers\":[{\"name\":\"0\",\"color\":7}],\"entities\":[$items]}")?
+    let list = cad_field(doc.root(),"entities")
+    let plan = cad_scene_plan(doc.root())?
+    let shared = scene_scratch()
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        let (kept,own) = (cad_empty(),cad_empty())
+        cad_paragraph(mut shared,e,plan,mut kept)?
+        let apart = scene_scratch()
+        cad_paragraph(mut apart,e,plan,mut own)?
+        assert kept.low.x == own.low.x && kept.low.y == own.low.y && kept.high.x == own.high.x && kept.high.y == own.high.y
+        assert shared.kept.is_some()
     }
 }
