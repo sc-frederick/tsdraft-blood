@@ -131,7 +131,7 @@ Copperleaf also met these, which are the builder's:
 
 | Wanted | Today |
 | --- | --- |
-| A title for each PDF bookmark, `C-3   DRAINAGE & GRADING` | The sheet's number alone, as in TypeScript, where pdf-lib put the titles in |
+| A title for each PDF bookmark, `C-3   DRAINAGE & GRADING` | ok: `bookmark` on `layout` and `begin_layout`. Without it the bookmark is the sheet's number |
 | Data from a file: a survey grid, a table of results | A drawing file can't read one. 1.8 MB of JSON became 0.5 MB of Blood constants |
 | The layers defined so far, for a view that freezes all but a few | The drawing keeps its own list beside the builder's |
 | `lineweight: UNSET` on a layer and an entity alike | An entity left to its layer is `LINEWEIGHT_BY_LAYER`, which a layer refuses |
