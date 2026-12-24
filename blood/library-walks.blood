@@ -1,0 +1,372 @@
+// The calls on the library's own walks and codes for library-calls.blood: extents, work budgets,
+// measurements, linetype files, polyline sides and fonts.
+namespace tsdraft
+
+// Steps of TypeScript's own work that have no call of their own in Blood. Their answers feed a
+// later call of the same test, which is replayed. reference/DROPPED.md says which.
+priv const REPLAY_INNER: [str; 17] = [
+    "blocks.referencedByKey","blocks.blocksByKey","blocks.eachDrawn","blocks.mapPoint","measure.measurer","paragraphs.paragraphMeasurer",
+    "extents.boxer","paragraphInStyle","leader-walks.leaderPlacesBlock","colors.storedColor",
+    "transparency.storedTransparency","transparency.readAlpha","linetypes.entityLinetype","linetypes.lineweightCode",
+    "paragraphs.paragraphAttachment","format.heldNumber","standard/lint.guarded"
+]
+
+// The box of what a list of entities draws, as the DXF writer finds it for the drawing's extents.
+priv fn walk_replay_extents(args: std.json.DocNode) -> Answer fails { Untyped, DrawingError } {
+    let entities = replay_given(args,0)?
+    let o = DxJson {}
+    o.put("format","0")
+    o.text("units","in")
+    o.text("dxf","R2018")
+    let layers: Map<str,bool> = Map.new()
+    let o_layers: Vec<str> = []
+    o.put("entities",replay_plain(entities))
+    for (i,key) in [(1u64,"textStyles"),(2,"blocks"),(6,"dimensionStyles"),(7,"leaderStyles"),(9,"tableStyles")] {
+        let .Some(n) = args.at(i) else { continue }
+        if replay_mark(n) == "undefined" { continue }
+        if replay_mark(n) == "map" {
+            let list = "["
+            let entries = cad_field(n,"entries")
+            let it = entries.elems()
+            while it.next(entries) is .Some(entry) {
+                if list.len() > 1 { list.push(",") }
+                list.push(replay_plain(entry.at(1) ?? entry))
+            }
+            list.push("]")
+            o.put(key,list)
+        } else { o.put(key,replay_plain(n)) }
+    }
+    o_layers.push("{\"name\":\"0\",\"color\":7}")
+    let _ = layers.insert("0",true)
+    let draft = replay_parse(o.json())?
+    walk_replay_layers(draft.root(),mut layers,mut o_layers)
+    o.array("layers",o_layers)
+    let doc = replay_parse(o.json())?
+    let root = doc.root()
+    let w = CadFile { data: std.bytes.Bytes.new(), names: [], indexes: std.BTreeMap.new(),
+        claimed: std.BTreeSet.new(), seed: 7 }
+    let plan = cad_plan(root,mut w)?
+    cad_write_tables(mut w,root,mut plan)?
+    let boxes = cad_write_spaces(mut w,root,mut plan)?
+    let b = boxes[0]
+    .Json("[${model_number(b.low.x)},${model_number(b.low.y)},${model_number(b.high.x)},${model_number(b.high.y)}]")
+}
+
+priv fn walk_replay_layers(n: std.json.DocNode, mut seen: Map<str,bool>, mut out: Vec<str>) {
+    if n.is_array() {
+        let it = n.elems()
+        while it.next(n) is .Some(item) { walk_replay_layers(item,mut seen,mut out) }
+        return
+    }
+    if !n.is_object() { return }
+    let it = n.fields()
+    while it.next(n) is .Some(field) {
+        if field.key_str() == "layer" && field.value.as_str() is .Some(name) {
+            if !seen.contains(name) {
+                out.push("{\"name\":${std.json.encode(name)},\"color\":7}")
+                let _ = seen.insert(name.clone(),true)
+            }
+        } else { walk_replay_layers(field.value,mut seen,mut out) }
+    }
+}
+
+priv fn walk_replay_inspect(args: std.json.DocNode, dimensions: bool, most: f64) -> Answer fails { Untyped, DrawingError } {
+    let doc = replay_parse(replay_plain(replay_given(args,0)?))?
+    let fields = if args.at(1) is .Some(n) && n.is_object() { replay_plain(n) } else { "{}" }
+    let options = replay_parse(fields)?
+    let root = doc.root()
+    let refs = cad_field(options.root(),"xrefs")
+    let log = Inspection { left:most.to_u64() }
+    if dimensions {
+        let library: Vec<Scene> = []
+        let s = inspect_scene(root,options.root(),true,mut library)?
+        return .Json(inspect_measurements(root,s,refs,library,cad_bool(options.root(),"drawNoPlot"),[],mut log)?)
+    }
+    .Json(inspect_run(root,options.root(),refs,mut log)?)
+}
+
+priv fn walk_replay_measurement(args: std.json.DocNode) -> str fails { Untyped, DrawingError } {
+    let o = DxJson {}
+    o.text("op","texts")
+    o.num("length",replay_f64(replay_given(args,0)?)?)
+    o.put("format",replay_plain(replay_given(args,1)?))
+    let d = DxJson {}
+    if figure_given(args,2) { d.text("text",replay_str(replay_given(args,2)?)?) }
+    o.put("dimension",d.json())
+    let request = replay_parse(o.json())?
+    let doc = replay_parse(dim_command(request.root())?)?
+    let first = doc.root().at(0) ?? fail Untyped { why:"no text" }
+    first.as_str() ?? fail Untyped { why:"no text" }
+}
+
+// A text as a file holds it, read back as the text above the line and the words below it.
+priv fn walk_replay_parts(text: str) -> str {
+    let (above, below) = dimension_text_parts(text)
+    let o = DxJson {}
+    if above is .Some(s) { o.text("text",s) }
+    if below is .Some(s) { o.text("textBelow",s) }
+    o.json()
+}
+
+priv fn walk_replay_room(args: std.json.DocNode) -> Answer fails { Untyped } {
+    let given = replay_given(args,0)?
+    let face = replay_given(args,2)?
+    let s = lint_dim_style(given,LintPoint { x:lint_written(lint_num(face,"widthFactor",1.0)),y:lint_written(lint_num(face,"obliqueAngle",0.0)) },0)
+    .Json(model_number(lint_arrow_room(replay_str(replay_given(args,1)?)?,s,1.0,s.centered)))
+}
+
+priv fn walk_replay_sides(e: std.json.DocNode) -> str {
+    let out: Vec<str> = []
+    let points = cad_field(e,"points")
+    let n = points.len()
+    let count = if cad_bool(e,"closed") { n } else { std.num.max(n,1)-1 }
+    let bulges = cad_field(e,"bulges")
+    let widths = cad_field(e,"widths")
+    let width = cad_round(cad_num(e,"width"))
+    for i in 0..count {
+        let o = DxJson {}
+        o.put("from",rp_pair(cad_rounded(cad_pair_at(points,i))))
+        o.put("to",rp_pair(cad_rounded(cad_pair_at(points,(i+1)%n))))
+        o.num("bulge",if bulges.len() == count { cad_round(cad_at(bulges,i)) } else { 0.0 })
+        let own = widths.at(i)
+        o.num("startWidth",if own is .Some(w) { cad_round(cad_at(w,0)) } else { width })
+        o.num("endWidth",if own is .Some(w) { cad_round(cad_at(w,1)) } else { width })
+        out.push(o.json())
+    }
+    dx_array(out)
+}
+
+priv fn cad_pair_at(list: std.json.DocNode, i: u64) -> GeoPoint {
+    let p = list.at(i) ?? list
+    GeoPoint { x:cad_at(p,0),y:cad_at(p,1) }
+}
+
+priv fn walk_replay_arc(a: GeoPoint, b: GeoPoint, bulge: f64) -> Option<str> {
+    let arc = scene_bulge(a,b,bulge) ?? return .None
+    let o = DxJson {}
+    o.put("center",rp_pair(arc.center))
+    o.num("radius",arc.radius)
+    o.num("start",arc.start)
+    o.num("sweep",arc.sweep)
+    .Some(o.json())
+}
+
+priv fn walk_replay_bands(list: std.json.DocNode, closed: bool) -> str {
+    let sides: Vec<SceneSide> = []
+    let it = list.elems()
+    while it.next(list) is .Some(n) {
+        sides.push(scene_side(sdk_geo(n,"from"),sdk_geo(n,"to"),cad_num(n,"bulge"),
+            GeoPoint { x:cad_num(n,"startWidth"),y:cad_num(n,"endWidth") }))
+    }
+    let out: Vec<str> = []
+    let n = sides.len()
+    for i in 0..n {
+        let s = sides[i]
+        if !s.wide || s.chord == 0.0 { out.push("null"); continue }
+        let square = [scene_side_point(s,0.0,1.0),scene_side_point(s,0.0,-1.0),scene_side_point(s,1.0,1.0),scene_side_point(s,1.0,-1.0)]
+        let (sl,sr,el,er) = (square[0],square[1],square[2],square[3])
+        if (i > 0 || closed) && n > 1 {
+            if scene_join(sides[(i+n-1)%n],s) is .Some((l,r)) { sl = l; sr = r }
+        }
+        if (i+1 < n || closed) && n > 1 {
+            if scene_join(s,sides[(i+1)%n]) is .Some((l,r)) { el = l; er = r }
+        }
+        let o = DxJson {}
+        o.put("side",standard_raw(list.at(i) ?? list))
+        if walk_replay_arc(s.a,s.b,cad_num(list.at(i) ?? list,"bulge")) is .Some(arc) { o.put("arc",arc) }
+        o.put("startLeft",rp_pair(sl))
+        o.put("startRight",rp_pair(sr))
+        o.put("endLeft",rp_pair(el))
+        o.put("endRight",rp_pair(er))
+        o.put("square","[${rp_pair(square[0])},${rp_pair(square[1])},${rp_pair(square[2])},${rp_pair(square[3])}]")
+        out.push(o.json())
+    }
+    dx_array(out)
+}
+
+priv fn sdk_geo(n: std.json.DocNode, key: str) -> GeoPoint {
+    let p = cad_field(n,key)
+    GeoPoint { x:cad_at(p,0),y:cad_at(p,1) }
+}
+
+priv fn walk_replay_font(data: [u8]) -> Answer {
+    let font = truetype_read(data) catch { DrawingError { message } => { return .Text(message) } }
+    let o = DxJson {}
+    o.text("name",font.name)
+    if font.family is .Some(s) { o.text("family",s) }
+    o.num("unitsPerEm",font.units_per_em)
+    o.put("box","[${model_number(font.box[0])},${model_number(font.box[1])},${model_number(font.box[2])},${model_number(font.box[3])}]")
+    o.num("ascent",font.ascent)
+    o.num("descent",font.descent)
+    if font.win_descent is .Some(x) { o.num("winDescent",x) }
+    o.flag("regular",font.regular)
+    o.num("italicAngle",font.italic_angle)
+    if font.cap_height is .Some(x) { o.num("capHeight",x) }
+    .Json(o.json())
+}
+
+priv fn walk_replay_point_style(args: std.json.DocNode) -> str fails { Untyped } {
+    let mode = if figure_given(args,0) { replay_f64(replay_given(args,0)?)? } else { std.f64.NAN }
+    let size = if figure_given(args,1) { replay_f64(replay_given(args,1)?)? } else { 0.0 }
+    let input: [u8; 16] = [0; 16]
+    let out: [u8; 9] = [0; 9]
+    fta_put(mut input,0,mode)
+    fta_put(mut input,1,size)
+    let _ = fta_numbers(6,input,mut out)
+    let style = out[8]
+    size = fta_get(out,0)
+    let o = DxJson {}
+    let figures = ["dot","none","plus","cross","tick"]
+    o.text("figure",figures[(style&31).to_u64()])
+    if style&32 != 0 { o.flag("circle",true) }
+    if style&64 != 0 { o.flag("square",true) }
+    if size > 0.0 { o.num("size",size) } else { o.put("size","{\"percent\":${model_number(-size)}}") }
+    o.json()
+}
+
+priv fn walk_replay_table(args: std.json.DocNode) -> Answer fails { Untyped, DrawingError } {
+    let o = DxJson {}
+    o.text("op","measure")
+    o.text("units","in")
+    o.put("entities","[${replay_plain(replay_given(args,0)?)}]")
+    o.put("style",replay_plain(replay_given(args,1)?))
+    o.put("textStyles",if figure_given(args,2) { replay_plain(replay_given(args,2)?) } else { "[]" })
+    o.put("blocks",if figure_given(args,3) { replay_plain(replay_given(args,3)?) } else { "[]" })
+    o.put("layers","[{\"name\":\"0\",\"color\":7}]")
+    let doc = replay_parse(o.json())?
+    .Json(ta_operation(doc.root())?)
+}
+
+priv fn replay_walk_answer(name: str, args: std.json.DocNode) -> Option<Answer> fails { Untyped, DrawingError } {
+    .Some(match name {
+        "extents.extents" => walk_replay_extents(args)?
+        "inspect.inspectWithin" => walk_replay_inspect(args,false,replay_number(args,2)?)?
+        "inspect-dimensions.inspectDimensionsWithin" => walk_replay_inspect(args,true,replay_number(args,2)?)?
+        "dimensions.isDimension" => {
+            Answer.Yes(cad_str(replay_given(args,0)?,"kind").ends_with("-dimension"))
+        }
+        "dimensions.measurementText" => Answer.Text(walk_replay_measurement(args)?)
+        "dimensionTextParts" => Answer.Json(walk_replay_parts(replay_name(args)?))
+        "dimensions.arrowRoom" => walk_replay_room(args)?
+        "parseLinetypes" => {
+            let files = ""
+            if replay_options(args,1) is .Some(n) {
+                if n.get("shx") is .Some(shx) { files = replay_plain(shx) }
+            }
+            Answer.Json(def_parse(replay_name(args)?,files,true,false)?)
+        }
+        "polylines.sideArc" => {
+            let (a,b) = (replay_at(args,0)?,replay_at(args,1)?)
+            match walk_replay_arc(GeoPoint { x:a.0,y:a.1 },GeoPoint { x:b.0,y:b.1 },replay_number(args,2)?) {
+                .Some(arc) => Answer.Json(arc)
+                .None => Answer.Json("null")
+            }
+        }
+        "polylines.polylineSides" => Answer.Json(walk_replay_sides(replay_given(args,0)?))
+        "polylines.polylineBands" => Answer.Json(walk_replay_bands(replay_given(args,0)?,replay_bool(replay_given(args,1)?)?))
+        "truetype.readTrueType" => walk_replay_font(replay_bytes(replay_given(args,0)?)?)
+        "pdfFace" => Answer.Text(fta_pdf(replay_name(args)?,replay_bytes(replay_given(args,1)?)?,false))
+        "pointStyleOf" => Answer.Json(walk_replay_point_style(args)?)
+        "measureTable" => walk_replay_table(args)?
+        "layoutMtext" | "measureMtext" => {
+            let label = sdk_label(replay_given(args,0)?,"mtext")
+            let style: Option<ReadTextStyle> = if replay_options(args,1) is .Some(n) { .Some(sdk_text_style(n)) } else { .None }
+            if name == "layoutMtext" { Answer.Json(replay_layout_json(layout_mtext(label,style)?)) }
+            else { Answer.Json(replay_measure_json(measure_mtext(label,style)?)) }
+        }
+        "dxf-r2018.toDXFR2018" => {
+            let doc = replay_parse(replay_plain(replay_given(args,0)?))?
+            Answer.Text(model_dxf(doc)?)
+        }
+        "drawnXrefs" => Answer.Json(walk_replay_references(args)?)
+        _ => { return .None }
+    })
+}
+
+// drawnXrefs, asked of the walk that finds which given drawings a drawing's xrefs reach.
+// Identity in TypeScript is the same text here.
+priv struct WalkFiles {
+    priv lists: Vec<str> = []
+    priv maps: Vec<str> = []
+    priv ids: Map<str,u64> = Map.new()
+    priv slots: Vec<(str,str)> = []
+}
+
+priv fn walk_replay_id(mut f: WalkFiles, drawing: str) -> u64 {
+    if f.ids.get_cloned(drawing) is .Some(id) { return id }
+    let id = f.ids.len()
+    f.ids.insert(drawing.clone(),id)
+    id
+}
+
+priv fn walk_replay_list(mut f: WalkFiles, drawing: std.json.DocNode) -> u64 {
+    let names: Vec<str> = []
+    let list = cad_field(drawing,"xrefs")
+    let it = list.elems()
+    while it.next(list) is .Some(x) { names.push("[${std.json.encode(cad_str(x,"name"))},${cad_bool(x,"attach")}]") }
+    f.lists.push(dx_array(names))
+    f.lists.len()-1
+}
+
+priv fn walk_replay_map(mut f: WalkFiles, given: std.json.DocNode) -> u64 {
+    let at = f.maps.len()
+    f.maps.push("[]")
+    let rows: Vec<str> = []
+    let it = given.fields()
+    while it.next(given) is .Some(field) {
+        let name = std.json.encode(field.key_str())
+        let n = field.value
+        let nested = n.get("drawing")
+        let doc = nested ?? n
+        if !doc.is_object() || !cad_field(doc,"layers").is_array() || !cad_field(doc,"entities").is_array() { rows.push("[$name]"); continue }
+        let id = walk_replay_id(mut f,standard_raw(doc))
+        let more = ""
+        if nested.is_some() {
+            for key in ["images","underlays"] {
+                if n.get(key) is .Some(v) { more.push(",\"$key\":${replay_plain(v)}") }
+            }
+        }
+        let slot = f.slots.len()
+        f.slots.push((replay_plain(doc),more))
+        let (list,map) = (0u64,0u64)
+        if nested.is_some() && n.get("xrefs") is .Some(inner) {
+            list = walk_replay_list(mut f,doc)
+            map = walk_replay_map(mut f,inner)+1
+        }
+        rows.push("[$name,$id,$list,$map,$slot]")
+    }
+    f.maps[at] = dx_array(rows)
+    at
+}
+
+priv fn walk_replay_group(f: WalkFiles, tree: std.json.DocNode, parent: u64) -> str {
+    let out = "{"
+    let it = tree.elems()
+    let place: u64 = 0
+    while it.next(tree) is .Some(row) {
+        place += 1
+        if cad_at(row,0).to_u64() != parent { continue }
+        let (doc,more) = f.slots[cad_at(row,1).to_u64()]
+        let name = row.at(2) ?? row
+        let inner = walk_replay_group(f,tree,place)
+        if out.len() > 1 { out.push(",") }
+        out.push("${standard_raw(name)}:")
+        if inner == "{}" && more.is_empty() { out.push(doc); continue }
+        out.push("{\"drawing\":$doc")
+        if inner != "{}" { out.push(",\"xrefs\":$inner") }
+        out.push("$more}")
+    }
+    out.push("}")
+    move out
+}
+
+priv fn walk_replay_references(args: std.json.DocNode) -> str fails { Untyped, DrawingError } {
+    let drawing = replay_given(args,0)?
+    let .Some(given) = replay_options(args,1) else { return "{}" }
+    let f = WalkFiles {}
+    let _ = walk_replay_id(mut f,standard_raw(drawing))
+    let _ = walk_replay_list(mut f,drawing)
+    let _ = walk_replay_map(mut f,given)
+    let tree = replay_parse(lya_operation(11,"{\"lists\":${dx_array(f.lists)},\"maps\":${dx_array(f.maps)}}")?)?
+    walk_replay_group(f,tree.root(),0)
+}
