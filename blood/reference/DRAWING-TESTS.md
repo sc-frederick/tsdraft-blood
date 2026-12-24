@@ -51,16 +51,14 @@ differ for a reason. Each is below with its reason.
 | `unknown-options` | 5 | 5 | 0 | 0 | 0 |
 | `viewport-notes` | 6 | 6 | 0 | 0 | 0 |
 | `xrefs` | 10 | 10 | 0 | 0 | 0 |
-| `bounded` | 37 | 30 | 3 | 1 | 3 |
-| **All** | 698 | 668 | 17 | 10 | 3 |
+| `bounded` | 37 | 33 | 3 | 1 | 0 |
+| **All** | 698 | 671 | 17 | 10 | 0 |
 
 ## Failing
 
 Each with the first call that differs, and how many do.
 
-- `bounded/14` what an entity holds is read once, however many times it is drawn: 5 differ. `svg.svgWithin: [3] is refused, and the reference takes it: The picture walks more than toSVG does for one, 4000000 blocks and entities that inserts reach. Draw a part of it with view, or nest fewer inserts`
-- `bounded/22` lines on leader layers are read through a guard, a long polyline is no leader, and a chain of any length is joined: 8 differ. `inspect.inspectWithin: [1] is refused, and the reference takes it: Unknown SVG layer 0`
-- `bounded/37` a dashed spline a block holds is placed by each insert in time in proportion to what it writes: 1 differ. `svg.svgWithin: [2] took 5432 ms, past 3000 ms`
+
 
 ## Replayed but for a call or more that differs
 
@@ -85,7 +83,7 @@ A call listed here gives another answer in Blood for the reason given. The rest 
 - `leader-tips/04` call 13: An option left out and one given its default are the same in Blood.
 - `linetypes/03` call 5: Two definitions of one name. A TypeScript drawing holds both, and the Blood builder holds a definition by its name.
 - `named-linetypes/04` call 8: The Blood compiler refuses this call.
-- `paragraphs/04` call 3: Each engine counts its own work, so they stop at different places. Both stop in time.
+- `paragraphs/04` call 3: The layout of so long a paragraph is past the 64 MiB Blood gives one. TypeScript lays it out.
 - `paragraphs/08` call 10: The call goes inside the TypeScript library, and Blood has no function like it. A later call of the test shows its result.
 - `patterns/04` call 13: The value is one JSON can't hold: a getter, a hidden or inherited field, NaN or V8's own words for bad JSON.
 - `pdf/11` call 10: The Blood compiler refuses this call.
@@ -109,15 +107,15 @@ A call listed here gives another answer in Blood for the reason given. The rest 
 - `viewport-notes/03` call 24: An option left out and one given its default are the same in Blood.
 - `bounded/05` call 72: The box a file would hold, of a text or paragraph that no file holds. lint refuses the drawing, and Blood gives no box for it. Its picture is the same.
 - `bounded/06` call 11, 14, 38, 39, 46, 47, 50, 51, 107, 112, 145, 204, 205, 208, 209, 212, 213, 214, 223, 275, 314, 326, 363, 364, 366, 378, 379, 388, 399, 400, 426, 447, 460, 506, 507, 510, 516, 525, 536, 537: Blocks that insert themselves. lint refuses the drawing. Its picture has another view box, or an ellipse turned 90 degrees and not -90.
-- `bounded/12` call 7: Each engine counts its own work, so they stop at different places. Both stop in time.
+- `bounded/12` call 7: An inner function that gives a box alone. toSVG refuses the drawing in both, for its millions of inserts, or draws the same picture.
 - `bounded/13` call 5: The recording holds no result this long.
 - `bounded/16` call 211: The call goes inside the TypeScript library, and Blood has no function like it. A later call of the test shows its result.
-- `bounded/17` call 9, 10: Each engine counts its own work, so they stop at different places. Both stop in time.
+- `bounded/17` call 9, 10: An inner function that gives a box alone. toSVG refuses the drawing in both, for its millions of inserts, or draws the same picture.
 - `bounded/18` call 5: One object is in many places. JSON writes a copy in each, so there is nothing shared to count.
-- `bounded/19` call 10, 11: Each engine counts its own work, so they stop at different places. Both stop in time. call 14: The call goes inside the TypeScript library, and Blood has no function like it. A later call of the test shows its result.
-- `bounded/26` call 7, 15, 128: Each engine counts its own work, so they stop at different places. Both stop in time.
+- `bounded/19` call 10, 11: Each engine counts its own work, so they stop at different places. Both stop in time. call 14: An inner function that gives a box alone. toSVG refuses the drawing in both, for its millions of inserts, or draws the same picture.
+- `bounded/26` call 7, 15, 128: An inner function that gives a box alone. toSVG refuses the drawing in both, for its millions of inserts, or draws the same picture.
 - `bounded/27` call 2: One object is in many places. JSON writes a copy in each, so there is nothing shared to count.
-- `bounded/31` call 41, 138, 144, 150: The box a file would hold, of a text or paragraph that no file holds. lint refuses the drawing, and Blood gives no box for it. Its picture is the same. call 83, 89, 101, 107, 113, 126: A paragraph of 300,000 characters that each wrap to a line of their own is past the 64 MiB Blood gives a layout. TypeScript draws it.
+- `bounded/31` call 41, 138, 144, 150: The box a file would hold, of a text or paragraph that no file holds. lint refuses the drawing, and Blood gives no box for it. Its picture is the same. call 83, 89, 101, 107, 113, 126: The layout of so long a paragraph is past the 64 MiB Blood gives one. TypeScript lays it out.
 
 ## Written by hand
 
@@ -230,11 +228,13 @@ A call listed here gives another answer in Blood for the reason given. The rest 
 - `bounded/04`: without 2 calls on values no JSON holds
 - `bounded/05`: without 115 calls on values no JSON holds
 - `bounded/08`: without 1 calls on values no JSON holds
+- `bounded/14`: without 3 calls on values no JSON holds
 - `bounded/15`: without 24 calls on values no JSON holds
 - `bounded/16`: without 20 calls on values no JSON holds
 - `bounded/19`: without 9 calls on values no JSON holds
 - `bounded/20`: without 9 calls on values no JSON holds
 - `bounded/21`: without 8 calls on values no JSON holds
+- `bounded/22`: without 1 calls on values no JSON holds
 - `bounded/24`: without 6 calls on values no JSON holds
 - `bounded/25`: without 2 calls on values no JSON holds
 - `bounded/26`: without 95 calls on values no JSON holds
