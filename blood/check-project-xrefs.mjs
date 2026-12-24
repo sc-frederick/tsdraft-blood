@@ -14,8 +14,12 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { createDrawing, readDWG, readDXF, readPicture, toDWG, toDXF } from "../src/index.ts";
+import * as lib from "../src/index.ts";
 import { framed } from "../cli/src/framed.ts";
+import { collect } from "../cli/src/worker/imports.ts";
+import { readContext } from "../cli/src/worker/reads.ts";
+
+const { createDrawing, readDWG, readDXF, readPicture, toDWG, toDXF } = lib;
 
 const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/tsdraft-blood"));
 const cwd = realpathSync(mkdtempSync(join(tmpdir(), "project xrefs ")));
@@ -87,15 +91,56 @@ function run(file, args = automatic, refused = false) {
   return { pictures, diagnostics: state.diagnostics };
 }
 
-function check(file, read, xrefs, given) {
+// The worker's own search, with its readers in this process.
+async function searched(file, read) {
+  const readers = {
+    measured: (read) => read,
+    readerOf: (ext) => (ext.toLowerCase() === ".dwg" ? readDWG : readDXF),
+    ReaderRefusal: class extends Error {},
+    cache: {
+      read: async (at, reader, _, options) => {
+        try {
+          return { read: await reader(readFileSync(at), options) };
+        } catch (error) {
+          return { skipped: "the reader threw: " + error.message };
+        }
+      },
+    },
+  };
+
+  return (await readContext(lib, readers, path(file), read, false)).diagnostics;
+}
+
+const xrefNote = (d) => d.message.startsWith("The xref ") || / more xrefs are not /.test(d.message);
+const countNote = (d) => /"an xref (whose drawing is not given|that holds itself)"/.test(d.message);
+
+// Each reader words its own refusal, which the import checks cover.
+const unworded = (d) => ({
+  ...d,
+  message: d.message.replace(/(is (?:not drawn|skipped): the reader threw: ).+$/, "$1"),
+});
+
+const besides = (list) => list.filter((d) => !xrefNote(d) && !countNote(d));
+
+async function check(file, read, xrefs, given, differs = () => false) {
   const found = run(file);
+  const near = found.diagnostics.filter((d) => d.rule !== "picture-far-from-origin");
+  const wanted = await searched(file, read);
+  // Each xref left out is named, as the worker names it, and not counted.
+  assert.deepEqual(
+    near.filter((d) => !differs(d)).map(unworded),
+    wanted.filter((d) => !differs(d)).map(unworded),
+    file + " warnings differ from TypeScript",
+  );
 
   const manual = run(file, [
     ...flags,
     ...Object.entries(given).flatMap(([name, src]) => ["--xref", name + "=" + path(src)]),
   ]);
 
-  assert.deepEqual(found, manual, file + " explicit assignments");
+  // Files given by name have no path to explain, so those stay a count.
+  assert.deepEqual(found.pictures, manual.pictures, file + " explicit assignments");
+  assert.deepEqual(besides(found.diagnostics), besides(manual.diagnostics), file);
 
   const expected = [
     framed(readPicture(read, { margin: 0, xrefs }).svg).svg,
@@ -108,6 +153,8 @@ function check(file, read, xrefs, given) {
 
   return found;
 }
+
+collect([]);
 
 try {
   const detail = await make("shared/detail=1.DWG", [], false, 4);
@@ -124,7 +171,7 @@ try {
     const name = "plans/host." + ext;
     const host = await make(name, [["Base", "parts\\base.dwg", false]], true);
 
-    const loaded = check(name, host, tree, {
+    const loaded = await check(name, host, tree, {
       base: "plans/parts/base.dwg",
       DETAIL: "shared/detail=1.DWG",
     });
@@ -143,7 +190,7 @@ try {
     ["Drive", "D:label.dwg"],
   ]);
 
-  check(
+  await check(
     "plans/fallback.dxf",
     fallback,
     { Part: local, Vendor: beside, UNC: beside, Root: beside, Drive: beside },
@@ -156,7 +203,7 @@ try {
     },
   );
   const primary = await make("plans/missing/part.dxf", [], false, 17);
-  check(
+  await check(
     "plans/fallback.dxf",
     fallback,
     { Part: primary, Vendor: beside, UNC: beside, Root: beside, Drive: beside },
@@ -178,7 +225,7 @@ try {
   ]);
 
   linkSync(path("cycle.dxf"), path("same.dxf"));
-  check(
+  await check(
     "cycle.dxf",
     cycle,
     { A: { read: a, xrefs: { B: b } } },
@@ -202,9 +249,9 @@ try {
   });
 
   const assignments = { West: "west/a.dxf", East: "east/b.dxf" };
-  check("both.dxf", together, pair(picked), { ...assignments, Detail: "east/actual.dxf" });
+  await check("both.dxf", together, pair(picked), { ...assignments, Detail: "east/actual.dxf" });
   const earlier = await make("west/missing.dxf", [], false, 19);
-  check("both.dxf", together, pair(earlier), { ...assignments, Detail: "west/missing.dxf" });
+  await check("both.dxf", together, pair(earlier), { ...assignments, Detail: "west/missing.dxf" });
 
   // Two hard links can have different adjacent files. The shared read is
   // identical, but each name offers its own base directory for a child.
@@ -219,7 +266,7 @@ try {
   ]);
 
   const branch = { read: linked, xrefs: { Label: label } };
-  check(
+  await check(
     "twins.dxf",
     twins,
     { Left: branch, Right: branch },
@@ -230,7 +277,7 @@ try {
   // take priority over a nested request queued by the first drawing.
   const aliases = Array.from({ length: 31 }, (_, i) => ["Side" + i, "shared/detail=1.DWG"]);
   const wide = await make("wide.dxf", [["First", "west/a.dxf"], ...aliases]);
-  check(
+  await check(
     "wide.dxf",
     wide,
     { First: first, ...Object.fromEntries(aliases.map(([name]) => [name, detail])) },
@@ -254,7 +301,52 @@ try {
     }
   }
 
-  check("depth/L0.dxf", top, nested, links);
+  await check("depth/L0.dxf", top, nested, links);
+
+  // An edit's function is given the same reads. A written copy warns of
+  // the ones it was not given, as the TypeScript command does.
+  const target = "plans/edited.dwg";
+
+  const edited = await make(target, [
+    ["Gone", "gone.dwg"],
+    ["Self", "edited.dwg"],
+    ["Broken", "broken.dwg"],
+  ]);
+
+  writeFileSync(path("plans/broken.dwg"), "invalid");
+  const library = JSON.stringify(new URL("../src/index.ts", import.meta.url).href);
+  const header = JSON.stringify({ file: "./edited.dwg", sha256: edited.sha256, name: "R1" });
+  writeFileSync(
+    path("plans/move.edit.ts"),
+    `import { editDrawing } from ${library};
+export default editDrawing(${header}, (e, read, xrefs) => {
+  e.move([read.model.entities[0].handle], { by: [1, 2] });
+});`,
+  );
+
+  const written = [
+    [process.execPath, new URL("../cli/src/cli.ts", import.meta.url).pathname],
+    [binary],
+  ].map(([command, ...first], i) => {
+    const result = spawnSync(
+      command,
+      [...first, "write", "plans/move.edit.ts", "--out", "written-" + i],
+      {
+        cwd: root,
+        env: { PATH: dirname(process.execPath), XDG_CACHE_HOME: join(cwd, "cache") },
+        encoding: "utf8",
+        timeout: 60000,
+      },
+    );
+
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+
+    return JSON.parse(result.stdout).files[0].warnings.map((message) => unworded({ message }));
+  });
+
+  assert.equal(written[0].length, 3);
+  assert.deepEqual(written[1], written[0]);
 
   const outside = join(cwd, "job-extra", "outside.dwg");
   await make("../job-extra/outside.dwg", [], false, 1000);
@@ -273,10 +365,68 @@ try {
     ["Absent", "not-there.dxf"],
   ]);
 
-  const missing = check("unsafe.dxf", unsafe, {}, {});
-  assert.ok(missing.diagnostics.some((d) => d.message.includes("xref whose drawing is not given")));
+  // The worker follows links and leaves the project. This search does
+  // neither, and says so instead of calling those files missing.
+  const barred = ["Escape", "Link", "Parent", "Within"];
+  const differs = (d) => barred.some((name) => d.message.startsWith(`The xref "${name}"`));
+  const missing = await check("unsafe.dxf", unsafe, {}, {}, differs);
+
+  for (const name of barred)
+    assert.equal(
+      missing.diagnostics.filter(
+        (d) => d.message.startsWith(`The xref "${name}"`) && /follows no links/.test(d.message),
+      ).length,
+      1,
+      name,
+    );
+  assert.ok(missing.diagnostics.some((d) => /"Bad", .*the reader threw: /.test(d.message)));
+  assert.ok(missing.diagnostics.some((d) => /"Absent" .*finds no file/.test(d.message)));
   const fixed = await make("not-there.dxf", [], false, 5);
-  check("unsafe.dxf", unsafe, { Absent: fixed }, { Absent: "not-there.dxf" });
+  await check("unsafe.dxf", unsafe, { Absent: fixed }, { Absent: "not-there.dxf" }, differs);
+
+  // CAD programs add .dwg to a path that ends in neither extension. A file
+  // of the plain name comes second, and is no drawing.
+  const bare = await make("bare/floor.dwg", [], false, 6);
+  const dotted = await make("bare/floor.v2.dwg", [], false, 9);
+  writeFileSync(path("bare/floor"), "not a drawing");
+  writeFileSync(path("bare/notes.txt"), "not a drawing");
+  await make("bare/late.dwg", [], false, 3);
+  mkdirSync(path("bare/sub"));
+  writeFileSync(path("bare/sub/late"), "not a drawing");
+
+  const plain = await make("bare/host.dxf", [
+    ["Floor", "floor"],
+    ["Dotted", "..\\bare\\floor.v2"],
+    ["Far", "C:\\vendor\\floor"],
+    ["Notes", "notes.txt"],
+    ["Late", "sub/late"],
+    ["Folder", "sub"],
+    ["Up", ".."],
+    ["Gone", "gone"],
+  ]);
+
+  await check(
+    "bare/host.dxf",
+    plain,
+    { Floor: bare, Dotted: dotted, Far: bare },
+    { Floor: "bare/floor.dwg", Dotted: "bare/floor.v2.dwg", Far: "bare/floor.dwg" },
+  );
+
+  // A drawing's own text is escaped and cut, and 16 xrefs are named.
+  const marks = await make("marks.dxf", [
+    ["Turned", "plans/\u202egwd.dwg"],
+    ["Long", "a".repeat(200) + "/" + "\u{1f600}".repeat(70) + ".dwg"],
+  ]);
+
+  await check("marks.dxf", marks, {}, {});
+
+  const many = await make(
+    "many.dxf",
+    Array.from({ length: 20 }, (_, i) => ["Lost" + i, "lost" + i + ".dwg"]),
+  );
+
+  const told = await check("many.dxf", many, {}, {});
+  assert.ok(told.diagnostics.some((d) => d.message.startsWith("4 more xrefs are not drawn")));
   run("../job-extra/outside.dwg", automatic, true);
   run("unsafe.dxf", ["--project-xrefs"], true);
   run("unsafe.dxf", [...automatic, "--xref", "Base=label.dwg"], true);

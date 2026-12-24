@@ -335,7 +335,9 @@ For automatic discovery use `--project-dir DIR --project-xrefs` with the
 original DXF or DWG, or with an edit module. The first matching file for
 each reference name wins, starting with direct attachments. Windows path
 separators work on POSIX. An absolute CAD path can supply a basename beside
-its parent drawing. Discovery skips symlinks, cycles and nested overlays.
+its parent drawing. A path that ends in neither `.dwg` nor `.dxf` is looked
+for with `.dwg` added first. Each reference left out has a warning that says
+why. Discovery skips symlinks, cycles and nested overlays.
 Choose one source for CAD references per command.
 
 ### Run a trusted drawing program
@@ -648,8 +650,8 @@ offline in a temporary directory, runs API and CLI examples, checks the types
 and browser entry point and traces calls to the selected engine. Use
 `node blood/pack.mjs` or `node blood/pack.mjs --native` to pack only.
 
-- `tsdraft-0.9.2-blood.tgz` uses Wasm in Node.
-- `tsdraft-0.9.2-blood.native.tgz` includes Wasm, a Node-API addon and
+- `tsdraft-0.9.3-blood.tgz` uses Wasm in Node.
+- `tsdraft-0.9.3-blood.native.tgz` includes Wasm, a Node-API addon and
   the standalone `tsdraft-blood` command for the builder's Linux architecture.
   The [build](build-addon.mjs) supports
   x64 and arm64 and needs a C compiler and Node headers. Set `NODE_INCLUDE_DIR`
@@ -657,7 +659,7 @@ and browser entry point and traces calls to the selected engine. Use
   We tested the Linux x64 archive on Node 22, 24 and 26. The addon can depend on
   the builder's glibc version. There is no consumer install script.
 
-Install one archive with `npm install /path/to/blood/dist/tsdraft-0.9.2-blood.native.tgz`.
+Install one archive with `npm install /path/to/blood/dist/tsdraft-0.9.3-blood.native.tgz`.
 The package name remains `tsdraft`. Node tries the addon included in a native
 archive first and uses Wasm if the platform or runtime cannot load it.
 `TSDRAFT_BACKEND=wasm` selects Wasm. `TSDRAFT_BACKEND=native` on a native
