@@ -17,11 +17,10 @@ Use it for reference only. Keep local changes and imports out of that tree.
 - For WebAssembly exports and JavaScript callers see [bench/wasm](.repos/blood/bench/wasm/).
   Use `blood guide ffi` and `blood guide std` to check signatures.
 
-Run Blood commands from `blood/`. Iterate with `blood test`, then run
-`blood check`, `blood lint` and the [build checks](blood/README.md).
-From the repository root, run `blood/verify.sh` and `pnpm verify`. For changes
-to the shipped adapters, also run `pnpm build && node blood/check-package.mjs`.
+Run Blood commands from `blood/`. Iterate with `blood test FILE`, then run
+`blood check`, `blood lint`, `blood test` and the [build](blood/README.md#build-and-verify).
+After a change to what is installed, pack an archive and try it with `tsdraft.pack.check`.
 
-Keep the TypeScript in `src/` and `cli/src/`. The Blood adapters import all of `src/`
-for the cases Blood declines, the npm package runs `cli/`, and the checks compare against both.
-Remove a TypeScript function only when no adapter, package or check uses it.
+On `experiment/all-blood`, [PORT.md](PORT.md) says which TypeScript goes and when. Elsewhere, keep
+the TypeScript in `src/` and `cli/src/`: the Blood adapters import all of `src/` for the cases Blood
+declines, and the checks compare against both.

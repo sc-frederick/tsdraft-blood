@@ -47,7 +47,27 @@ priv fn rr_json(c: RrCase, n: std.json.DocNode) -> str fails { DrawingError } {
         return line[40..line.len()-1].clone()
     }
     if rr_kept(c,n,"\x24text") is .Some(_) { return std.json.encode(std.text.from_utf8(rr_bytes(c,n)?) ?? "") }
-    standard_raw(n)
+    let raw = standard_raw(n)
+    if raw.contains("\"\x24") { rr_plain(c,n)? } else { raw }
+}
+
+// What an argument holds in place of a set, bytes or a kept value: the list, base64 or JSON.
+priv fn rr_plain(c: RrCase, n: std.json.DocNode) -> str fails { DrawingError } {
+    for key in ["\x24set","\x24base64"] {
+        if n.is_object() { if n.get(key) is .Some(v) { return rr_plain(c,v)? } }
+    }
+    for key in ["\x24json","\x24text"] { if rr_kept(c,n,key) is .Some(_) { return rr_json(c,n)? } }
+    let parts: Vec<str> = []
+    if n.is_array() {
+        let it = n.elems()
+        while it.next(n) is .Some(e) { parts.push(rr_plain(c,e)?) }
+        return dx_array(parts)
+    }
+    if !n.is_object() { return standard_raw(n) }
+    let o = DxJson {}
+    let it = n.fields()
+    while it.next(n) is .Some(f) { if rr_given(f.value) { o.put(f.key_str(),rr_plain(c,f.value)?) } }
+    o.json()
 }
 
 priv fn rr_bytes(c: RrCase, n: std.json.DocNode) -> Vec<u8> fails { DrawingError } {
@@ -62,14 +82,21 @@ priv fn rr_bytes(c: RrCase, n: std.json.DocNode) -> Vec<u8> fails { DrawingError
     fail drawing_error("Expected recorded bytes")
 }
 
+// Null, a number, a promise or a list that holds a string is no bytes. A Blood caller cannot pass it.
+priv fn rr_is_bytes(n: std.json.DocNode) -> bool {
+    if n.is_str() { return true }
+    if !n.is_object() { return false }
+    for key in ["\x24utf8","\x24text","\x24bytes","\x24chunks"] { if n.get(key).is_some() { return true } }
+    false
+}
+
 priv fn rr_given(n: std.json.DocNode) -> bool { !n.is_object() || n.get("\x24undefined").is_none() }
 
 /// The object fields of an argument, or no fields when it was left out.
 priv fn rr_options(c: RrCase, args: std.json.DocNode, i: u64) -> str fails { DrawingError } {
     let n = args.at(i) ?? return "{}"
     if !rr_given(n) { return "{}" }
-    let json = rr_json(c,n)?
-    json.replace("{\"\x24base64\":\"","\"").replace("{\"\x24set\":[","[")
+    rr_json(c,n)?
 }
 
 priv fn rr_arg(args: std.json.DocNode, i: u64) -> std.json.DocNode from { args } fails { DrawingError } {
@@ -77,7 +104,7 @@ priv fn rr_arg(args: std.json.DocNode, i: u64) -> std.json.DocNode from { args }
 }
 
 /// What a call gave: bytes, or JSON.
-priv enum RrValue { Json(str), Bytes(Vec<u8>), Unknown }
+priv enum RrValue { Json(str), Bytes(Vec<u8>), Untyped, Unknown }
 
 priv fn rr_read(c: RrCase, args: std.json.DocNode, dwg: bool) -> str fails { DrawingError } {
     let input = rr_arg(args,0)?
@@ -86,7 +113,7 @@ priv fn rr_read(c: RrCase, args: std.json.DocNode, dwg: bool) -> str fails { Dra
     // Text arrives decoded, whatever code page the file states.
     let decoded = input.is_str() || input.get("\x24text").is_some()
     let bytes = rr_bytes(c,input)?
-    if decoded && !dwg { return dx_import_part(bytes,read_options(settings.root())?,true)? }
+    if decoded && !dwg { return dx_import_part(bytes,read_options(settings.root(),false)?,true)? }
     read_file_with(bytes,settings,dwg)?
 }
 
@@ -129,8 +156,10 @@ priv fn rr_question(c: RrCase, args: std.json.DocNode, kind: str, names: [str]) 
 
 priv fn rr_call(c: RrCase, name: str, args: std.json.DocNode) -> RrValue fails { DrawingError } {
     match name {
-        "readDXF" | "readDXFNow" => .Json(rr_read(c,args,false)?),
-        "readDWG" => .Json(rr_read(c,args,true)?),
+        "readDXF" | "readDXFNow" | "readDWG" => {
+            if args.at(0) is .Some(n) { if !rr_is_bytes(n) { return .Untyped } }
+            .Json(rr_read(c,args,name == "readDWG")?)
+        }
         "dxfEditor.read" => .Json(rr_editor_read(c,args,false)?),
         "dwgEditor.read" => .Json(rr_editor_read(c,args,true)?),
         "checkDrawingRead" => {
@@ -187,7 +216,8 @@ priv fn rr_call(c: RrCase, name: str, args: std.json.DocNode) -> RrValue fails {
 }
 
 /// The ways a case's answers differ from the recorded ones, and the calls compared.
-pub fn rr_replay(path: str, mut wrong: Vec<str>, mut unknown: Vec<str>) -> u64 needs { std.sys.Fs } fails { DrawingError } {
+/// `odd` takes each file that differs, with the number of its call.
+pub fn rr_replay(path: str, mut wrong: Vec<str>, mut unknown: Vec<str>, mut odd: Vec<(u64,Vec<u8>)>) -> u64 needs { std.sys.Fs } fails { DrawingError } {
     let c = rr_open(path)?
     let done = 0u64
     let index = 0u64
@@ -201,6 +231,7 @@ pub fn rr_replay(path: str, mut wrong: Vec<str>, mut unknown: Vec<str>) -> u64 n
         let refusal = n.get("error")
         match got {
             .Ok(.Unknown) => { unknown.push(name.clone()); continue }
+            .Ok(.Untyped) => { unknown.push("$name of a value no Blood program can pass"); continue }
             .Err(e) => {
                 done += 1
                 if refusal is .Some(want) {
@@ -219,7 +250,7 @@ pub fn rr_replay(path: str, mut wrong: Vec<str>, mut unknown: Vec<str>) -> u64 n
                 done += 1
                 if refusal is .Some(want) { wrong.push("$place gave a file, wanted: ${cad_str(want,"message")}"); continue }
                 let want = rr_bytes(c,n.get("value") ?? fail drawing_error("Damaged recorded call"))?
-                if reference.difference(want,bytes) is .Some(why) { wrong.push("$place $why") }
+                if reference.difference(want,bytes) is .Some(why) { wrong.push("$place $why"); odd.push((index,move bytes)) }
             }
         }
     }
@@ -228,11 +259,7 @@ pub fn rr_replay(path: str, mut wrong: Vec<str>, mut unknown: Vec<str>) -> u64 n
 
 /// Write a drawing's JSON as DXF, in the version asked for or its own.
 priv fn drawing_dxf_text(json: str, version: str) -> str fails { DrawingError } {
-    let doc = decode_model(json) ?? fail drawing_error("Invalid drawing JSON")
-    let kind = if version.is_empty() { cad_str(doc.root(),"dxf","R2018") } else { version.clone() }
-    if kind == "R12" { return Drawing.from_json(json)?.to_dxf_r12()?.to_str() ?? "" }
-    export_check(doc)?
-    model_dxf(doc)?
+    drawing_dxf(decode_model(json) ?? fail drawing_error("Invalid drawing JSON"),version)?
 }
 
 /// Apply a plan to a source, with the read the caller holds of it.
