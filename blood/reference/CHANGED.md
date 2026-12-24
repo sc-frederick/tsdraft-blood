@@ -75,6 +75,45 @@ Runs that were in the first list and changed again, each looked at:
 - `--dwg` and `--dxf` remove the older file when the drawing has errors, as `cli/src/render.ts` does with
   a DXF. `render-review` 11 12.
 
+A write that finds a link, a folder or a second name in a file's place says which file and which of
+these it is, as `cli/src/write.ts` does. The rest of the report is as it was:
+
+- `write-update` 13 14 15 16 17 18 19 20
+- `write-job` 10
+
+A sheet the edit names is drawn in a render too. These name sheets but can't draw them, and a new warning
+says why:
+
+- `edit-module` 0 1
+- `render-edit` 3 11
+
+### Runs of npm's own command
+
+The 185 runs in the `npm-*` files are commands that npm's tests in `cli/test` ran. npm 0.9.1 was
+recorded first, with each drawing or edit file saved as JSON. The saved output is Blood's, compared
+with that recording file by file. All 170 SVG, 60 DXF and DWG files and 8 backups are the same byte for
+byte, except in `npm-render` 59 and `npm-write` 10 below. PDFs differ in how they are compressed.
+
+In 124 runs the JSON report has the same values too. These 62 differ:
+
+- `--brief` is Blood's own report of what changed: 16 runs.
+- `coverage` counts a few cells differently, as Blood draws the PNG itself: `npm-render` 16 17 19 66,
+  `npm-edit` 0 1 2 3 5 16, `npm-write-sheets` 1 4 6.
+- The height of a far-off model's PNG rounds the other way: `npm-render` 67 73.
+- An output folder that is a file gives a report without the drawing: `npm-render` 47 49.
+- A view adds a warning when it has no PNG: `npm-render` 55.
+- A missing file is named in the system's words: `npm-render` 79.
+- `npm-render` 26 and 29 and `npm-read` 0 print something other than npm's report: 26 is checked by hand,
+  and the other two print the drawing and the reading.
+- Blood refuses to draw over a link at a picture's path. npm replaced the link: `npm-render` 59.
+- A drawing given as JSON has no line of source for a refusal to name: `npm-edit` 4.
+- A refused write gives the reason without npm's "The copy could not be written: ", and doesn't list the
+  checks it never ran: `npm-write` 2 3 9 10 14 15, `npm-write-in-place` 1 4, `npm-write-sheets` 10 12 14
+  22 30 42 44 45 46. In `npm-write` 10 one refused file stops the whole job, so its other copy isn't
+  written.
+- An output folder that is a link is named by the folder it leads to: `npm-write-sheets` 39 40.
+- A bad `$HANDSEED` stops the edit's named sheets, with a warning: `npm-fields` 2.
+
 ## Changes that match TypeScript
 
 The saved output was Blood's own words or order. These still match, so they are not differences.
