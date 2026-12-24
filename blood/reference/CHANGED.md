@@ -200,9 +200,14 @@ only that:
 
 - `live-render` 264 265 266 267 268 269 270 271 272 273: paragraphs lint refuses, which toSVG and toPDF still draw
 - `output` 163 164: a picture of 14,122,237 bytes, with a list or a drawing that holds nothing in place of its xrefs
-- `dimension-api` 476: a dimension that measures nothing. All 66 values of its picture are the same
-- `live-render` 47: a block with an entity lint refuses, which toSVG still draws
+- `dimension-api` 476 2519 2953 3034 3053 3462 3847 3848: a dimension that measures nothing, or a style with too many digits. Every value of each picture is the same
+- `live-render` 47 208 217: a block with an entity lint refuses, an image given in two sizes, and an image whose file has other pixels, which gets the same message
 - `inspect-live` 66: `inspectText` of a drawing lint refuses
+
+TypeScript 0.9.1 throws on a null entity. The saved answer was Blood's own, an empty picture. Blood now
+declines it too:
+
+- `live-render` 150
 
 `lint` declined these and answers them in full now, word for word as TypeScript 0.9.1 does:
 

@@ -64,15 +64,15 @@ blood build tsdraft.reference.main --dev -o dist/reference
 dist/reference schedule 12 out   # writes out.input, out.want and out.got
 ```
 
-16 lint answers in `model.zst` and one picture in `live-render.zst` are Blood's own. Each drawing has an
-error. TypeScript also warned that a viewport shows none of it, or threw a `TypeError` on a null entity.
+16 lint answers in `model.zst` are Blood's own. Each drawing has an error, and TypeScript also warned
+that a viewport shows none of it.
 
 Reads are different. The 906 calls to `tsdraft_import_*` hold TypeScript's own answer to the saved
 input, with its keys sorted, and the replay sorts Blood's before it compares. A read may list its
 keys in another order, never give another value. `node blood/reference/record-reads.mjs NAME` works
 them out again, from the inputs alone.
 
-Blood gives nothing for 4,933 of the 127,700 calls, 3.9%. [DECLINED.md](DECLINED.md) has the reason for
+Blood gives nothing for 4,925 of the 127,700 calls, 3.9%. [DECLINED.md](DECLINED.md) has the reason for
 each, and a test holds that page to the calls.
 
 ## Program runs
