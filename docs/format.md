@@ -302,7 +302,7 @@ affected entity.
 | `block`  | Name of the containing block, if any                                       |
 | `layout` | Name of the containing layout, if any                                      |
 | `id`     | Entity id, if set                                                          |
-| `call`   | The file and line of the call that drew it, where the build knows it       |
+| `call`   | The file and line of the call that drew or defined it, where known         |
 
 ```json
 {"rule":"zero-length","severity":"warning","message":"line #1: the line has no length","entity":1,"id":"stub"}

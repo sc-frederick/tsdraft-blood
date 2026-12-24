@@ -1,0 +1,97 @@
+// Where a failed drawing says it failed. An agent fixes its mistake from the file and the line,
+// so each way that a drawing or an edit can fail has a case here.
+namespace tsdraft
+
+priv const PLACES_HEAD: str = "pub fn drawing() -> DrawingBuilder fails { DrawingError } {\n    let d = create_drawing(units: \"ft\")\n"
+
+/// Render each file, and say which one names another line than it should. Line 0 is none.
+priv fn places_wrong(cases: Vec<(str,str,u64,str)>) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.os.Libc, JobRename, std.sys.Env }
+    fails { std.Malformed, std.sys.IoError, DrawingError } {
+    let tmp = std.r#test.TempDir.with_prefix("tsdraft-case")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let c = cases_new(tmp.path())?
+    let wrong: Vec<str> = []
+    c.put("plan.dxf",cases_plan()?.dxf)?
+    for (name,text,line,said) in cases {
+        c.put("$name.blood",text)?
+        let (code,state) = c.render("$name.blood",["--timeout","3000"])?
+        let at = if state.raw("error.line") == "null" { 0u64 } else { state.n("error.line").to_u64() }
+        if code == 1 && at == line && state.s("error.file") == c.path("$name.blood") && state.s("error.message").contains(said) { continue }
+        wrong.push("$name: exit $code, line ${state.raw("error.line")} of ${state.raw("error.file")}: ${state.s("error.message")}")
+    }
+    move wrong
+}
+
+@timeout(secs: 150)
+test "a drawing's own failure is told by the line that made it" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let wrong = places_wrong([
+            ("fail","$PLACES_HEAD    if d.units() == \"ft\" { fail drawing_error(\"No room\") }\n    d\n}\n",3,"No room"),
+            ("helper","fn stair(rise: f64) -> f64 fails { DrawingError } {\n    if rise > 8.0 { fail drawing_error(\"Too steep\") }\n    rise\n}\n$PLACES_HEAD    d.line((0.0, 0.0), (stair(9.0)?, 1.0))\n    d\n}\n",2,"Too steep"),
+            ("closure","$PLACES_HEAD    d.on(\"A\") { d =>\n        d.line((0.0, 0.0), (1.0, 1.0))\n        if d.units() == \"ft\" { fail drawing_error(\"No room\") }\n    }?\n    d\n}\n",5,"No room"),
+            ("intent","pub fn drawing() -> DrawingBuilder { create_drawing() }\npub fn intent() -> Intent fails { DrawingError } {\n    fail drawing_error(\"No setback was given\")\n}\n",3,"No setback"),
+            ("byhand","$PLACES_HEAD    if d.units() == \"ft\" { fail DrawingError { message: \"By hand\" } }\n    d\n}\n",1,"By hand"),
+        ])?
+        for w in wrong { let _ = dbg(w.clone()) }
+        assert wrong.is_empty()
+    }
+}
+
+@timeout(secs: 150)
+test "a call that fails for its value is told by its own line, and not by one of the library" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let wrong = places_wrong([
+            ("paper","$PLACES_HEAD    let h = from_paper(0.1, \"in\", 48.0, \"parsec\")?\n    d.text((0.0, 0.0), \"A\", height: h)\n    d\n}\n",3,"parsec"),
+            ("inner","$PLACES_HEAD    d.on(\"A\") { d =>\n        d.text((0.0, 0.0), \"A\", height: from_paper(0.1, \"in\", 48.0, \"parsec\")?)\n    }?\n    d\n}\n",4,"parsec"),
+            ("bulge","$PLACES_HEAD    let b = bulge_through((0.0, 0.0), (0.0, 0.0), (2.0, 2.0))?\n    d.polyline([(0.0, 0.0), (1.0, 1.0)], bulges: [b])\n    d\n}\n",3,"three different points"),
+            ("standard","pub fn drawing() -> DrawingBuilder fails { DrawingError } {\n    let s = ModelStandard.named(\"nope\")?\n    s.drawing()\n}\n",2,"standard"),
+            ("xrefs","pub fn drawing() -> DrawingBuilder { create_drawing() }\npub fn xrefs() -> ModelReferences fails { DrawingError } {\n    let r = ModelReferences.new()\n    r.draw(\"\", create_drawing())?\n    r\n}\n",4,"xref name"),
+        ])?
+        for w in wrong { let _ = dbg(w.clone()) }
+        assert wrong.is_empty()
+    }
+}
+
+@timeout(secs: 150)
+test "a drawing that is not finished, or can't be called, is told by its line" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let wrong = places_wrong([
+            ("block","$PLACES_HEAD    d.begin_block(\"B\")\n    d.line((0.0, 0.0), (1.0, 1.0))\n    d\n}\n",3,"d.end_block()"),
+            ("layout","$PLACES_HEAD    d.begin_layout(\"S\", paper: \"ANSI B\")\n    d.line((0.0, 0.0), (1.0, 1.0))\n    d\n}\n",3,"d.end_layout()"),
+            ("hidden","// A plan.\nfn drawing() -> DrawingBuilder { create_drawing() }\n",2,"Write pub"),
+            ("nosheet","$PLACES_HEAD    let p = paper_size(\"ARCH Q\")?\n    d.rect((0.0, 0.0), p.width, p.height)\n    d\n}\n",3,"?? fail drawing_error("),
+            ("index","$PLACES_HEAD    let p = [1.0f64, 2.0]\n    let i = p.len() + 1\n    d.line((0.0, 0.0), (p[i], 1.0))\n    d\n}\n",5,"out of bounds"),
+        ])?
+        for w in wrong { let _ = dbg(w.clone()) }
+        assert wrong.is_empty()
+    }
+}
+
+// Nothing says where these were. The message says what to look for.
+@timeout(secs: 150)
+test "a drawing that never ends, or runs out of stack, is told of the loop or the function to look at" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let wrong = places_wrong([
+            ("loop","$PLACES_HEAD    let i: u64 = 0\n    while d.units() != \"in\" { i = (i + 1) % 7 }\n    d\n}\n",0,"such as the one at line 4"),
+            ("deep","fn f(n: u64) -> u64 { if n > 0 { f(n + 1) + 1 } else { 0 } }\n$PLACES_HEAD    d.line((0.0, 0.0), (f(1).to_f64(), 1.0))\n    d\n}\n",0,"as f() at line 1 does"),
+        ])?
+        for w in wrong { let _ = dbg(w.clone()) }
+        assert wrong.is_empty()
+    }
+}
+
+@timeout(secs: 150)
+test "an edit's failure is told by the line that made it" {
+    provide { std.sys.Host, std.os.Libc, JobRename } {
+        let sha = cases_plan()?.sha
+        let wrong = places_wrong([
+            ("statement",cases_edit(sha,"    e.translate([\"zz\"], Point { x: 1.0, y: 0.0 })?"),3,""),
+            ("own",cases_edit(sha,"    e.translate([\"zz\"], Point { x: 1.0, y: 0.0 }) catch { _ => {} }\n    fail drawing_error(\"No wall\")"),4,"No wall"),
+            ("value",cases_edit(sha,"    let sheet = e.layout(\"NOPE\")?",", read: ReadDrawing"),3,""),
+            ("source","pub fn source() -> EditSource fails { DrawingError } {\n    fail drawing_error(\"No file yet\")\n}\npub fn edit(mut e: EditBuilder) { }\n",2,"No file yet"),
+        ])?
+        for w in wrong { let _ = dbg(w.clone()) }
+        assert wrong.is_empty()
+    }
+}

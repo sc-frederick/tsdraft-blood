@@ -44,6 +44,31 @@ output or the message that TypeScript gives. `library_check` also replays the ca
 The location is a number the compiler passes in for a parameter's default, `std.dbg_site()`. Only the compiler's
 own message can turn it into a file and line, in a build with `--dev` or `--symbols`, so a plain `--release` program
 reports the message alone.
+
+Each way a drawing or an edit can fail was tried in `tsdraft render`, and
+[command-places-tests.blood](command-places-tests.blood) keeps a case of most. These give the file and the line:
+
+| Failure | The line it gives |
+| --- | --- |
+| A drawing call or a statement of an edit that is refused | The call |
+| `fail drawing_error("...")`, in a helper or in `{ d => ... }` too | The `fail` |
+| A call that fails for its value, such as `from_paper()`, `bulge_through()`, `ModelStandard.named()`, `read.query()` or `answer.num()` in `execute` | That call, and no line of tsdraft's own |
+| `begin_block` or `begin_layout` that nothing closes | The call that opened it |
+| `drawing()` without `pub`, or with the wrong type or parameters | The function |
+| An index out of bounds, an overflow, a division by zero, `assert` | The expression |
+| What the compiler refuses | The expression, with its column |
+| A warning about an entity, a viewport or a definition | The call that drew or made it. Definitions are new |
+
+These can't have the line of the mistake, so they give what is known:
+
+| Failure | What it gives | Why |
+| --- | --- | --- |
+| `fail DrawingError { message: "..." }` | The line of the function that failed, such as `drawing()` | A struct's field takes no caller's place. `drawing_error()` does |
+| A failure once the drawing is returned, such as one past 64 MiB | The same | It belongs to no one call |
+| A loop that never ends | The file, and the lines of its `while` and `loop` | The process is ended from outside |
+| A function that calls itself without end | The file, and the functions in it that call themselves | The system ends it, and the compiler's handler gives an address in memory alone |
+| No `drawing()` at all | The file | There is no line |
+| A warning about the drawing as a whole, such as one about its units | The rule and the message | It belongs to no one call |
 ## What the permit set lost
 
 The permit set of 15 sheets builds to the same bytes as before this work, and slower. In Boat, 60 runs of 20 sets of
@@ -191,6 +216,7 @@ these once drew with one of them left out and said nothing. Now the call is refu
 | `title_block` | An option and the same field in `fields`, such as `drawn_by` and `"drawnBy"` | One or the other |
 | `create_drawing`, `standard.drawing` | `point_size` with `point_percent` | One or the other |
 | `linetype_shape` | `glyph` with `number`, or neither | Give `number`. `linetype` refuses it, since `linetype_shape` can't |
+| `paragraph`, `leader`, `dimension_style` | `mask_color` or `mask_offset` without `mask: true`, or `text_mask: true` of a style | Asks for it. `mask: false` can't be told from no `mask`, so both are refused |
 | `block_cell` | `block` | Doesn't compile: `BlockCellOptions` has no `block` |
 | `call_of` | `layout` with `block` | No message. It is 0, which stands for no call |
 
@@ -207,7 +233,6 @@ These are left as they are:
 
 | Option | What happens |
 | --- | --- |
-| `mask` with `mask_color` or `mask_offset`, and `text_mask` with `mask_color` | Either of the others already asks for a mask, so `mask: true` adds nothing. `mask: false` beside them can't be told from no `mask`, and draws the mask |
 | `color: BY_LAYER` with `rgb` | Draws the true color. A helper that passes both on gives `BY_LAYER` for no color |
 | `rows` with `cells` | Both are drawn, `rows` first |
 | `to`, `to_all` and `shafts` of a leader | Each adds its arrows |
