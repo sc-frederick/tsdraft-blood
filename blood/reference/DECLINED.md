@@ -108,42 +108,71 @@ A PNG or a JPEG with a bad header, a missing chunk or impossible sizes. The draw
 
 - `pdf-pages` 3 10 12 15-18 20-79 85-87
 
-### object_read: a damaged DWG object (351)
+### object_read: a sound DWG object, read with less work left than it needs (322)
 
-Records cut short, counts past the end and handles that cannot be. The reader counts the object as malformed and reads the rest of the file. Shown by `reading-read-fuzz_tests.blood` and `reading-read-fields_tests.blood`.
+The old comparison gave the decoder an allowance of 0 to 53 units, to see where it stops. A real read has 48 units for each byte of the file. With the same allowance Blood's reader stops at the same place, in TypeScript's words. Shown by `reference-declined-reads_tests.blood`.
 
-- `object-read` 2-54 56-59 62-114 116-119 121 123-179 181 183-239 241 243-299 301 303-359 580 583 586 589 592
+- `object-read` 2-54 62-114 121 123-175 181 183-235 241 243-295 301 303-355
 
-### read_container: a damaged DWG (25)
+### object_read: a DWG object with an impossible count (24)
 
-The file's sections run past its end, overlap or don't decompress. The reader says which. Shown by `reading-read-dwg_tests.blood` and runs `import-dwg-legacy`.
+It says that a list has -1 items, or more than the record could hold. Blood's reader leaves the list out and gives TypeScript's message. Shown by `reference-declined-reads_tests.blood`.
+
+- `object-read` 56-59 116-119 176-179 236-239 296-299 356-359
+
+### object_read: a part of a DWG object map with handles that cannot be (5)
+
+The part alone has no reader. Seven whole files in the same set have such a map, and both read them with the same result. Shown by `reference-declined-reads_tests.blood`.
+
+- `object-read` 580 583 586 589 592
+
+### read_container: a damaged DWG (24)
+
+The file's sections run past its end, overlap or don't decompress. Both name the same sections and give the same words for the damage. Shown by `reference-declined-reads_tests.blood` and runs `import-dwg-legacy`.
 
 - `page` 144 154
-- `read-container` 21-37 39-44
+- `read-container` 21-37 39-41 43 44
 
-### import_dwg, import_dwg_geometry and import_dwg_with: a damaged DWG (22)
+### read_container: a DWG with one damaged section that no drawing needs (1)
 
-The reader says what is wrong and where. Shown by `reading-read-dwg_tests.blood` and runs `import-dwg-legacy`.
+The section `AcDb:RevHistory` does not decompress. Both read the drawing, with the same result. Shown by `reference-declined-reads_tests.blood`.
+
+- `read-container` 42
+
+### import_dwg, import_dwg_geometry and import_dwg_with: a damaged DWG (21)
+
+Every one of these files was read by both. The refusals, and what is read of a file that is only partly damaged, are the same word for word. Shown by `reference-declined-reads_tests.blood` and runs `import-dwg-legacy`.
 
 - `import-dwg-legacy` 72 152 232 312 392 457-460
-- `import-dxf-parity` 31
 - `object-read` 578 581 584 587 590 593 595
 - `page` 143 153
 - `read-model` 33
 - `read-objects` 112 445
 
-### import_dxf, import_dxf_geometry and import_dxf_with: a damaged DXF, or a binary one (23)
+### import_dwg_with: a sound DWG, sent as if it were text (1)
 
-The reader names the line. A binary DXF is refused with what to do about it, as in TypeScript. Shown by `reading-read_tests.blood` and runs `import-dxf-parity`.
+Only the packet was wrong. Both read the file, with the same result. Shown by `reference-declined-reads_tests.blood`.
+
+- `import-dxf-parity` 31
+
+### import_dxf, import_dxf_geometry and import_dxf_with: a damaged DXF, or a binary one (22)
+
+Every one of these files was read by both, and the refusals are the same word for word. A binary DXF is refused with what to do about it. Shown by `reference-declined-reads_tests.blood` and runs `import-dxf-parity`.
 
 - `dxf-read` 221 222 229 234 239 244 247 250 254 258 261 264 268 273
 - `import-dxf-parity` 255-257 260
-- `read-model` 28 34
+- `read-model` 34
 - `read-objects` 442-444
+
+### import_dxf: a sound DXF, with room for a reply of 3 bytes (1)
+
+Both read the file, with the same result. Shown by `reference-declined-reads_tests.blood`.
+
+- `read-model` 28
 
 ### decompress_stored: a page that does not decompress (2)
 
-The reader of the whole file gives the message. Shown by `reading-read-dwg_tests.blood`.
+The reader of the whole file gives TypeScript's message. Shown by `reference-declined-reads_tests.blood`.
 
 - `page` 146 155
 
@@ -155,7 +184,7 @@ The command says which, points to `--help` and exits with 64, as npm's does. Sho
 
 ### plot, vectors, path and svg_parse: an SVG that tsdraft did not draw (90)
 
-Pictures changed by hand: other elements, paths and attributes. The plot names the sheet and the element. TypeScript refuses the same ones. Shown by `library-pdf_tests.blood` and runs `plot`.
+Pictures changed by hand: other elements, paths and attributes. All 90 were put to `svgToPDF` of TypeScript 0.9.1. It makes a PDF of `path` 0 1 9 and `page` 64, and Blood makes the same one, byte for byte. It refuses the other 86. Blood refuses them too, 84 in the same words. For `path` 49 50, an arc with a radius of 1e30, TypeScript names the number that a page can't hold and Blood names the arc. Shown by `reference-declined-reads_tests.blood` and runs `plot`.
 
 - `page` 64 74 76 78 79 81 82 84 85 87 88 90 91 93 94 96 97 99 100 102 103 105 106 108 109 111 112 114 115
 - `path` 0 1 9 20 22 24-26 28-30 32-34 36-38 40-42 44-46 48-50 53 54 56-58 60-62 64
@@ -169,13 +198,13 @@ TypeScript throws for the same numbers. Shown by `mtext-tests.blood`.
 
 ### schedule: a change of a schedule that does not fit it (15)
 
-The message says which row and cell. Shown by `schedule_tests.blood` and runs `schedule-cli`.
+All 15 were put to TypeScript 0.9.1, and get the same words. They name the row and the cell. Shown by `reference-declined-reads_tests.blood` and runs `schedule-cli`.
 
 - `schedule` 12-17 24-32
 
 ### standard: a standard with a mistake (8)
 
-The message names the entry and what is wrong with it. Shown by `standard-define_tests.blood` and runs `standard`.
+All 8 were put to TypeScript 0.9.1. Six get the same words, with every mistake of the standard listed. For a resolved standard that was changed by hand (21) TypeScript says only that it was changed, and Blood names the entry and what is wrong with it. For broken JSON (22) Blood gives the place in its own words. Shown by `reference-declined-reads_tests.blood` and runs `standard`.
 
 - `standard-api` 15-18 21-24
 
