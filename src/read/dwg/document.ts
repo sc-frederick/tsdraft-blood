@@ -728,10 +728,12 @@ export function buildDocument(
       const listed = known?.references;
 
       if (listed && listed.length * RECORD_WORDS <= room()) {
-        budget?.take(listed.length * RECORD_WORDS, "references");
         first = listed[0]?.handle;
 
-        for (const { code, handle } of listed) refs.add(handle, code, HELD.handles);
+        for (const { code, handle } of listed) {
+          budget?.take(RECORD_WORDS, "references");
+          refs.add(handle, code, HELD.handles);
+        }
       } else {
         const end = (raw.dataStart + raw.size) * 8;
         const stream = new BitReader(objects, end - raw.handleStreamBits, end);

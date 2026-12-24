@@ -96,6 +96,20 @@ function bend(bytes, next) {
   return new Uint8Array(Buffer.from(pairs.map((p) => p.join("\n")).join("\n") + "\n", "latin1"));
 }
 
+/** A file of records a read leaves out, some without the handle that says where they belong. */
+function leftOut(next) {
+  const kinds = ["3DFACE", "TOLERANCE", "SHAPE", "XLINE", "ACAD_PROXY_ENTITY"];
+
+  const records = Array.from({ length: 3 + Math.floor(next() * 8) }, (_, i) => [
+    ...["0", kinds[Math.floor(next() * kinds.length)]],
+    ...(next() < 0.7 ? ["5", `A${i}`] : []),
+    ...["8", "0"],
+    ...(next() < 0.2 ? ["67", "1"] : []),
+  ]);
+
+  return dxf(...section("ENTITIES", ...records.flat()), "0", "EOF");
+}
+
 /** Options that mostly name what the file has. */
 function optionsFor(bytes, next) {
   const text = latin1(bytes);
@@ -420,6 +434,19 @@ const fixed = [
     { geometry: true },
     0,
   ],
+  // The same where only some have a handle.
+  [
+    dxf(
+      ...section(
+        "ENTITIES",
+        ..."0 3DFACE 5 A1 8 0 0 TOLERANCE 5 A2 8 0 0 SHAPE 5 A3 8 0 0 TOLERANCE 8 0".split(" "),
+      ),
+      "0",
+      "EOF",
+    ),
+    { geometry: true },
+    0,
+  ],
   [
     spentFrame,
     { geometry: true, olePictures: true, oleObjects: true, only: { layouts: ["A"] } },
@@ -515,7 +542,7 @@ if (given.again) {
 
     while (performance.now() < end) {
       const list = next() < 0.8 ? small : files;
-      let bytes = list[Math.floor(next() * list.length)];
+      let bytes = next() < 0.05 ? leftOut(next) : list[Math.floor(next() * list.length)];
 
       if (next() < 0.2) {
         for (let i = Math.floor(next() * 4); i > 0; i--) bytes = mutate(bytes, next);

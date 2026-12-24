@@ -53,9 +53,9 @@ A whole editor in Blood took 138 to 161 ms on Wasm for the same edit. The standa
 still has its own.
 
 ‡ With geometry, measured 2026-12-24. The small drawing is the site plan example. The two languages
-share this call too. TypeScript has the only reader in the library, and `dwgEditor` uses it. Blood
-unpacks the file, hashes it, decodes its records in batches and lists their references. The
-command's whole reader in Blood takes 4.1 ms on Wasm and 3.9 native for the small drawing, and 408
+share this call too. TypeScript's reader answers it and `dwgEditor`. Blood unpacks the file, hashes
+it, decodes its records in batches and lists their references. Blood also has a whole reader, which
+answers the standalone command and `readDWGJSON`. For `readDWG` it takes 4.1 ms on Wasm and 3.9 native for the small drawing, and 408
 and 323 for the permit set, but refuses most broken files. Without geometry it is quicker at every
 size: 114 ms against 128 on Wasm for the permit set, and 87 against 115 native.
 

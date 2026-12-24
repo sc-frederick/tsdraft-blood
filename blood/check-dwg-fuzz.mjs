@@ -11,6 +11,7 @@ import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import sitePlan from "../examples/site-plan.ts";
+import { isObjectOrArray } from "../src/guards.ts";
 import { createDrawing, readDWG, ReadError, toDWG } from "../src/index.ts";
 import { crc16 } from "../src/read/dwg/checksum.ts";
 import { readContainer } from "../src/read/dwg/container.ts";
@@ -159,10 +160,21 @@ function attempt(read) {
   }
 }
 
+/** True where a dictionary's keys, which come from the file, are in another order. */
+function reordered(a, b, seen = new Set()) {
+  if (!isObjectOrArray(a) || seen.has(a)) return false;
+  seen.add(a);
+  const keys = Object.keys(a);
+
+  if (!Object.getPrototypeOf(a) && keys.join("\0") !== Object.keys(b).join("\0")) return true;
+
+  return keys.some((key) => reordered(a[key], b[key], seen));
+}
+
 /** What differs between the two reads, or nothing. */
-async function compare({ engine, whole }, bytes, options) {
-  const want = attempt(() => readDWGBytes(bytes, options));
-  const got = attempt(() => whole(bytes, options));
+async function compare({ engine, whole }, bytes, options, limits = DWG_READ_LIMITS) {
+  const want = attempt(() => readDWGBytes(bytes, options, limits));
+  const got = attempt(() => whole(bytes, options, limits));
   let difference;
 
   if (want.error !== got.error)
@@ -178,7 +190,11 @@ async function compare({ engine, whole }, bytes, options) {
 
       if (key) difference = `${part}.${key}`;
     }
+
+    if (!difference && reordered(want.value.read, got.value.read)) difference = "the order of keys";
   }
+
+  if (limits !== DWG_READ_LIMITS) return { want, difference };
 
   const answer = await engine.readDWG(bytes, options).then(
     (value) => ({ value }),
@@ -199,8 +215,8 @@ const engineOf = (call) => {
 
   return {
     engine: createEngine(call),
-    whole: (bytes, options) =>
-      readDWGBytes(bytes, options, DWG_READ_LIMITS, undefined, reader, container),
+    whole: (bytes, options, limits) =>
+      readDWGBytes(bytes, options, limits, undefined, reader, container),
   };
 };
 
@@ -270,6 +286,12 @@ if (given.again) {
 
         if (difference) keep(difference, file, { geometry });
       }
+
+      // Past the references a read lists, each record is charged only for those it reads.
+      const few = { ...DWG_READ_LIMITS, references: 100 };
+      const { difference } = await compare(engine, file, { geometry: true }, few);
+
+      if (difference) keep(`${difference} past 100 references`, file, { geometry: true });
     }
 
     while (performance.now() < end) {
