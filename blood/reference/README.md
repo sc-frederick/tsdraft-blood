@@ -191,7 +191,7 @@ The shape sweep, 13,181 drawings with five lint answers each:
 | The warning that a viewport shows none of the drawing, in a drawing with an error, where only one gives it | 1,848 answers |
 | Lines on how small or large an item plots, for an item an error names. The tests count them | 31 lines |
 | Whether `toSVG` draws a drawing that lint refuses. The tests count them: only TypeScript draws 129, only Blood draws 824 where TypeScript threw a `TypeError` or `RangeError`, and 4,667 where each refuses in its own words | 5,620 pictures |
-| Drawings that lint refuses and TypeScript draws, whose pictures differ. [SWEEP-PICTURES.md](SWEEP-PICTURES.md) lists each with its reason | 278 drawings |
+| Drawings that lint refuses and TypeScript draws, whose pictures differ. [SWEEP-PICTURES.md](SWEEP-PICTURES.md) lists each with its reason | 273 drawings |
 
 Drawings that lint refuses were also drawn by both commands and compared, in
 [DECLINED.md](DECLINED.md#drawings-that-lint-refuses).

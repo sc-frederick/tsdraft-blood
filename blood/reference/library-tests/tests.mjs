@@ -175,6 +175,18 @@ again with its own limits, and Blood is compared with that answer in \`data/libr
 
 ${[...limited].map(([test, calls]) => `- \`${test}\` ${calls.length === 1 ? "call" : "calls"} ${calls.join(", ")}`).join("\n")}
 
+## Slower than npm
+
+These calls take Blood longer than the test's limit, because npm stops at a limit on its work and Blood
+works on. Each has a time of its own in \`SPEED_ALLOWED\` in [library-speed.blood](../library-speed.blood).
+
+- \`bounded/19\` call 14: 400 dimensions share a prefix of 100,000 letters. npm stops its box after two of them. Blood lays out all 400.
+- \`large/bounded-32\` call 5, 9: The box of 1,000 paragraphs of 36,000 characters, each of another width. npm stops at paragraph 112. Blood lays out all of them.
+- \`large/bounded-32\` call 6, 10: The pictures of the same paragraphs. npm refuses them at paragraph 56, and Blood once the picture has 500,000,000 characters.
+
+\`large/bounded-26\` call 6 and 7 have a time of their own too, but aren't slower than npm. The test had npm
+stop at 5,000,000 characters. Blood goes on to 500,000,000, and npm takes longer than Blood to get there.
+
 ## Recorded again
 
 \`limits/\` has the calls above, asked again with npm's own limits. No limit is let pass there: each call that
