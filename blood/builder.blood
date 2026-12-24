@@ -16,14 +16,15 @@ pub struct DrawingOptions {
 @derive(Copy)
 pub enum UnderlayFrame { On, Off, Screen }
 
-pub struct LayerOptions {
-    pub color: Option<u8> = .None
-    pub linetype: Option<str> = .None
-    pub lineweight: Option<Lineweight> = .None
-    pub off: Option<bool> = .None
-    pub frozen: Option<bool> = .None
-    pub locked: Option<bool> = .None
-    pub plot: Option<bool> = .None
+// What a layer has, and in a call what the call says of it.
+priv struct LayerState {
+    priv color: Option<u8> = .None
+    priv linetype: Option<str> = .None
+    priv lineweight: Option<Lineweight> = .None
+    priv off: Option<bool> = .None
+    priv frozen: Option<bool> = .None
+    priv locked: Option<bool> = .None
+    priv plot: Option<bool> = .None
 }
 
 priv struct AuthorSpace {
@@ -41,6 +42,8 @@ priv struct AuthorSpace {
     priv ids: Map<str, str> = Map.new()
     priv claimed: Vec<str> = []
     priv handles: Vec<u64> = []
+    // Whether a text takes its size from a role, so an insert needs a view.
+    priv roles: bool = false
 }
 
 pub struct DrawingBuilder {
@@ -55,7 +58,7 @@ pub struct DrawingBuilder {
     priv current: str = "0"
     priv names: Map<str, str> = Map.new()
     priv records: Map<str, str> = Map.new()
-    priv layers: Map<str, LayerOptions> = Map.new()
+    priv layers: Map<str, LayerState> = Map.new()
     priv ids: Set<str> = Set.new()
     priv handles: Map<u64, str> = Map.new()
     priv tags: Map<str, Map<str, bool>> = Map.new()
@@ -63,11 +66,16 @@ pub struct DrawingBuilder {
     priv space: AuthorSpace = AuthorSpace {}
     // Room for the record being written. Its owner keeps a copy that fits.
     priv draft: str = ""
+    priv views: Vec<AuthorView> = []
+    // The first refusal. Every later call finds it and draws nothing.
+    priv problem: Option<DrawingError> = .None
+    // The line that made the call being drawn.
+    priv site: u64 = 0
 }
 
 pub fn xy(x: f64, y: f64) -> Point { Point { x, y } }
 
-pub fn DrawingBuilder.new(options: DrawingOptions = DrawingOptions {}) -> DrawingBuilder fails { DrawingError } {
+priv fn blank_drawing(options: DrawingOptions = DrawingOptions {}) -> DrawingBuilder fails { DrawingError } {
     author_choice("units", options.units, ["in", "ft", "mm", "cm", "m"])?
     author_choice("dxf", options.dxf, ["R2018", "R12"])?
     let d = DrawingBuilder {
@@ -92,8 +100,8 @@ pub fn DrawingBuilder.new(options: DrawingOptions = DrawingOptions {}) -> Drawin
         author_modern(d, "underlayFrame")?
         d.underlay_frame = match frame { .On => "true", .Off => "false", .Screen => "\"screen\"" }
     }
-    d.layer("0")?
-    for line in options.linetypes { d.linetype(line.clone())? }
+    let _ = put_layer(mut d, "0")?
+    for line in options.linetypes { put_linetype(mut d, line.clone())? }
     move d
 }
 
@@ -239,16 +247,16 @@ priv fn author_keep_line(mut d: DrawingBuilder, line: Option<str>) fails { Drawi
     if line is .Some(name) {
         let key = author_key(name)
         if !d.names.contains("linetypes/$key") {
-            if author_library(key) is .Some(item) { d.linetype(item.clone())? }
+            if author_library(key) is .Some(item) { put_linetype(mut d, item.clone())? }
         }
     }
 }
 
 /// Define or update a layer, retaining any settings left unspecified.
-pub fn DrawingBuilder.layer(mut d: DrawingBuilder, name: str, options: LayerOptions = LayerOptions {}) fails { DrawingError } {
+priv fn put_layer(mut d: DrawingBuilder, name: str, options: LayerState = LayerState {}) -> str fails { DrawingError } {
     let first = author_definition(d, "layers", name, true)?
     let key = author_key(first)
-    let layer = d.layers.lookup(key) ?? LayerOptions {}
+    let layer = d.layers.lookup(key) ?? LayerState {}
     if options.color is .Some(c) { layer.color = .Some(c) }
     if options.off is .Some(flag) { layer.off = .Some(flag) }
     if options.frozen is .Some(flag) { layer.frozen = .Some(flag) }
@@ -283,18 +291,12 @@ pub fn DrawingBuilder.layer(mut d: DrawingBuilder, name: str, options: LayerOpti
     author_keep_line(mut d, options.linetype)?
     d.layers.insert(move key, move layer)
     author_store_record(mut d, "layers", first, move out)
+    move first
 }
 
 /// Select a defined layer for subsequent entities, attributes and viewports.
-pub fn DrawingBuilder.use_layer(mut d: DrawingBuilder, name: str) fails { DrawingError } {
+priv fn put_use_layer(mut d: DrawingBuilder, name: str) fails { DrawingError } {
     d.current = author_reference(d, "layers", name)?
-}
-
-pub fn DrawingBuilder.on_layer(mut d: DrawingBuilder, name: str, draw: (mut DrawingBuilder) -> () fails E) fails { DrawingError, E } {
-    let previous = d.current.clone()
-    d.use_layer(name)?
-    defer { d.current = move previous }
-    draw(mut d)?
 }
 
 priv fn author_place(mut d: DrawingBuilder, id: Option<str>, move record: str, viewport: bool,
@@ -351,23 +353,7 @@ priv fn author_discard_space(mut d: DrawingBuilder) {
     d.space = AuthorSpace {}
 }
 
-pub fn DrawingBuilder.block(mut d: DrawingBuilder, name: str, base: Point,
-    draw: (mut DrawingBuilder) -> () fails E) fails { DrawingError, E } {
-    d.begin_block(name, base)?
-    errdefer { author_discard_space(mut d) }
-    draw(mut d)?
-    d.end_block()?
-}
-
-pub fn DrawingBuilder.layout(mut d: DrawingBuilder, name: str, paper: str, plot_style: Option<str>,
-    draw: (mut DrawingBuilder) -> () fails E) fails { DrawingError, E } {
-    d.begin_layout(name, paper, plot_style)?
-    errdefer { author_discard_space(mut d) }
-    draw(mut d)?
-    d.end_layout()?
-}
-
-pub fn DrawingBuilder.begin_block(mut d: DrawingBuilder, name: str, base: Point = Point { x: 0.0, y: 0.0 }) fails { DrawingError } {
+priv fn put_begin_block(mut d: DrawingBuilder, name: str, base: Point = Point { x: 0.0, y: 0.0 }) fails { DrawingError } {
     author_modern(d, "Blocks")?
     if !d.space.name.is_empty() { fail drawing_error("Close the current block or layout first") }
     let first = author_definition(d, "blocks", name, false)?
@@ -377,7 +363,7 @@ pub fn DrawingBuilder.begin_block(mut d: DrawingBuilder, name: str, base: Point 
     d.current = "0"
 }
 
-pub fn DrawingBuilder.end_block(mut d: DrawingBuilder) fails { DrawingError } {
+priv fn put_end_block(mut d: DrawingBuilder) fails { DrawingError } {
     if d.space.name.is_empty() || !d.space.paper.is_empty() { fail drawing_error("No open block") }
     let out = "{"
     if !d.space.attributes.is_empty() { author_items_field(mut out, "attributes", d.space.attributes) }
@@ -451,7 +437,7 @@ priv fn author_attributes(d: DrawingBuilder, block: str, values: Map<str, str>, 
     move out
 }
 
-pub fn DrawingBuilder.begin_layout(mut d: DrawingBuilder, name: str, paper: str, plot_style: Option<str> = .None) fails { DrawingError } {
+priv fn put_begin_layout(mut d: DrawingBuilder, name: str, paper: str, plot_style: Option<str> = .None) fails { DrawingError } {
     author_modern(d, "Layouts")?
     if !d.space.name.is_empty() { fail drawing_error("Close the current block or layout first") }
     let k = author_layout_name(name)?
@@ -464,12 +450,12 @@ pub fn DrawingBuilder.begin_layout(mut d: DrawingBuilder, name: str, paper: str,
     d.current = "0"
 }
 
-pub fn DrawingBuilder.sheet_size(d: DrawingBuilder) -> Point fails { DrawingError } {
+priv fn put_sheet_size(d: DrawingBuilder) -> Point fails { DrawingError } {
     author_require_sheet(d)?
     author_paper(d.space.paper)?
 }
 
-pub fn DrawingBuilder.end_layout(mut d: DrawingBuilder) fails { DrawingError } {
+priv fn put_end_layout(mut d: DrawingBuilder) fails { DrawingError } {
     author_require_sheet(d)?
     author_finish_sheet(mut d)?
     let out = "{"
@@ -519,6 +505,7 @@ priv fn author_table_into(mut out: str, d: DrawingBuilder, group: str) {
 
 /// Version-zero Drawing JSON, ready for decode_model or tsdraft.fromJSON.
 pub fn DrawingBuilder.build(d: DrawingBuilder) -> str fails { DrawingError } {
+    if d.problem is .Some(first) { fail DrawingError { message: first.message.clone(), rule: first.rule.clone(), site: first.site } }
     if !d.space.name.is_empty() { fail drawing_error("Close block or layout ${d.space.name} before build") }
     // Enough for every record and its comma, and the short fields around them.
     let room: u64 = 1024 + d.point_style.len() + d.model.len()

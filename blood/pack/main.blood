@@ -1,0 +1,145 @@
+// Put a built command, its library and its guides in an archive to unpack anywhere.
+// From blood/:
+//   blood build tsdraft.main --release -o dist/tsdraft
+//   blood run tsdraft.pack.main -- dist/tsdraft linux-x64
+// With "stage" in place of the two names, only copy the guides and the preview
+// page beside a build in dist/.
+namespace tsdraft.pack
+
+struct Item {
+    name: str
+    data: Vec<u8>
+    program: bool = false
+}
+
+priv fn number(value: u64, digits: u64) -> str {
+    let out = ""
+    let rest = value
+    for _ in 0..digits { out = "${rest%8}$out"; rest /= 8 }
+    move out
+}
+
+// One ustar header. The time matters: the command tells one library from
+// another by the sizes and times of its files.
+priv fn header(item: Item, time: u64) -> Vec<u8> fails { tsdraft.DrawingError } {
+    let block = [0u8;512]
+    let name = item.name.clone()
+    let prefix = ""
+    if name.len() > 100 {
+        let cut = name.find_from("/",name.len()-101) ?? fail tsdraft.drawing_error("${item.name} is too long for an archive")
+        prefix = name[0..cut].clone()
+        name = name[cut+1..name.len()].clone()
+        if prefix.len() > 155 { fail tsdraft.drawing_error("${item.name} is too long for an archive") }
+    }
+    let mode = if item.program { "0000755" } else { "0000644" }
+    let fields: [(u64,str)] = [
+        (0,name),(100,mode.clone()),(108,"0000000"),(116,"0000000"),(124,number(item.data.len(),11)),
+        (136,number(time,11)),(148,"        "),(156,"0"),(257,"ustar"),(263,"00"),(345,prefix)
+    ]
+    for (at,text) in fields { for i in 0..text.len() { block[at+i] = text.byte(i) } }
+    let sum = 0u64
+    for b in block { sum += b.to_u64() }
+    let check = number(sum,6)
+    for i in 0..6 { block[148+i] = check.byte(i) }
+    block[154] = 0
+    let out: Vec<u8> = Vec.with_capacity(512)
+    for b in block { out.push(b) }
+    move out
+}
+
+pub fn archive(items: [Item], time: u64) -> Vec<u8> fails { tsdraft.DrawingError } {
+    let tar = std.bytes.Bytes.new()
+    for item in items {
+        tar.push_bytes(header(item,time)?)
+        tar.push_bytes(item.data)
+        while tar.len()%512 != 0 { tar.push_byte(0) }
+    }
+    for _ in 0..1024 { tar.push_byte(0) }
+    std.compress.gzip.compress(tar)
+}
+
+priv fn read(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Fs.read(path) catch { e => { std.sys.Stdio.eprintln("Cannot read $path"); fail e } }
+}
+
+priv fn guides(mut items: Vec<Item>, folder: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for (name,from) in tsdraft.command_home_files() { items.push(Item { name:"$folder$name", data:read(from)? }) }
+}
+
+priv fn library(mut items: Vec<Item>, root: str) needs { std.sys.Fs, std.sys.Stdio } fails { tsdraft.DrawingError, std.sys.IoError } {
+    let names: Vec<str> = []
+    for item in std.sys.Fs.list(".")? { if tsdraft.library_file(item.name) { names.push(item.name.clone()) } }
+    names.sort()
+    for name in names { items.push(Item { name:"$root$name", data:read(name)? }) }
+    for (name,from) in tsdraft.library_packages(".")? { packages(mut items,from,"${root}packages/$name")? }
+}
+
+priv fn packages(mut items: Vec<Item>, from: str, to: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let names: Vec<(str,bool)> = []
+    for item in std.sys.Fs.list(from)? { names.push((item.name.clone(),item.kind == .Dir)) }
+    names.sort_by(|a: (str,bool), b: (str,bool)| -> Ordering { a.0.cmp(b.0) })
+    for (name,folder) in names {
+        if folder && name != "fixtures" { packages(mut items,"$from/$name","$to/$name")? }
+        else if !folder && tsdraft.library_file(name) { items.push(Item { name:"$to/$name", data:read("$from/$name")? }) }
+    }
+}
+
+priv fn save(items: [Item], under: str) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    for item in items {
+        let path = "$under/${item.name}"
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        std.sys.Fs.write(path,item.data)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try {
+            let items: Vec<Item> = []
+            if args.len() == 1 && args[0] == "stage" {
+                guides(mut items,"")?
+                save(items,"dist")?
+                return 0
+            }
+            if args.len() != 2 || args[1].contains("/") {
+                std.sys.Stdio.eprintln("Expected a built command and a platform, such as dist/tsdraft linux-x64, or stage")
+                return 2
+            }
+            let name = "tsdraft-${tsdraft.TSDRAFT_VERSION}-${args[1]}"
+            items.push(Item { name:"$name/bin/tsdraft", data:read(args[0])?, program:true })
+            items.push(Item { name:"$name/LICENSE", data:read("../LICENSE")? })
+            items.push(Item { name:"$name/THIRD-PARTY-NOTICES.txt", data:read("THIRD-PARTY-NOTICES.txt")? })
+            guides(mut items,"$name/lib/tsdraft/")?
+            library(mut items,"$name/lib/tsdraft/library/")?
+            std.sys.Fs.make_dir_all("dist")?
+            let data = archive(items,(std.sys.Clock.wall().ns/1000000000).to_u64())?
+            std.sys.Fs.write("dist/$name.tar.gz",data)?
+            let digest = std.crypto.sha256(data)
+            std.sys.write_text("dist/$name.tar.gz.sha256","${std.enc.hex_str_in(digest,.Lower)}  $name.tar.gz\n")?
+            std.sys.Stdio.write_out("dist/$name.tar.gz  ${items.len()} files, ${data.len()} bytes\n")?
+            0
+        } catch {
+            tsdraft.DrawingError { message } => { std.sys.Stdio.eprintln(message); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: ${kind.message()}"); 1 }
+            std.NotFound { .. } => { std.sys.Stdio.eprintln("Cannot place a file"); 1 }
+        }
+    }
+}
+
+test "an archive is a gzipped ustar file with a checksum" {
+    let long = "a/".replace("a","long-folder-name-of-thirty-chars")
+    let items = [
+        Item { name:"t/bin/tsdraft", data:[1u8,2,3], program:true },
+        Item { name:"$long$long${long}and-a-file.blood", data:[] }
+    ]
+    let raw = std.compress.gzip.decompress(archive(items,8)?,1000000)?
+    assert raw.len() == 2560
+    assert std.bytes.eq(raw[0..13],b"t/bin/tsdraft") && std.bytes.eq(raw[100..107],b"0000755")
+    assert std.bytes.eq(raw[124..135],b"00000000003") && std.bytes.eq(raw[257..262],b"ustar") && raw[513] == 2
+    assert std.bytes.eq(raw[136..147],b"00000000010")
+    let sum = 0u64
+    for i in 0..512 { sum += if i >= 148 && i < 156 { 32 } else { raw[i].to_u64() } }
+    assert std.bytes.eq(raw[148..154],number(sum,6))
+    assert std.bytes.eq(raw[1024+345..1024+345+20],b"long-folder-name-of-") && raw[1024] == 'l'
+}
