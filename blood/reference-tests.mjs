@@ -1,5 +1,6 @@
 // Preload for the upstream library tests only. Redirect their public API
 // import, leaving all reference source and internal imports untouched.
+import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import * as reference from "../src/index.ts";
@@ -7,17 +8,33 @@ import { registerAuditEditors } from "./edit-audit.mjs";
 import { svgEngine } from "./svg-engine.mjs";
 import { wasmEngine } from "./wasm.mjs";
 
+// Asks both for each call and wants the same bytes. Comparing with TypeScript would not do on Arm,
+// where Node's Math.sin and others round some last digits another way. Blood gives those of x64.
+const paired = (first, second) =>
+  svgEngine((...request) => {
+    const [answer, other] = [first(...request), second(...request)];
+    const same = answer && other ? Buffer.compare(answer, other) === 0 : answer === other;
+    assert.ok(same, request[0] + " differs");
+
+    return answer;
+  });
+
 async function selected(backend) {
   if (backend === "native") return (await import("./native.mjs")).nativeEngine(svgEngine);
+  const wasm = readFileSync(new URL("./dist/tsdraft.wasm", import.meta.url));
 
   if (backend === "addon") {
     const { addonEngine } = await import("./addon.mjs");
     const { addonName } = await import("./build-addon.mjs");
+    const second = await wasmEngine(wasm, (call) => call);
 
-    return addonEngine("./dist/" + addonName, svgEngine);
+    return paired(
+      addonEngine("./dist/" + addonName, (call) => call),
+      second,
+    );
   }
 
-  return wasmEngine(readFileSync(new URL("./dist/tsdraft.wasm", import.meta.url)), svgEngine);
+  return wasmEngine(wasm, svgEngine);
 }
 
 const built = await selected(process.env.TSDRAFT_BACKEND);

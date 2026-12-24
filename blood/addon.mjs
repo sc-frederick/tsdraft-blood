@@ -30,10 +30,38 @@ export function addonEngine(path, make = createEngine) {
   return make(call);
 }
 
-// Portable installs never enter this path. A tarball with a Linux addon
-// also contains Wasm for other platforms, libc versions and Node policies.
+// Deno refuses to read the environment without --allow-env.
+function wanted() {
+  try {
+    return process.env.TSDRAFT_BACKEND;
+  } catch {
+    return undefined;
+  }
+}
+
+// Why a package's addon may not load here: it isn't installed, an old or other C library,
+// --no-addons, or Node's permission model. Never hide a missing ABI operation.
+const unavailable = [
+  "MODULE_NOT_FOUND",
+  "ERR_DLOPEN_FAILED",
+  "ERR_DLOPEN_DISABLED",
+  "ERR_ACCESS_DENIED",
+];
+
+function attempt(run) {
+  try {
+    return run();
+  } catch (error) {
+    // Deno's error for a missing permission has no code.
+    const known = unavailable.includes(error?.code) || error?.name === "NotCapable";
+
+    if (wanted() === "native" || !known) throw error;
+  }
+}
+
+// The addon in the native archive, which also holds Wasm for other platforms.
 export function preferredAddon(file, make = createEngine) {
-  const backend = process.env.TSDRAFT_BACKEND;
+  const backend = wanted();
 
   if (backend === "wasm") return;
 
@@ -43,13 +71,19 @@ export function preferredAddon(file, make = createEngine) {
     return;
   }
 
-  try {
-    return addonEngine("./" + file, make);
-  } catch (error) {
-    // Old libc, --no-addons, and Node's permission model can prevent
-    // loading a compatible package. Never hide a missing ABI operation.
-    const unavailable = ["ERR_DLOPEN_FAILED", "ERR_DLOPEN_DISABLED", "ERR_ACCESS_DENIED"];
+  return attempt(() => addonEngine("./" + file, make));
+}
 
-    if (backend === "native" || !unavailable.includes(error?.code)) throw error;
-  }
+// The addon in this platform's own package, which npm installs beside this one where there is one.
+// Only the same version has the same operations, so any other is left alone.
+export function platformAddon(version, make = createEngine) {
+  const backend = wanted();
+
+  if (backend === "wasm") return;
+  const name = `@tsdraft/${process.platform}-${process.arch}`;
+  const manifest = attempt(() => createRequire(import.meta.url)(name + "/package.json"));
+
+  if (manifest?.version === version) return attempt(() => addonEngine(name, make));
+
+  if (backend === "native") throw new Error(`Expected ${name} ${version}`);
 }

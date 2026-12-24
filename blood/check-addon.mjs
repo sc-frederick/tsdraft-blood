@@ -1,6 +1,7 @@
 // Call the compiled Node-API binary through separate Node environments.
 // The public package and CLI are exercised by check-package.mjs --native.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { createRequire } from "node:module";
 import { isMainThread, Worker, workerData } from "node:worker_threads";
@@ -68,6 +69,22 @@ assert.match(dxf, /AC1032/);
 assert.deepEqual(engine.lint(drawing), []);
 
 if (isMainThread) {
+  // Node closes an addon with the last thread that uses it, here before that thread has ended.
+  const alone = `const { Worker } = require("node:worker_threads");
+    const work = \`const compress = require(${JSON.stringify(path)}).tsdraft_compress_page;
+      if (!compress(new Uint8Array(4096), new Uint8Array(8192))) throw new Error("no page");\`;
+    const next = (left) => left && new Worker(work, { eval: true }).once("exit", (code) => {
+      if (code) throw new Error("worker " + code);
+      next(left - 1);
+    });
+    next(3);`;
+
+  const { status, signal, stderr } = spawnSync(process.execPath, ["-e", alone], {
+    encoding: "utf8",
+  });
+
+  assert.equal(status, 0, `Node ended with ${signal ?? status} after its workers did: ${stderr}`);
+
   const workers = [2, 3, 5, 7].map(
     (seed) => new Worker(new URL(import.meta.url), { workerData: seed }),
   );
