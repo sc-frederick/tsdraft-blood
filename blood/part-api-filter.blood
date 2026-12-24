@@ -1,0 +1,116 @@
+namespace tsdraft
+
+priv fn part_number(x: f64) -> str fails { DrawingError } {
+    if !x.is_finite() { fail drawing_error("Nonfinite read coordinate") }
+    if x == 0.0 && x.to_bits() != 0 { return "-0" }
+    model_number(x)
+}
+
+priv fn part_pair(p: GeoPoint) -> str fails { DrawingError } {
+    let x = part_number(p.x)?
+    let y = part_number(p.y)?
+    "[$x,$y]"
+}
+
+priv fn part_corners(v: std.json.DocNode) -> Vec<GeoPoint> fails { DrawingError } {
+    let points: Vec<GeoPoint> = []
+    let ratio = cad_num(v,"ratio")
+    if ratio <= 0.0 { return points }
+    let center = cad_point(v,"viewCenter")
+    let width = cad_num(v,"width")/ratio/2.0
+    let height = cad_num(v,"viewHeight")/2.0
+    let twist = cad_num(v,"twist")
+    let turn = twist*std.f64.PI/180.0
+    let c = if twist == 0.0 { 1.0 } else { js_cos(turn) }
+    let s = if twist == 0.0 { 0.0 } else { js_sin(turn) }
+    for x in [-width,width,width,-width] {
+        let y = if points.len() < 2 { -height } else { height }
+        let p = GeoPoint { x:center.x+x*c+y*s,y:center.y-x*s+y*c }
+        if !p.x.is_finite() || !p.y.is_finite() { fail drawing_error("Unsupported viewport") }
+        points.push(p)
+    }
+    points
+}
+
+priv fn part_window(v: std.json.DocNode) -> str fails { DrawingError } {
+    let points = part_corners(v)?
+    if points.is_empty() { return "null" }
+    let out: Vec<str> = []
+    for p in points { out.push(part_pair(p)?) }
+    dx_array(out)
+}
+
+priv fn part_box(b: ReadBox) -> str fails { DrawingError } {
+    let a = part_number(b.x0)?
+    let c = part_number(b.y0)?
+    let d = part_number(b.x1)?
+    let e = part_number(b.y1)?
+    "[$a,$c,$d,$e]"
+}
+
+priv fn part_widen(b: ReadBox) -> str fails { DrawingError } {
+    let by_size = (1.0/50.0)*(b.x1-b.x0).max(b.y1-b.y0)
+    let by_value = 1e-9*b.x0.abs().max(b.x1.abs()).max(b.y0.abs()).max(b.y1.abs()).max(1.0)
+    let pad = by_size.max(by_value)
+    part_box(ReadBox { x0:b.x0-pad,y0:b.y0-pad,x1:b.x1+pad,y1:b.y1+pad })?
+}
+
+// A box grown from padded points can lose the sign of a zero coordinate.
+// Public areas keep the signs from Math.min and Math.max, even for ties.
+priv fn part_low(x: f64,y: f64) -> f64 {
+    if x == 0.0 && y == 0.0 && x.to_bits() != 0 { return x }
+    if x < y { x } else { y }
+}
+
+priv fn part_filter(value: std.json.DocNode) -> str fails { DrawingError } {
+    let part = read_options(cad_field(value,"options"))?
+    if !part.active { fail drawing_error("Expected read selection") }
+    let layouts = cad_field(value,"layouts")
+    let by_name: Map<str,std.json.DocElems> = Map.new()
+    let scan = layouts.elems()
+    loop {
+        let cursor = scan
+        let sheet = scan.next(layouts) ?? break
+        let key = author_record_key("layouts",cad_str(sheet,"name"))
+        if !by_name.contains(key) { by_name.insert(key,cursor) }
+    }
+    let windows: Vec<str> = []
+    let keys: Vec<str> = []
+    for name in part.requested {
+        let key = author_record_key("layouts",name)
+        let cursor = by_name.get_cloned(key) ?? fail drawing_error("Unknown layout")
+        let sheet = cursor.next(layouts) ?? fail drawing_error("Missing layout")
+        keys.push(std.json.encode(key))
+        part.spelled.push(rp_raw(sheet,"name"))
+        let views = cad_field(sheet,"viewports")
+        let it = views.elems()
+        while it.next(views) is .Some(v) {
+            if cad_bool(v,"turnedView") { part.everything = true }
+            let points = part_corners(v)?
+            if points.is_empty() { continue }
+            if windows.len()+part.areas.len() >= 1024 { fail drawing_error("Too many windows") }
+            let box = ReadBox {}
+            for p in points { box.point(p) }
+            windows.push(part_widen(box)?)
+        }
+    }
+    let areas = cad_field(cad_field(cad_field(value,"options"),"only"),"areas")
+    let items = areas.elems()
+    for i in 0..part.areas.len() {
+        let area = items.next(areas) ?? fail drawing_error("Missing area")
+        let a = read_corner(area,0)?
+        let b = read_corner(area,1)?
+        let lo = GeoPoint { x:part_low(a.x,b.x),y:part_low(a.y,b.y) }
+        let hi = GeoPoint { x:-part_low(-a.x,-b.x),y:-part_low(-a.y,-b.y) }
+        let low = part_pair(lo)?
+        let high = part_pair(hi)?
+        part.areas[i] = "[$low,$high]"
+        windows.push(part_widen(ReadBox { x0:lo.x,y0:lo.y,x1:hi.x,y1:hi.y })?)
+    }
+    let out = DxJson {}
+    part.describe(mut out)
+    out.array("keys",keys)
+    out.array("windows",windows)
+    out.put("everything",if part.everything { "true" } else { "false" })
+    out.json()
+}
