@@ -116,12 +116,29 @@ export async function checkReview(call) {
   assert.equal(guarded.checkEdit(indexed), indexed);
   check("lint edit", "output", () => engine.lintEdit(edit, read), ts.lintEdit(edit, read));
   const missing = { ...edit, statements: [{ kind: "erase", handles: ["FFFF"] }] };
-  check(
-    "missing handle",
-    "output",
-    () => engine.lintEditJSON(JSON.stringify(missing), JSON.stringify(read)),
-    ts.lintEdit(missing, read),
-  );
+  const savedLint = (e, r) => engine.lintEditJSON(JSON.stringify(e), JSON.stringify(r));
+  assert.deepEqual(savedLint(missing, read), ts.lintEdit(missing, read), "missing handle");
+  assert.throws(() => engine.lintEditJSON(edit, "{}"), TypeError);
+  assert.throws(() => engine.lintEditJSON("{}", read), TypeError);
+  assert.throws(() => engine.lintEditJSON("{", JSON.stringify(read)), SyntaxError);
+  assert.throws(() => engine.lintEditJSON(JSON.stringify(edit), "{"), SyntaxError);
+  const saved = await ts.readDWG(ts.toDWG(drawing), { geometry: true });
+
+  // A DWG can't hold these, so each addition is an error and not only a warning.
+  for (const [value, align] of [
+    ["ДX", "center"],
+    ["%%X", "right"],
+  ]) {
+    const added = ts
+      .editDrawing({ file: "notes.dwg", name: "revision", sha256: saved.sha256 }, (e) =>
+        e.model((m) => m.text([1, 1], value, { height: 0.2, align })),
+      )
+      .build(saved);
+
+    const report = savedLint(added, saved);
+    assert.deepEqual(report, ts.lintEdit(added, saved), "DWG addition " + value);
+    assert.ok(report.some((d) => d.rule === "edit-addition" && d.severity === "error"));
+  }
 
   const notes = [
     { id: "A", kind: "label", text: "STAIR", near: [5, 5], textHeight: 0.1, within: 0.25 },

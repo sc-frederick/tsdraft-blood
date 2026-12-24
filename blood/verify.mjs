@@ -157,6 +157,7 @@ const checks = [
   { run: "check-raster.mjs" },
   { run: "check-compression.mjs" },
   { run: "check-engine.mjs" },
+  { run: "--experimental-ffi check-json.mjs" },
   { run: "--experimental-ffi check-held.mjs" },
 ];
 

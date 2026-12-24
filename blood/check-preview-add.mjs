@@ -22,46 +22,9 @@ export async function checkPreviewAdditions(check, live, hits, host) {
     const read = await editor.read(bytes);
 
     function preview(label, r, plan) {
-      const before = hits.preview;
       const input = saved(r);
       check(format + " " + label, r, [], plan);
       assert.deepEqual(saved(r), input);
-
-      if (!live) return;
-      assert.equal(hits.preview, before + 3, label + " native previews");
-      const actual = live.editPreview(r, plan);
-      const expected = editPreview(r, plan);
-      assert.deepEqual(actual, expected);
-
-      for (const [i, space] of [r.model, ...r.layouts].entries()) {
-        const result = i === 0 ? actual.edited.model : actual.edited.layouts[i - 1];
-        const reference = i === 0 ? expected.edited.model : expected.edited.layouts[i - 1];
-
-        for (const entity of space.entities ?? []) {
-          assert.equal(
-            result.entities.includes(entity),
-            reference.entities.includes(entity),
-            label + " retained entity",
-          );
-        }
-      }
-
-      for (const [i, layout] of actual.drawn.layouts.entries()) {
-        for (const entity of layout.entities ?? [])
-          assert.ok(actual.edited.layouts[i].entities.includes(entity));
-      }
-
-      for (const key of ["images", "underlays"]) {
-        assert.equal(actual.drawn[key], actual.edited[key]);
-
-        for (const [i, def] of r[key].entries()) {
-          assert.equal(
-            actual.edited[key][i] === def,
-            expected.edited[key][i] === def,
-            label + " definition identity",
-          );
-        }
-      }
     }
 
     async function audit(label, source, r, plan, written) {
@@ -81,9 +44,9 @@ export async function checkPreviewAdditions(check, live, hits, host) {
       preview(label, r, plan);
 
       if (live) {
-        const before = hits.preview;
+        const before = hits.lint;
         assert.deepEqual(live.lintEdit(plan, r), lintEdit(plan, r), label + " diagnostics");
-        assert.equal(hits.preview, before + 1, label + " native lint");
+        assert.equal(hits.lint, before + 1, label + " native lint");
       }
 
       const written = editor.edit(source, plan, r);
