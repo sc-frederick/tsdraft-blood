@@ -1,0 +1,150 @@
+// A write judges each edit by itself. The copy of one that is refused isn't written, and the others
+// are checked again without it, as their sheets may have drawn it. Only --in-place is all or none.
+namespace tsdraft
+
+priv struct JobRefusal {
+    input: u64
+    source: str
+    why: str
+    /// Lint's rows, when it was lint that refused the edit.
+    details: str = ""
+    /// Refused by what its sheets showed.
+    sheets: bool = false
+}
+
+priv fn job_refusal(job: JobBundle, input: u64) -> Option<u64> {
+    for i in 0..job.refusals.len() { if job.refusals[i].input == input { return .Some(i) } }
+    .None
+}
+
+priv fn job_refuse(mut job: JobBundle, k: u64, why: str, sheets: bool = false) {
+    let input = job.edits[k].input
+    if job_refusal(job,input).is_some() { return }
+    job.refusals.push(JobRefusal { input,source:job.edits[k].source.clone(),why:why.clone(),sheets })
+}
+
+/// Load and check one edit. A write that names several goes on past a refused one.
+priv fn job_begin(mut req: JobRequest, i: u64, mut job: JobBundle)
+    needs { std.sys.Env, std.sys.Fs,std.sys.Stdio,std.sys.Process,std.sys.Clock,std.os.Libc } fails { DrawingError,std.sys.IoError } {
+    job.next = i
+    let why = try {
+        job_start(req,req.inputs[i],mut job)?
+        req.started += std.mem.replace(mut job.compiled,0)
+        return
+    } catch {
+        DrawingError { message } => { if !req.cli || job.mixed { fail drawing_error(message) }; message }
+        std.sys.IoError { path,kind } => { if !req.cli { fail std.sys.IoError { path,kind } }; "$path: ${kind.message()}" }
+    }
+    req.started += std.mem.replace(mut job.compiled,0)
+    let source = std.mem.replace(mut job.current,"")
+    // No other edit's copy may replace a file this one names.
+    for path in [req.inputs[i].entry.clone(),source.clone()] {
+        if !path.is_empty() && !job.watched.indices.contains(path) { dev_files_record(mut job.watched,path,dev_version(path))? }
+    }
+    job.refusals.push(JobRefusal { input:i,source:move source,why,details:std.mem.replace(mut job.refused,"") })
+    job.calls = []
+    if job.partial { job_settle(req,mut job)? }
+}
+
+/// Drop the refused edits, and what the sheets of the others were to show of them.
+priv fn job_settle(req: JobRequest, mut job: JobBundle) fails { DrawingError } {
+    let edits = std.mem.replace(mut job.edits,[])
+    let copies = std.mem.replace(mut job.copies,[])
+    job.hosts = []
+    job.names = std.BTreeMap.new()
+    job.changed = std.BTreeMap.new()
+    job.work = JOB_WORK
+    let left: Vec<JobCopy> = []
+    let gone: Vec<bool> = []
+    for item in edits { gone.push(job_refusal(job,item.input).is_some()) }
+    let at = 0u64
+    for copy in move copies { if !gone[at] { left.push(move copy) }; at += 1 }
+    at = 0
+    for item in move edits {
+        at += 1
+        if gone[at-1] { continue }
+        if !job.repaths {
+            item.hosts = []
+            let plan = edit_document(item.text)?
+            job_sheets(mut job,mut item,plan.root(),std.path.parent(item.entry) ?? "/",if req.infer { "/" } else { req.root })?
+        }
+        job.changed.insert(item.source.clone(),job.edits.len())
+        job.edits.push(move item)
+    }
+    job.copies = move left
+    job.partial = false
+}
+
+/// Refuse each edit whose copy can't go to its place in a folder that is already there, before
+/// anything is drawn for it.
+priv fn job_guard(req: JobRequest, root: std.os.DirFd, mut job: JobBundle)
+    needs { std.sys.Fs,std.os.Libc } fails { DrawingError,std.os.Errno,std.sys.IoError } {
+    let dir = pm_directory(root,req.out)?
+    defer std.os.DirFd.close_quiet(move dir)
+    for k in 0..job.edits.len() {
+        let why = try {
+            let state = ju_start(dir)?
+            let copy = DxJson {}
+            copy.text("sha256",job.edits[k].sha256)
+            copy.text("source",std.path.relative(req.out,job.edits[k].source))
+            let copies = DxJson {}
+            copies.put(job.edits[k].relative,copy.json())
+            let file = JobArtifact { path:job.edits[k].relative.clone(),data:std.bytes.Bytes.new() }
+            let _ = ju_plan(req,dir,mut state,job.watched,[file],"{\"copies\":${copies.json()}}")?
+            ""
+        } catch {
+            DrawingError { message } => message
+            std.os.Errno { code } => std.sys.io_of(code,job.edits[k].source).kind.message()
+            std.sys.IoError { path,kind } => "$path: ${kind.message()}"
+        }
+        if !why.is_empty() { job_refuse(mut job,k,why) }
+    }
+}
+
+// A sheet's problem belongs to the edit it names, or to every edit that shows the sheet.
+priv fn job_faults(mut job: JobBundle, host: u64, proof: JobProof) -> bool fails { DrawingError } {
+    let checked = read_document(proof.report)?
+    let problems = cad_field(checked.root(),"problems")
+    let it = problems.elems()
+    while it.next(problems) is .Some(problem) {
+        let source = cad_str(problem,"source")
+        for k in 0..job.edits.len() {
+            if !job.edits[k].hosts.contains(host) || (!source.is_empty() && source != job.edits[k].source) { continue }
+            job_refuse(mut job,k,"The written file failed the check sheets: ${cad_str(problem,"text")}",true)
+        }
+    }
+    problems.len() > 0
+}
+
+/// The report of each edit once every sheet has passed, or nothing when a sheet refused some.
+priv fn job_prove_each(req: JobRequest, mut job: JobBundle, mut out: JobOutput, mut watched: DevFiles) -> Vec<(u64,str)>
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Process,std.os.Libc } fails { DrawingError,std.sys.IoError } {
+    let left = 2*PLOT_LIMIT
+    let room = job.report_left
+    let before = job.refusals.len()
+    for i in 0..job.hosts.len() {
+        let _ = job_timeout(req)?
+        let why = try {
+            let proof = job_proof(req,job.hosts[i],job,out.fonts,mut watched,mut left)?
+            if !job_faults(mut job,i,proof)? { job_pages(req,mut out,mut job.hosts[i],proof,mut room)? }
+            ""
+        } catch {
+            DrawingError { message } => message
+            std.sys.IoError { path,kind } => "$path: ${kind.message()}"
+        }
+        if why.is_empty() { continue }
+        let _ = job_timeout(req)?
+        for k in 0..job.edits.len() { if job.edits[k].hosts.contains(i) { job_refuse(mut job,k,why,true) } }
+    }
+    let rows: Vec<(u64,str)> = []
+    let limit = DRAWING_JSON_LIMIT
+    for k in 0..job.edits.len() {
+        if job_refusal(job,job.edits[k].input).is_some() { continue }
+        let why = try { rows.push((job.edits[k].input,job_report(req,job.edits[k],job.hosts,mut limit)?)); "" } catch {
+            DrawingError { message } => message
+        }
+        if !why.is_empty() { job_refuse(mut job,k,why,true) }
+    }
+    if job.refusals.len() > before { return [] }
+    move rows
+}

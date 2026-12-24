@@ -173,5 +173,6 @@ standard face used.
 In `tsdraft dev`, open `/drawing.pdf` for the set or `/drawing.pdf?layout=<name>` for a sheet.
 Both are linked from the preview.
 
-**If there is no PDF**, check for `--draw-no-plot` or a build with errors. See
+**If there is no PDF**, check for `--draw-no-plot` or a build with errors. If one sheet can't be
+plotted, the other sheets still get their own PDFs, but the set isn't made. See
 [The command](command.md).
