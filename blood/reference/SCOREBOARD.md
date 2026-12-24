@@ -5,9 +5,9 @@ Each track keeps its own row. Cases are test cases ported, failing in Blood, and
 | Track           | Done | Failing | Left        | Notes                                                  |
 | --------------- | ---- | ------- | ----------- | ------------------------------------------------------ |
 | 1 reference     | 225  | 0       | 0           | Scripts. 13 are replaced but not yet deleted. [Below](#the-check-scripts), with the saved runs and calls |
-| 2 drawing-tests | 554  | 149     | 10          | By case in [DRAWING-TESTS.md](DRAWING-TESTS.md). Left: `intent` (1), the shape sweep (7 shares) and `time-limit` (2) |
+| 2 drawing-tests | 662  | 20      | 10          | By case in [DRAWING-TESTS.md](DRAWING-TESTS.md). Failing: 14 of `bounded` and 6 of the plotter's words. 21 more are in [DROPPED.md](DROPPED.md#2-drawing-tests). Left: `intent` (1), the shape sweep (7 shares) and `time-limit` (2) |
 | 3 reading-tests | 410  | 0       | 0           | Of 414, 4 are in [DROPPED.md](DROPPED.md#3-reading-tests). 380 are replayed and 30 have a test by hand, by case in [READING-TESTS.md](READING-TESTS.md) |
-| 4 builder       | 531  | 29      | 101         | Whole tests, of the 661 replayed for drawing-tests, so not to be added to row 2. Failing: a builder call differs, in form alone. Left: only other tracks' calls differ, or can't be replayed yet (33). [BUILDER-GAPS.md](../BUILDER-GAPS.md) says which and whose |
+| 4 builder       | 638  | 0       | 0           | Whole tests, of the 661 replayed for drawing-tests outside `bounded`, so not to be added to row 2. Of the other 23, 17 are dropped and 6 fail in the plotter's words, which is track 2's. [BUILDER-GAPS.md](../BUILDER-GAPS.md) names them |
 | 5 command       | 170  | 0       | 0           | Of 276 cases, by case in [COMMAND-TESTS.md](COMMAND-TESTS.md): 109 are saved runs of npm's command, 42 Blood tests and 19 live checks. 106 are in [DROPPED.md](DROPPED.md#5-command) |
 | 6 agents        | 57   | 0       | 0           | Of 60 cases, 3 are in [DROPPED.md](DROPPED.md). Tests: `mcp-tests` 22, `command-feedback-tests` 13, `command-docs-tests` 5, `docs-loop-tests` 2, and 8 live cases in `mcp-live-tests` that CI runs. It also ported track 2's `guide` (3) and `docs-prose` (2) |
 | 7 examples      | 6    | 0       | 0           | Kitchen, site plan, shower (2), the 15-sheet plan set and Copperleaf, which also checks its own DXF. Tests still import the TypeScript of the first four |
@@ -70,15 +70,3 @@ Track 3, reading-tests: 24 files with 409 cases.
 A file goes with what it asserts, not what it calls: `inspect-over` checks a new drawing over a
 file, so it is track 2's, and `export` checks the written DXF, so it is track 3's. The helpers in
 `test/` without `.test.ts` hold no cases and go with the files that import them.
-
-## What the recorded library tests need from the builder
-
-For track 4. Each line of `/tmp/library-check rules drawn leaders blocks drawing format` that names a
-builder call and an error text is a refusal the builder words otherwise or does not make. The
-[README](README.md) says how to run it. The largest groups are paragraph codes, records a standard
-rules out, names (the reference starts with `Layer "A":`), undefined linetypes and pens, and an
-insert's scale on its attributes.
-
-`parse_paragraph(value)?.problem` in `paragraph-text.blood` gives the reference's words for every
-paragraph the builder must refuse, about 28 of these refusals. `measure_text`, `layout_paragraph`
-and `measure_paragraph` in `text-measure.blood` measure as `measureText` and the rest do.

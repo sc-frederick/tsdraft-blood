@@ -45,14 +45,14 @@ hand and those not ported are in `library-tests/by-hand.json`, and those not por
 | `standard-lint` | 30 | 23 | 1 | 6 | 0 |
 | `standard` | 17 | 15 | 2 | 0 | 0 |
 | `tables` | 23 | 21 | 1 | 1 | 0 |
-| `text-font` | 10 | 4 | 0 | 0 | 6 |
+| `text-font` | 10 | 10 | 0 | 0 | 0 |
 | `truetype` | 2 | 2 | 0 | 0 | 0 |
 | `underlays` | 10 | 10 | 0 | 0 | 0 |
 | `unknown-options` | 5 | 5 | 0 | 0 | 0 |
 | `viewport-notes` | 6 | 6 | 0 | 0 | 0 |
 | `xrefs` | 10 | 10 | 0 | 0 | 0 |
 | `bounded` | 37 | 19 | 0 | 4 | 14 |
-| **All** | 698 | 645 | 6 | 21 | 26 |
+| **All** | 698 | 651 | 6 | 21 | 20 |
 
 ## Failing
 
@@ -64,12 +64,6 @@ Each with the first call that differs, and how many do.
 - `pdf/04` svgToPDF refuses a page with either side outside 3 to 14,400 points: 2 differ. `svgToPDF: [2] is refused in other words`
 - `pdf/05` a gradient is a shading painted inside its loops, and a gradient toSVG does not draw is refused: 8 differ. `svgToPDF: [8] is refused in other words`
 - `pdf/12` with plotTransparency an entity plots in a transparency group at its opacity, and opaque without: 1 differ. `svgToPDF: [61] is refused in other words`
-- `text-font/02` a file and a family must agree and another set of faces replaces the first: 41 differ. `withTextFonts: [8] no call of withTextFonts yet`
-- `text-font/06` a read paragraph measures, wraps and draws in its supplied regular face: 4 differ. `withTextFonts: [7] no call of withTextFonts yet`
-- `text-font/07` change a leader in the file's face and keep its landing and arrow in place: 8 differ. `withTextFonts: [7] no call of withTextFonts yet`
-- `text-font/08` a supplied style places a new callout and a column break but refuses an unmeasured glyph: 10 differ. `withTextFonts: [7] no call of withTextFonts yet`
-- `text-font/09` a supplied face places a changed Middle cell when copying a row: 4 differ. `withTextFonts: [12] no call of withTextFonts yet`
-- `text-font/10` a supplied face belongs to one read, and a justified addition keeps its anchor on disk: 11 differ. `withTextFonts: [7] no call of withTextFonts yet`
 - `bounded/05` every walk stops at the first empty slot of a list: 3 differ. `extents.extents: [72] is refused, and the reference takes it: Unknown attribute layer`
 - `bounded/06` a block's box holds a walk's, and is a walk's where no insert is turned: 75 differ. `extents.extents: [14] is refused, and the reference takes it: Unknown attribute of block B2`
 - `bounded/09` a cycle's box holds what each way in draws: 2 differ. `extents.extents: [1] is refused, and the reference takes it: Cyclic block reference`
@@ -81,9 +75,9 @@ Each with the first call that differs, and how many do.
 - `bounded/18` toDXF refuses nothing lint passed, and toSVG refuses only what its walk would: 1 differ. `svg.svgWithin: [5] 97ccfea3b8ae20bd.txt differs at byte 1872942 (line 16388), wanted 1872961 bytes, got 3745681`
 - `bounded/19` what many places share is paid for through every field that reads it: 3 differ. `lint.lintWithin: [10] $ has 400 items, wanted 1`
 - `bounded/22` lines on leader layers are read through a guard, a long polyline is no leader, and a chain of any length is joined: 8 differ. `inspect.inspectWithin: [1] is refused, and the reference takes it: Unknown SVG layer 0`
-- `bounded/26` lint, inspectText, extents and toSVG stay bounded on any drawing, and lint never throws: 11 differ. `extents.extents: [7] is refused, and the reference takes it: Invalid or unsupported R2018 paragraph`
-- `bounded/27` a chain of references ends however the drawings given share, circle or nest: 9 differ. `inspect.inspectWithin: [2] $ has 3 items, wanted 0`
-- `bounded/31` a paragraph of many lines, runs or braces, a long word and numbers past drawing stay bounded: 22 differ. `lint.lintWithin: [19] lint gives no verdict`
+- `bounded/26` lint, inspectText, extents and toSVG stay bounded on any drawing, and lint never throws: 5 differ. `extents.extents: [7] is refused, and the reference takes it: Invalid or unsupported R2018 paragraph`
+- `bounded/27` a chain of references ends however the drawings given share, circle or nest: 8 differ. `inspect.inspectWithin: [2] $ has 3 items, wanted 0`
+- `bounded/31` a paragraph of many lines, runs or braces, a long word and numbers past drawing stay bounded: 1 differ. `svg.svgWithin: runs for more than 5 minutes in a debug build`
 
 ## Replayed in part
 
@@ -155,7 +149,11 @@ Each with the first call that differs, and how many do.
 - `tables/15`: without 3 calls on values no JSON holds
 - `tables/16`: without 4 calls on values no JSON holds
 - `tables/21`: without 1 calls the Blood compiler refuses
+- `text-font/02`: without 1 calls on values no JSON holds
 - `text-font/03`: without 1 calls on values no JSON holds
+- `text-font/06`: without 1 calls on drawings with an error, which Blood refuses to draw
+- `text-font/07`: without 1 calls on drawings with an error, which Blood refuses to draw
+- `text-font/10`: without 1 calls on drawings with an error, which Blood refuses to draw
 - `truetype/02`: a sample of its calls
 - `underlays/07`: a sample of its calls, without 1 calls on drawings with an error, which Blood refuses to draw
 - `unknown-options/01`: without 2 calls the Blood compiler refuses
