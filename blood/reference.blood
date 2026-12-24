@@ -1,0 +1,189 @@
+// Frozen output of the TypeScript 0.9.1, for tests. A name is a path under
+// blood/reference/data/. The data is stored as itself, as NAME.gz, or for
+// large output as NAME.sum with hashes only. See reference/README.md.
+namespace tsdraft.reference
+
+pub enum Failure {
+    /// The reference has no such data, or it is unreadable.
+    Missing { why: str }
+}
+
+priv const LIMIT: u64 = 268435456
+
+priv fn root() -> str needs { std.sys.Fs } {
+    // Tests run in blood/. Check programs may start in the repository.
+    if std.sys.Fs.exists("reference/data") ?? false { "reference/data/" } else { "blood/reference/data/" }
+}
+
+/// The saved bytes. Fails for data kept only as hashes.
+pub fn bytes(name: str) -> Vec<u8> needs { std.sys.Fs } fails { Failure } {
+    let path = "${root()}$name"
+    if std.sys.Fs.exists(path) ?? false {
+        return std.sys.Fs.read(path) ?? fail .Missing { why: "Cannot read $path" }
+    }
+    let packed = std.sys.Fs.read("$path.gz") ?? fail .Missing { why: "No saved data for $name" }
+    std.compress.gzip.decompress(packed,LIMIT) ?? fail .Missing { why: "Damaged data for $name" }
+}
+
+/// The saved text.
+pub fn text(name: str) -> str needs { std.sys.Fs } fails { Failure } {
+    std.text.from_utf8(bytes(name)?) ?? fail .Missing { why: "$name is not text" }
+}
+
+/// Every saved name directly in a folder, sorted, without .gz or .sum.
+pub fn names(folder: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    let out: Vec<str> = []
+    let list = std.sys.Fs.list("${root()}$folder") ?? fail .Missing { why: "No saved folder $folder" }
+    for item in list {
+        let name = item.name.clone()
+        for end in [".gz",".sum"] {
+            if name.ends_with(end) { name = name[0..name.len()-end.len()].clone() }
+        }
+        out.push("$folder/$name")
+    }
+    out.sort()
+    out
+}
+
+priv fn excerpt(data: [u8], at: u64) -> str {
+    let from = if at > 40 { at-40 } else { 0 }
+    let to = std.num.min(data.len,at+40)
+    let part = data[from..to]
+    // Binary shows as hex, text as itself with its line breaks escaped.
+    let printable = true
+    for b in part { if b < 9 || (b > 13 && b < 32) { printable = false } }
+    if !printable { return std.enc.hex_str(part) }
+    let out = std.bytes.Bytes.new()
+    for b in part {
+        if b == 10 { out.push_str("\\n") } else if b == 13 { out.push_str("\\r") } else { out.push_byte(b) }
+    }
+    // The cut can fall inside a character.
+    out.to_str() ?? std.enc.hex_str(part)
+}
+
+priv fn line_of(data: [u8], at: u64) -> u64 {
+    let line: u64 = 1
+    for i in 0..at { if data[i] == 10 { line += 1 } }
+    line
+}
+
+/// Where two byte strings first differ, with both sides around that place.
+pub fn difference(want: [u8], got: [u8]) -> Option<str> {
+    let n = std.num.min(want.len,got.len)
+    let at: u64 = 0
+    while at < n && want[at] == got[at] { at += 1 }
+    if at == want.len && at == got.len { return .None }
+    let line = line_of(want,at)
+    let a = excerpt(want,at)
+    let b = excerpt(got,at)
+    .Some("differs at byte $at (line $line), wanted ${want.len} bytes, got ${got.len}\n  want: $a\n  got:  $b")
+}
+
+priv fn summed(sum: str, got: [u8]) -> Option<str> {
+    // Lines: "length N", "sha256 HEX", "chunk SIZE", then 8 hex digits a chunk.
+    let lines = sum.lines()
+    if lines.len() < 4 { return .Some("has a damaged .sum") }
+    let hash = std.enc.hex_32(std.crypto.sha256(got))
+    if lines[1] == "sha256 $hash" { return .None }
+    let size = std.num.parse_u64(lines[2][6..lines[2].len()]) ?? return .Some("has a damaged .sum")
+    let marks = lines[3].clone()
+    let i: u64 = 0
+    while i*size < got.len && i*8+8 <= marks.len() {
+        let end = std.num.min(got.len,(i+1)*size)
+        let mark = std.enc.hex_32(std.crypto.sha256(got[i*size..end]))
+        if mark[0..8] != marks[i*8..i*8+8] { break }
+        i += 1
+    }
+    let at = std.num.min(i*size,got.len)
+    let line = line_of(got,at)
+    let near = excerpt(got,at)
+    .Some("differs in the $size bytes from $at (line $line), wanted ${lines[0]}, got ${got.len}\n  got: $near")
+}
+
+/// Compare bytes with the saved data. None when they are the same.
+pub fn compare(name: str, got: [u8]) -> Option<str> needs { std.sys.Fs } {
+    let path = "${root()}$name.sum"
+    if std.sys.Fs.exists(path) ?? false {
+        let sum = std.sys.Fs.read_text(path) ?? return .Some("$name is unreadable")
+        let .Some(why) = summed(sum,got) else { return .None }
+        return .Some("$name $why")
+    }
+    let want = bytes(name) catch { Failure.Missing { why } => return .Some(why) }
+    let .Some(why) = difference(want,got) else { return .None }
+    .Some("$name $why")
+}
+
+priv fn short(n: std.json.DocNode) -> str {
+    let s = n.encode()
+    if s.len() <= 120 { return s }
+    "${s[0..s.floor_char_boundary(120)]}..."
+}
+
+priv fn json_at(want: std.json.DocNode, got: std.json.DocNode, path: str) -> Option<str> {
+    if want.is_object() && got.is_object() {
+        let it = want.fields()
+        while it.next(want) is .Some(field) {
+            let key = field.key_str()
+            let .Some(other) = got.get(key) else { return .Some("$path.$key is missing, wanted ${short(field.value)}") }
+            if json_at(field.value,other,"$path.$key") is .Some(why) { return .Some(why) }
+        }
+        let extra = got.fields()
+        while extra.next(got) is .Some(field) {
+            let key = field.key_str()
+            if want.get(key).is_none() { return .Some("$path.$key is extra: ${short(field.value)}") }
+        }
+        return .None
+    }
+    if want.is_array() && got.is_array() {
+        let a = want.elems()
+        let b = got.elems()
+        let i: u64 = 0
+        loop {
+            match a.next(want) {
+                .Some(x) => {
+                    let .Some(y) = b.next(got) else { return .Some("$path has $i items, wanted ${want.len()}") }
+                    if json_at(x,y,"$path[$i]") is .Some(why) { return .Some(why) }
+                }
+                .None => {
+                    if b.next(got).is_some() { return .Some("$path has ${got.len()} items, wanted $i") }
+                    return .None
+                }
+            }
+            i += 1
+        }
+    }
+    let same = if want.is_number() && got.is_number() { want.as_f64() == got.as_f64() }
+        else if want.is_str() && got.is_str() { want.as_str() == got.as_str() }
+        else { want.kind() == got.kind() && !want.is_object() && !want.is_array() && want.as_bool() == got.as_bool() }
+    if same { return .None }
+    .Some("$path is ${short(got)}, wanted ${short(want)}")
+}
+
+/// The first difference between two JSON texts, by path. Key order is free.
+pub fn json_difference(want: str, got: str) -> Option<str> {
+    let a = std.json.Doc.parse(want) ?? return .Some("the saved data is not JSON")
+    let b = std.json.Doc.parse(got) ?? return .Some("the output is not JSON: ${excerpt(std.bytes.of_str(got),0)}")
+    json_at(a.root(),b.root(),"$")
+}
+
+/// Compare JSON with the saved data. None when the values are the same.
+pub fn compare_json(name: str, got: str) -> Option<str> needs { std.sys.Fs } {
+    let want = text(name) catch { Failure.Missing { why } => return .Some(why) }
+    let .Some(why) = json_difference(want,got) else { return .None }
+    .Some("$name $why")
+}
+
+/// Assert that bytes equal the saved data.
+pub fn same(name: str, got: [u8]) needs { std.sys.Fs, std.test.Asserts } {
+    if compare(name,got) is .Some(why) { std.test.fail_msg(why) }
+}
+
+/// Assert that text equals the saved data, byte for byte.
+pub fn same_text(name: str, got: str) needs { std.sys.Fs, std.test.Asserts } {
+    same(name,std.bytes.of_str(got))
+}
+
+/// Assert that JSON has the saved values, in any key order.
+pub fn same_json(name: str, got: str) needs { std.sys.Fs, std.test.Asserts } {
+    if compare_json(name,got) is .Some(why) { std.test.fail_msg(why) }
+}
