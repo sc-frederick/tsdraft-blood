@@ -13,6 +13,7 @@ import nodeTest from "node:test";
 import { types } from "node:util";
 
 const root = new URL("../../../", import.meta.url).href;
+const { READ_PAPER, READ_PLOT_SCALE } = await import(new URL("src/picture-marks.ts", root).href);
 const testFile = process.argv[1] ? new URL(process.argv[1], "file://" + process.cwd() + "/").href : "";
 const active = testFile.includes("/test/");
 const out = process.env.TSDRAFT_RECORD;
@@ -44,9 +45,25 @@ let spent = new Map();
 
 class Large extends Error {}
 
+// A read's picture holds each layout's paper under a symbol. An argument shows it under the plain
+// names Blood's picture of a read uses. A result is left as the test sees it.
+let shown = false;
+
+function paperOf(value) {
+  const paper = value[READ_PAPER];
+  if (!shown || !paper) return {};
+  const scale = value[READ_PLOT_SCALE];
+  return {
+    _media: paper.media, _w: paper.width, _h: paper.height, _in: paper.units === "in",
+    _turn: paper.medium.rotation === 1,
+    ...(scale !== undefined && { _plotScale: scale }),
+  };
+}
+
 /** A value as JSON, or {"$": "large"}. */
-function encode(value, notes) {
+function encode(value, notes, argument = false) {
   room = MOST;
+  shown = argument;
   try {
     return coded(value, notes, []);
   } catch (error) {
@@ -114,6 +131,7 @@ function coded(value, notes, seen) {
     if (own.value === undefined) { notes.add("undefined"); fields[key] = { $: "undefined" }; continue; }
     fields[key] = coded(own.value, notes, under);
   }
+  Object.assign(fields, paperOf(value));
   const proto = Object.getPrototypeOf(value);
   if (live || (proto !== Object.prototype && proto !== null)) {
     const id = ids.get(value) ?? "o" + ++made;
@@ -197,7 +215,7 @@ function step(name, owner, args, run) {
   }
   const notes = new Set();
   cost = 0;
-  const encoded = args.map((a) => pooled(encode(real(a), notes)));
+  const encoded = args.map((a) => pooled(encode(real(a), notes, true)));
   const mine = { fn: name, args: encoded };
   if (owner) mine.on = owner;
   if (limit) mine.ms = limit;
@@ -211,10 +229,11 @@ function step(name, owner, args, run) {
         steps = body;
         depth = 0;
         try {
-          // The sheet a layout gives its callback takes calls as the builder does.
+          // The sheet a layout gives its callback, an edit and the space it draws in take calls as
+          // the builder does.
           return fn.apply(
             this,
-            given.map((g) => (g !== null && typeof g === "object" && typeof g.viewport === "function" ? builderProxy(g, "s" + ++builders) : g)),
+            given.map((g) => (draws(g) ? builderProxy(g, "s" + ++builders) : g)),
           );
         } finally {
           [steps, depth] = saved;
@@ -260,6 +279,9 @@ function step(name, owner, args, run) {
   }
   return finish(result);
 }
+
+const draws = (g) =>
+  g !== null && typeof g === "object" && !refs.has(g) && (typeof g.viewport === "function" || typeof g.leaderStyle === "function");
 
 let builders = 0;
 
