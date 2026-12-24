@@ -47,7 +47,11 @@ export function pack(file, recording) {
     ...s,
     args: s.args?.map((a) => place(a, false)),
     ...("result" in s && { result: place(s.result, true) }),
-    ...(s.error && { error: s.error.message, refused: s.error.name, diagnostics: place(s.error.diagnostics, false) }),
+    ...(s.error && {
+      error: s.error.message,
+      refused: s.error.name,
+      diagnostics: place(s.error.diagnostics, false),
+    }),
     ...(s.body && { body: s.body.map(step) }),
   });
 

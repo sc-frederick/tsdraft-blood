@@ -65,6 +65,22 @@ dist/reference schedule 12 out   # writes out.input, out.want and out.got
 
 A change that is meant to alter output needs new calls. Until the TypeScript goes, run
 `node --experimental-ffi blood/reference/record.mjs check-schedule.mjs` with a built library.
+
+## Program runs
+
+`runs/` has whole runs of `tsdraft-blood` and the `*-check` programs: arguments, input and files, then
+the exit status, output and files made. They were saved like the calls, and only if a second run in
+another folder with no Node gave the same. Folders, times and sessions are replaced by fixed names.
+
+```sh
+blood build tsdraft.reference.repeat.main --dev -o dist/repeat
+dist/repeat dist               # every file, or add 1/4 for a share
+dist/repeat dist inspect 12    # one run, keeping its folder to look at
+```
+
+`node --experimental-ffi blood/reference/record.mjs check-inspect.mjs dist/tsdraft-blood` records
+both kinds. Set `UNSTABLE=1` to list the runs it leaves out and why.
+
 ## The TypeScript library's own tests
 
 `data/library/FILE/NN.json` is one test of `test/FILE.test.ts`: every call it made, with the answer or

@@ -5,4 +5,6 @@ inspect-dimensions inspect-over inspect-scale inspect intent layouts leaders lea
 model-colors named-linetypes paragraphs patterns pdf-links pdf-pages pdf place-callouts plan-set point-options
 points polylines printed-heights rules shapes shape standard-lint standard tables text-font
 truetype underlays unknown-options viewport-notes xrefs
-`.trim().split(/\s+/);
+`
+  .trim()
+  .split(/\s+/);
