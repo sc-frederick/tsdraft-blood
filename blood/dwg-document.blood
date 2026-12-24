@@ -6,12 +6,46 @@ namespace tsdraft
 pub const DG_BROKEN: u8 = 1
 pub const DG_CRC: u8 = 2
 pub const DG_REPLACED: u8 = 4
+// Its references do not all read, so it is taken to refer to anything.
+pub const DG_ANYTHING: u8 = 8
 pub const DG_OTHER_HANDLE: u8 = 16
 
 priv const DG_MOST_OBJECTS: u64 = 4194304
 priv const DG_MOST_REFERENCES: u64 = 33554432
 
 pub struct DgClass { name: str, entity: bool }
+
+// Where a reference is held.
+pub const DG_IN_HANDLES: u8 = 0
+pub const DG_IN_DATA: u8 = 1
+pub const DG_IN_EXTENDED: u8 = 2
+
+// The references of every record, which an edit keeps and a read only counts.
+// Those of record i are from starts[i] up to starts[i+1].
+pub struct DgRefs {
+    keep: bool = false
+    most: u64 = DG_MOST_REFERENCES
+    count: u64 = 0
+    starts: Vec<u64> = []
+    handles: Vec<u64> = []
+    codes: Vec<u8> = []
+    held: Vec<u8> = []
+    // The group code of one held in data, or 0.
+    groups: Vec<u16> = []
+}
+
+pub fn DgRefs.add(mut r: DgRefs, h: u64, code: f64, held: u8, group: u64 = 0) -> bool {
+    if h == 0 { return true }
+    if r.count >= r.most { return false }
+    r.count += 1
+    if r.keep {
+        r.handles.push(h)
+        r.codes.push(code.to_u8())
+        r.held.push(held)
+        r.groups.push(group.to_u16())
+    }
+    true
+}
 
 pub struct DgDocument {
     version: u8
@@ -35,7 +69,7 @@ pub struct DgDocument {
     // does not match.
     past: u64 = 0
     map_bad: u64 = 0
-    references: u64 = 0
+    refs: DgRefs = DgRefs {}
 }
 
 priv fn dg_entity_type(kind: u16) -> bool {
@@ -105,7 +139,7 @@ priv fn dg_map(data: [u8], mut bad: u64) -> Vec<DgEntry> fails { DrawingError } 
     entries
 }
 
-pub fn dg_document(mut file: DgFile, move classes: std.BTreeMap<u64,DgClass>, paper_space: u64, model_space: u64, mut decoder: DgDecoder) -> DgDocument fails { DrawingError } {
+pub fn dg_document(mut file: DgFile, move classes: std.BTreeMap<u64,DgClass>, paper_space: u64, model_space: u64, mut decoder: DgDecoder, keep: bool = false) -> DgDocument fails { DrawingError } {
     let bad: u64 = 0
     let entries = dg_map(file.sound("AcDb:Handles")?,mut bad) catch {
         DrawingError { message } => { fail drawing_error("the object map cannot be read: $message") }
@@ -114,7 +148,7 @@ pub fn dg_document(mut file: DgFile, move classes: std.BTreeMap<u64,DgClass>, pa
     for part in mut file.parts {
         if part.name == "AcDb:AcDbObjects" && objects.is_empty() { objects = std.mem.replace(mut part.data,[]) }
     }
-    let doc = DgDocument { version:file.version,objects:move objects,classes:move classes,paper_space,model_space,map_bad:bad }
+    let doc = DgDocument { version:file.version,objects:move objects,classes:move classes,paper_space,model_space,map_bad:bad,refs:DgRefs { keep } }
     // The last entry of a handle takes its place.
     let last: std.BTreeMap<u64,u64> = std.BTreeMap.new()
     for e in entries { last.insert(e.handle,e.at) }
@@ -133,6 +167,7 @@ pub fn dg_document(mut file: DgFile, move classes: std.BTreeMap<u64,DgClass>, pa
         let e = entries[i]
         doc.handles.push(e.handle)
         doc.owners.push(0)
+        if keep { doc.refs.starts.push(doc.refs.count) }
         doc.kinds.push(0)
         doc.lengths.push(0)
         doc.heads.push(0)
@@ -163,17 +198,16 @@ pub fn dg_document(mut file: DgFile, move classes: std.BTreeMap<u64,DgClass>, pa
         doc.begins[i] = frame[15] & 127
         doc.streams[i] = handles
         let start = decoder.record(data,begin,handles,if is_entity { entity } else { object })?
-        let .Some(d) = start else { doc.flags.push(flags | DG_BROKEN); continue }
+        let .Some(d) = start else { doc.flags.push(flags | DG_BROKEN | DG_ANYTHING); continue }
         let own = if d.rec.get("handle") is .Some(h) { h.h } else { 0 }
         if own != e.handle { flags |= DG_OTHER_HANDLE }
-        doc.flags.push(flags)
         let first: Option<u64> = .None
-        let held = doc.references
-        let read = dg_stream_references(data,handles,own,mut held,mut decoder.budget,mut first)?
+        let refs = std.mem.replace(mut doc.refs,DgRefs {})
+        let read = dg_stream_references(data,handles,own,mut refs,mut decoder.budget,mut first)?
         if read {
             let mode = if is_entity { d.rec.n("entityMode") } else { 0.0 }
             doc.owners[i] = if mode == 1.0 { paper_space } else if mode == 2.0 { model_space } else { first ?? 0 }
-            read = dg_extended_references(d.rec.list("eed"),own,doc.version < 21,mut held,mut decoder.budget)?
+            read = dg_extended_references(d.rec.list("eed"),own,doc.version < 21,mut refs,mut decoder.budget)?
         }
         let named = if doc.classes.get_view(kind.to_u64()) is .Some(c) { c.name == "XRECORD" } else { kind == 0x4f }
         if read && (named || kind == 0x4f) {
@@ -181,26 +215,21 @@ pub fn dg_document(mut file: DgFile, move classes: std.BTreeMap<u64,DgClass>, pa
             if decoder.record(data,begin,handles,xrecord)? is .Some(x) {
                 if x.rec.get("data") is .Some(v) {
                     decoder.budget.take(9+(v.bytes.len()+7)/8,"data")?
-                    read = dg_group_references(v.bytes,doc.version < 21,mut held,mut decoder.budget)?
+                    read = dg_group_references(v.bytes,doc.version < 21,mut refs,mut decoder.budget)?
                 }
             }
         }
-        doc.references = held
-        if !read && held >= DG_MOST_REFERENCES { doc.past += 1 }
+        if !read && refs.count >= refs.most { doc.past += 1 }
+        doc.refs = move refs
+        doc.flags.push(if read { flags } else { flags | DG_ANYTHING })
     }
+    if keep { doc.refs.starts.push(doc.refs.count) }
     doc
-}
-
-priv fn dg_refer(h: u64, mut held: u64) -> bool {
-    if h == 0 { return true }
-    if held >= DG_MOST_REFERENCES { return false }
-    held += 1
-    true
 }
 
 // The references after a record's data, to its padding: up to seven bits of
 // any value, or more that are all ones. False for a stream that does not read.
-priv fn dg_stream_references(data: [u8], handles: u64, own: u64, mut held: u64, mut budget: DgBudget, mut first: Option<u64>) -> bool fails { DrawingError } {
+priv fn dg_stream_references(data: [u8], handles: u64, own: u64, mut refs: DgRefs, mut budget: DgBudget, mut first: Option<u64>) -> bool fails { DrawingError } {
     let end = data.len()*8
     let at = end-handles
     let any = false
@@ -216,7 +245,7 @@ priv fn dg_stream_references(data: [u8], handles: u64, own: u64, mut held: u64, 
         let .Some(h) = dg_absolute(ref,own) else { return false }
         budget.take(9,"references")?
         if !any { first = .Some(h); any = true }
-        if !dg_refer(h,mut held) { first = .None; return false }
+        if !refs.add(h,ref.y,DG_IN_HANDLES) { first = .None; return false }
     }
     true
 }
@@ -276,15 +305,15 @@ pub fn dg_extended_items(data: [u8], eight: bool, mut budget: DgBudget) -> Optio
     .Some(items)
 }
 
-priv fn dg_extended_references(chunks: [DgValue], own: u64, eight: bool, mut held: u64, mut budget: DgBudget) -> bool fails { DrawingError } {
+priv fn dg_extended_references(chunks: [DgValue], own: u64, eight: bool, mut refs: DgRefs, mut budget: DgBudget) -> bool fails { DrawingError } {
     for c in chunks {
         let .Some(app) = dg_absolute(c,own) else { return false }
-        if !dg_refer(app,mut held) { return false }
+        if !refs.add(app,c.y,DG_IN_EXTENDED) { return false }
         let .Some(items) = dg_extended_items(c.bytes,eight,mut budget)? else { return false }
         for item in items {
             if item.code != 3 && item.code != 5 { continue }
             let h = std.bytes.load_u64_be(c.bytes,item.at)
-            if h >= 1u64 << 54 || !dg_refer(h,mut held) { return false }
+            if h >= 1u64 << 54 || !refs.add(h,if item.code == 3 { 5.0 } else { 4.0 },DG_IN_EXTENDED,1000+item.code.to_u64()) { return false }
         }
     }
     true
@@ -339,15 +368,55 @@ priv fn dg_placed(data: [u8], eight: bool, mut budget: DgBudget) -> Option<Vec<D
     .Some(items)
 }
 
-priv fn dg_group_references(data: [u8], eight: bool, mut held: u64, mut budget: DgBudget) -> bool fails { DrawingError } {
+priv fn dg_group_references(data: [u8], eight: bool, mut refs: DgRefs, mut budget: DgBudget) -> bool fails { DrawingError } {
     let .Some(items) = dg_placed(data,eight,mut budget)? else { return false }
     for item in items {
         if item.kind is .Handle {
             let h = std.bytes.load_u64_le(data,item.at)
-            if h >= 1u64 << 54 || !dg_refer(h,mut held) { return false }
+            if h >= 1u64 << 54 || !refs.add(h,dg_group_code(item.code),DG_IN_DATA,item.code.to_u64()) { return false }
+        } else if item.code == 1005 {
+            let text = data[item.at+(if eight { 3 } else { 2 })..item.at+item.size]
+            if dg_handle_text(text,if eight { 1 } else { 2 }) is .Some(h) {
+                if !refs.add(h,4.0,DG_IN_DATA,1005) { return false }
+            }
         }
     }
     true
+}
+
+// The code of a reference that a group code holds (2.13): owners for 350 to
+// 369, and pointers for the rest.
+priv fn dg_group_code(c: i64) -> f64 {
+    if c >= 350 && c <= 359 { 2.0 } else if c >= 360 && c <= 369 { 3.0 }
+    else if (c >= 340 && c <= 349) || (c >= 390 && c <= 399) { 5.0 } else { 4.0 }
+}
+
+// A handle in the text of a group 1005, whose units are `width` bytes each,
+// past white space at either end.
+priv fn dg_handle_text(data: [u8], width: u64) -> Option<u64> {
+    let text = ""
+    let ended = false
+    let at: u64 = 0
+    while at+width <= data.len() {
+        let c = if width == 2 { std.bytes.load_u16_le(data,at).to_u64() } else { data[at].to_u64() }
+        at += width
+        if c == 0x20 || (c >= 9 && c <= 13) || c == 0xa0 { ended = !text.is_empty(); continue }
+        if ended || c > 127 || text.len() == 16 { return .None }
+        text.push_scalar(c.to_u32())
+    }
+    let h = dg_parse_hex(text) ?? return .None
+    if h >= 1u64 << 54 { .None } else { .Some(h) }
+}
+
+priv fn dg_parse_hex(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 16 { return .None }
+    let h: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !std.text.is_ascii_hexdigit(c) { return .None }
+        h = (h << 4) | (if c < 58 { c-48 } else { (c | 32)-87 }).to_u64()
+    }
+    .Some(h)
 }
 
 // A group's value: a text, a number, a point or a handle.
