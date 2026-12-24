@@ -1,0 +1,424 @@
+// The checks of reference/CHANGE-TASKS.md. Each reads the DXF of an example before and after a
+// change and says what is wrong with it, or nothing. They read the drawing only, so they judge the
+// work of either version of tsdraft, and any way of writing it.
+namespace tsdraft
+
+priv struct CtText { value: str, at: Point, space: str }
+
+/// One line of plain words: a paragraph's codes are left out and its breaks are spaces.
+priv fn ct_words(value: str) -> str {
+    let out = ""
+    let at = 0u64
+    let bytes = std.bytes.of_str(value)
+    while at < value.len() {
+        let c = bytes[at]
+        if c == '\\' && at + 1 < value.len() {
+            let code = bytes[at + 1]
+            at += 2
+            if code == 'P' || code == '~' { out.push(" "); continue }
+            if "LlOoKk".contains(value[at - 1..at]) { continue }
+            if code == '\\' || code == '{' || code == '}' { out.push(value[at - 1..at]); continue }
+            while at < value.len() && bytes[at] != ';' { at += 1 }
+            at += 1
+            continue
+        }
+        if c == '\t' || c == '\n' { out.push(" ") }
+        at += 1
+        if c == '\t' || c == '\n' || c == '{' || c == '}' { continue }
+        let from = at - 1
+        while at < value.len() && bytes[at] != '\\' && bytes[at] != '{' && bytes[at] != '}' && bytes[at] != '\t' && bytes[at] != '\n' { at += 1 }
+        out.push(value[from..at])
+    }
+    let words: Vec<str> = []
+    for word in out.split(" ") { if !word.is_empty() { words.push(word.clone()) } }
+    std.text.join(words," ")
+}
+
+priv fn ct_entity_texts(e: std.json.DocNode, space: str, mut out: Vec<CtText>) {
+    let kind = cad_str(e,"kind")
+    let at = sdk_point(e,"at")
+    if kind == "text" || kind == "mtext" { out.push(CtText { value:ct_words(cad_str(e,"value")),at,space:space.clone() }) }
+    if kind == "multileader" && e.get("text") is .Some(_) { out.push(CtText { value:ct_words(cad_str(e,"text")),at,space:space.clone() }) }
+    for (list,key) in [("attributes","value"),("cells","text")] {
+        let items = cad_field(e,list)
+        let it = items.elems()
+        while it.next(items) is .Some(item) {
+            if cad_bool(item,"invisible") || cad_str(item,key).is_empty() { continue }
+            let own = if list == "attributes" && item.get("at") is .Some(_) { sdk_point(item,"at") } else { at }
+            out.push(CtText { value:ct_words(cad_str(item,key)),at:own,space:space.clone() })
+        }
+    }
+}
+
+/// Every text a drawing states in model space ("") and on its layouts, with the cells of its
+/// tables, its notes and its attributes. What a dimension reads is `ct_dimensions`'s.
+priv fn ct_texts(r: ReadDrawing) -> Vec<CtText> {
+    let out: Vec<CtText> = []
+    let root = r.data.root()
+    let model = cad_field(cad_field(root,"model"),"entities")
+    let it = model.elems()
+    while it.next(model) is .Some(e) { ct_entity_texts(e,"",mut out) }
+    let sheets = cad_field(root,"layouts")
+    let scan = sheets.elems()
+    while scan.next(sheets) is .Some(sheet) {
+        let list = cad_field(sheet,"entities")
+        let each = list.elems()
+        while each.next(list) is .Some(e) { ct_entity_texts(e,cad_str(sheet,"name"),mut out) }
+    }
+    out
+}
+
+priv struct CtDimension { from: Point, to: Point, upright: bool, size: f64, reads: str, space: str }
+
+/// The straight dimensions, with what each reads: the words in its own picture.
+priv fn ct_dimensions(r: ReadDrawing) -> Vec<CtDimension> {
+    let shown: Map<str, str> = Map.new()
+    let root = r.data.root()
+    let blocks = cad_field(root,"blocks")
+    let walk = blocks.elems()
+    while walk.next(blocks) is .Some(b) {
+        let name = cad_str(b,"name")
+        if !name.starts_with("*D") { continue }
+        let words: Vec<CtText> = []
+        let list = cad_field(b,"entities")
+        let each = list.elems()
+        while each.next(list) is .Some(e) { ct_entity_texts(e,"",mut words) }
+        shown.insert(name,std.text.join([w.value.clone() for w in words]," "))
+    }
+    let out: Vec<CtDimension> = []
+    ct_dimension_list(cad_field(cad_field(root,"model"),"entities"),"",shown,mut out)
+    let sheets = cad_field(root,"layouts")
+    let scan = sheets.elems()
+    while scan.next(sheets) is .Some(sheet) { ct_dimension_list(cad_field(sheet,"entities"),cad_str(sheet,"name"),shown,mut out) }
+    out
+}
+
+priv fn ct_dimension_list(list: std.json.DocNode, space: str, shown: Map<str, str>, mut out: Vec<CtDimension>) {
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        if cad_str(e,"kind") != "dimension" { continue }
+        let angle = cad_num(e,"angle")
+        out.push(CtDimension { from:sdk_point(e,"from"),to:sdk_point(e,"to"),
+            upright:(angle - 90.0).abs() < 0.01 || (angle - 270.0).abs() < 0.01,size:cad_num(e,"measurement"),
+            reads:shown.get_cloned(cad_str(e,"block")) ?? "",space:space.clone() })
+    }
+}
+
+priv struct CtBox { low: Point, high: Point, layer: str }
+
+/// The box of each closed polyline of model space.
+priv fn ct_boxes(r: ReadDrawing) -> Vec<CtBox> fails { DrawingError } {
+    let out: Vec<CtBox> = []
+    for e in r.query(EntityQuery { kind:.Some("polyline") })? {
+        let .Polyline(path) = e.geometry else { continue }
+        if !path.closed || path.points.is_empty() { continue }
+        let low = path.points[0]
+        let high = path.points[0]
+        for p in path.points {
+            low = Point { x:std.num.min(low.x,p.x),y:std.num.min(low.y,p.y) }
+            high = Point { x:std.num.max(high.x,p.x),y:std.num.max(high.y,p.y) }
+        }
+        out.push(CtBox { low,high,layer:e.layer.clone() })
+    }
+    out
+}
+
+priv fn ct_near(a: f64, b: f64, by: f64 = 0.01) -> bool { (a - b).abs() <= by }
+priv fn ct_is(b: CtBox, x: f64, y: f64, x2: f64, y2: f64) -> bool {
+    ct_near(b.low.x,x) && ct_near(b.low.y,y) && ct_near(b.high.x,x2) && ct_near(b.high.y,y2)
+}
+
+/// What one check has found.
+priv struct ChangeCheck { before: Vec<CtText>, after: Vec<CtText>, wrong: Vec<str> = [] }
+
+priv fn ChangeCheck.must(mut c: ChangeCheck, ok: bool, wrong: str) { if !ok { c.wrong.push(wrong.clone()) } }
+priv fn ChangeCheck.count(c: ChangeCheck, words: str) -> u64 {
+    let n = 0u64
+    for t in c.after { if t.value.contains(words) { n += 1 } }
+    n
+}
+priv fn ChangeCheck.says(mut c: ChangeCheck, words: str) { c.must(c.count(words) > 0,"No text says $words") }
+priv fn ChangeCheck.never(mut c: ChangeCheck, words: str) { c.must(c.count(words) == 0,"A text still says $words") }
+
+/// No text of the drawing is lost but those the change is about.
+priv fn ChangeCheck.keeps(mut c: ChangeCheck, but: [str]) {
+    let left: Map<str, u64> = Map.new()
+    for t in c.after { left.insert(t.value.clone(),(left.get_cloned(t.value) ?? 0) + 1) }
+    for t in c.before {
+        let n = left.get_cloned(t.value) ?? 0
+        if n > 0 { left.insert(t.value.clone(),n - 1); continue }
+        let meant = false
+        for words in but { if t.value.contains(words) { meant = true } }
+        c.must(meant,"The text \"${t.value}\" is gone")
+    }
+}
+
+/// The one text of the changed drawing that has these words.
+priv fn ChangeCheck.text(mut c: ChangeCheck, words: str) -> CtText {
+    for t in c.after { if t.value.contains(words) { return CtText { value:t.value.clone(),at:t.at,space:t.space.clone() } } }
+    c.wrong.push("No text says $words")
+    CtText { value:"",at:Point { x:0.0,y:0.0 },space:"" }
+}
+
+/// The words of the texts on one line with `t`, to its right, from left to right.
+priv fn ChangeCheck.row(c: ChangeCheck, t: CtText) -> Vec<str> {
+    let row: Vec<(f64, str)> = []
+    for o in c.after { if o.space == t.space && ct_near(o.at.y,t.at.y,0.02) && o.at.x > t.at.x { row.push((o.at.x,o.value.clone())) } }
+    row.sort_by_key({ p => p.0 })
+    [value.clone() for (_,value) in row]
+}
+
+/// The upright dimensions' measurements that a drawing has.
+priv fn ct_measures(r: ReadDrawing, size: f64, upright: bool) -> u64 {
+    let n = 0u64
+    for d in ct_dimensions(r) { if d.upright == upright && ct_near(d.size,size) { n += 1 } }
+    n
+}
+
+pub const CHANGE_EXAMPLES: [str; 10] = ["site-plan","shower","outdoor-kitchen","outdoor-kitchen","site-plan","shower","plan-set","site-plan","plan-set","site-plan"]
+
+/// What is wrong with a change, in plain words. An empty list passes.
+pub fn change_wrong(task: u64, before: ReadDrawing, after: ReadDrawing) -> Vec<str> fails { DrawingError } {
+    let c = ChangeCheck { before:ct_texts(before),after:ct_texts(after) }
+    match task {
+        1 => ct_front_setback(mut c,after)?,
+        2 => ct_door(mut c,after)?,
+        3 => ct_counter(mut c,after)?,
+        4 => ct_shelf(mut c,after)?,
+        5 => ct_note(mut c),
+        6 => ct_grade_row(mut c),
+        7 => ct_office(mut c),
+        8 => ct_shed(mut c,before,after)?,
+        9 => ct_window(mut c,before,after)?,
+        10 => ct_section(mut c,before,after),
+        _ => fail drawing_error("Expected a task from 1 to 10")
+    }
+    c.wrong
+}
+
+priv fn ct_front_setback(mut c: ChangeCheck, r: ReadDrawing) fails { DrawingError } {
+    let found = false
+    for b in ct_boxes(r)? { if b.layer == "C-SETB" && ct_is(b,7.5,30.0,92.5,120.0) { found = true } }
+    c.must(found,"The setback line is not 30 ft from the front, 7.5 from the sides and 20 from the rear")
+    c.says("30' FRONT SETBACK")
+    let front = c.text("FRONT")
+    for t in c.after { if t.value == "FRONT" { front = CtText { value:t.value.clone(),at:t.at,space:t.space.clone() } } }
+    let row = c.row(front)
+    c.must(row.len() == 2 && row[0].starts_with("30") && row[1].starts_with("30"),"The table does not give 30 ft as required and provided at the front")
+    c.keeps(["25' FRONT SETBACK","25.0'"])
+}
+
+priv fn ct_door(mut c: ChangeCheck, r: ReadDrawing) fails { DrawingError } {
+    // The plan is in a block about the recess's center, and drawn large about (24, 134).
+    let glass = false
+    for b in r.blocks() {
+        if !b.name.starts_with("SH-RECESS-PLAN") { continue }
+        for e in r.query(EntityQuery { space:.Block(b.name.clone()),kind:.Some("line") })? {
+            if e.geometry is .Line(from,to) {
+                if ct_near(from.y,25.75) && ct_near(to.y,25.75) && ct_near(std.num.max(from.x,to.x),12.75) { glass = true }
+            }
+        }
+    }
+    c.must(glass,"The fixed glass of the plan does not end 28 in from the end wall")
+    let swing = false
+    for b in ct_boxes(r)? { if b.layer == "S-GLASS" && ct_near(b.low.x,50.75) { swing = true } }
+    c.must(swing,"The open door of the grading plan is not 28 in long")
+    c.says("28\" DOOR")
+    c.never("30\" DOOR")
+    c.keeps(["30\" DOOR"])
+}
+
+priv fn ct_counter(mut c: ChangeCheck, r: ReadDrawing) fails { DrawingError } {
+    c.must(ct_measures(r,38.0,true) == 2,"The elevation and the section do not both dimension the counter at 38 in")
+    c.must(ct_measures(r,36.0,true) == 2,"The elevation and the section do not both dimension the hood 36 in above the counter")
+    c.must(ct_measures(r,108.0,true) == 1,"The wall is not 108 in high")
+    let tops = 0u64
+    let hoods = 0u64
+    for b in ct_boxes(r)? {
+        if b.layer == "A-FLOR-CASE" && ct_near(b.high.y,38.0) && ct_near(b.low.y,36.5) { tops += 1 }
+        if b.layer == "A-EQPM" && ct_near(b.low.y,74.0) { hoods += 1 }
+    }
+    c.must(tops == 3,"The countertop is not drawn from 36 1/2 to 38 in on both sides of the grill and in the section")
+    c.must(hoods >= 1,"The hood does not start 74 in above the patio")
+    c.keeps([])
+}
+
+priv fn ct_shelf(mut c: ChangeCheck, r: ReadDrawing) fails { DrawingError } {
+    let shelves = 0u64
+    for b in ct_boxes(r)? {
+        if b.layer != "A-FLOR-CASE" { continue }
+        for above in [26.0f64,40.0,54.0] { if ct_is(b,15.0,36.0 + above,39.0,37.75 + above) { shelves += 1 } }
+    }
+    c.must(shelves == 3,"The elevation does not have shelves of one size 26, 40 and 54 in above the counter")
+    let crossed = false
+    for e in r.query(EntityQuery { layer:.Some("A-WALL-PATT"),kind:.Some("line") })? {
+        if e.geometry is .Line(a,b) {
+            let x = (a.x + b.x) / 2.0
+            let y = (a.y + b.y) / 2.0
+            if x > 15.0 && x < 39.0 && y > 90.0 && y < 91.75 { crossed = true }
+        }
+    }
+    c.must(!crossed,"The stucco is drawn over the new shelf")
+    c.keeps([])
+}
+
+priv fn ct_note(mut c: ChangeCheck) {
+    let notes = c.text("LOCATE ALL UNDERGROUND").value
+    for words in ["1. PROPERTY LINES","5. LOCATE ALL","6. CALL 811 TWO WORKING DAYS BEFORE DIGGING.","7. GRADE THE LOT","8. PUT EROSION",
+        "9. PROTECT","10. WORK IN","11. REPLACE ANY"] {
+        c.must(notes.contains(words),"The general notes do not have \"$words\"")
+    }
+    let old = 0.0f64
+    for t in c.before { if t.value == "LEGEND" { old = t.at.y } }
+    c.must(c.text("LEGEND").at.y < old - 0.1,"The legend has not moved down for the longer notes")
+    c.must(c.text("SQUARE FEET").at.y > 3.5,"The column of notes runs into the title block")
+    c.keeps(["PROPERTY LINES ARE DRAWN"])
+}
+
+priv fn ct_grade_row(mut c: ChangeCheck) {
+    let name = c.text("END OF FIXED GLASS")
+    let row = c.row(name)
+    c.must(row.len() == 2 && row[0] == "22.35\"" && row[1] == "+0.70\"","The new row does not read 22.35\" and +0.70\"")
+    // The rows are 0.328 in apart on a sheet at 1:12, and the box under them starts below the last.
+    let names = ["GRATE EDGE","SILL / REAR MIDPT.","END WALL MIDPT.","CLEAR CORNER","SEAT AT END WALL","SEAT AT REAR WALL","END OF FIXED GLASS"]
+    let levels = [c.text(n).at.y for n in names]
+    levels.sort()
+    let even = true
+    for i in 1..levels.len() { if !ct_near(levels[i] - levels[i - 1],3.936,0.02) { even = false } }
+    c.must(even,"The rows of the table are not evenly spaced")
+    c.must(c.text("SETTING OUT").at.y < levels[0] - 1.0,"The table runs into the notes under it")
+    c.must(c.text("CHECK FINISH FOR PONDING").at.y > 63.0,"The notes run off the sheet")
+    c.keeps([])
+}
+
+priv fn ct_office(mut c: ChangeCheck) {
+    c.never("BEDROOM 3")
+    c.never("BED 3")
+    let old = 0u64
+    for t in c.before { if t.value.contains("BEDROOM 3") || t.value.contains("BED 3") { old += 1 } }
+    c.must(c.count("OFFICE") == old,"${c.count("OFFICE")} texts say OFFICE, not the $old that named the bedroom")
+    c.must(c.count("BEDROOM 2") > 0,"Bedroom 2 has lost its name")
+    // The window list gives the escape opening of a bedroom's windows only.
+    c.keeps(["BEDROOM 3","BED 3","YES, 6.0 SF"])
+}
+
+priv fn ct_shed(mut c: ChangeCheck, before: ReadDrawing, r: ReadDrawing) fails { DrawingError } {
+    let shed = false
+    let house = false
+    for b in ct_boxes(r)? {
+        if b.layer == "C-BLDG" && ct_is(b,25.0,108.0,35.0,120.0) { shed = true }
+        if b.layer == "C-BLDG" && ct_is(b,24.0,30.0,76.0,79.0) { house = true }
+    }
+    c.must(shed,"No building is 10 by 12 ft with its northwest corner 25 ft from the west line, on the rear setback line")
+    c.must(house,"The residence has moved")
+    let named = false
+    for t in c.after { if t.value.contains("SHED") && t.space.is_empty() { named = true } }
+    c.must(named,"Nothing in the plan is labelled SHED")
+    c.must(ct_measures(r,25.0,false) == ct_measures(before,25.0,false) + 1,"No dimension gives the 25 ft to the west lot line")
+    c.must(ct_measures(r,20.0,true) == ct_measures(before,20.0,true) + 1,"No dimension gives the 20 ft to the rear lot line")
+    c.says("18.0% (40% MAX.)")
+    c.keeps(["17.1%","2,398 SF"])
+}
+
+priv fn ct_marks(list: [CtText], space: str) -> Vec<str> {
+    let marks: Vec<str> = []
+    for t in list {
+        if t.space == space && t.value.len() == 4 && (t.value.starts_with("1-") || t.value.starts_with("2-")) { marks.push(t.value.clone()) }
+    }
+    marks.sort()
+    marks
+}
+
+priv fn ct_tags(r: ReadDrawing) -> Vec<Point> fails { DrawingError } {
+    let out: Vec<Point> = []
+    for e in r.query(EntityQuery { kind:.Some("insert") })? {
+        if e.geometry is .Insert(place) {
+            if place.block == "WINDOW TAG" && !place.attributes.is_empty() && place.attributes[0].value == "A" { out.push(place.at) }
+        }
+    }
+    out
+}
+
+priv fn ct_window(mut c: ChangeCheck, before: ReadDrawing, r: ReadDrawing) fails { DrawingError } {
+    // Model space holds the first floor plan with its origin at x = 20000.
+    let tags = ct_tags(r)?
+    let there = false
+    for at in tags { if at.x > 20590.0 && at.x < 20640.0 && ct_near(at.y,156.0,3.0) { there = true } }
+    c.must(there,"The first floor plan has no window tagged A centered 5 ft north of the one in the study's east wall")
+    c.must(tags.len() == ct_tags(before)?.len() + 2,"The plan and the east elevation do not each have one more window tagged A")
+    let plans = ct_marks(c.after,"")
+    let listed = ct_marks(c.after,"A-601")
+    c.must(listed.len() == ct_marks(c.before,"A-601").len() + 1,"The window list does not have one more row")
+    c.must(std.text.join(plans," ") == std.text.join(listed," "),"The marks on the plans are not those of the window list")
+    let once = true
+    for i in 1..listed.len() { if listed[i] == listed[i - 1] { once = false } }
+    c.must(once,"Two windows have one mark")
+    let study = 0u64
+    let was = 0u64
+    for t in c.after { if t.space == "A-601" && t.value == "STUDY" { study += 1 } }
+    for t in c.before { if t.space == "A-601" && t.value == "STUDY" { was += 1 } }
+    c.must(study == was + 1,"The schedules do not give the study one more window")
+    let twelve = 0u64
+    for i in 1..c.after.len() { if c.after[i - 1].space == "A-601" && c.after[i - 1].value == "A" && c.after[i].value == "12" { twelve += 1 } }
+    c.must(twelve == 1,"The window types do not count 12 of type A")
+    c.keeps(["2-","1-","11"])
+}
+
+priv fn ct_one_of(value: str, list: [str]) -> bool {
+    for one in list { if one == value { return true } }
+    false
+}
+
+/// How large a dimension plots on a sheet: through the viewports that show it, or as it is.
+priv fn ct_plots(r: ReadDrawing, d: CtDimension, sheet: str) -> Vec<f64> {
+    let sizes: Vec<f64> = []
+    let length = if d.upright { (d.to.y - d.from.y).abs() } else { (d.to.x - d.from.x).abs() }
+    if d.space == sheet { return [length] }
+    if !d.space.is_empty() { return [] }
+    for layout in r.layouts() {
+        if layout.name != sheet { continue }
+        for v in layout.viewports {
+            let wide = v.width / v.ratio / 2.0
+            let high = v.height / v.ratio / 2.0
+            let shown = true
+            for p in [d.from,d.to] { if (p.x - v.view_center.x).abs() > wide || (p.y - v.view_center.y).abs() > high { shown = false } }
+            if v.on && shown { sizes.push(length * v.ratio) }
+        }
+    }
+    sizes
+}
+
+priv fn ct_section(mut c: ChangeCheck, before: ReadDrawing, r: ReadDrawing) {
+    let sheet = "C-101"
+    // The empty part of the sheet: right of the plan, left of the notes, above the vicinity map.
+    let title = c.text("SIDEWALK SECTION")
+    c.must(title.space == sheet && title.at.x > 20.5 && title.at.x < 28.0 && title.at.y > 14.7 && title.at.y < 23.5,
+        "The title is not in the empty space above the vicinity map")
+    let scaled = false
+    for t in c.after {
+        if t.space == sheet && t.value.contains("1\" = 1'") && t.at.y < title.at.y + 0.5 && t.at.y > title.at.y - 1.0 { scaled = true }
+    }
+    c.must(scaled,"The scale 1\" = 1'-0\" is not under the title")
+    let old = ct_dimensions(before)
+    let width = 0u64
+    let thick = 0u64
+    for d in ct_dimensions(r) {
+        let known = false
+        for o in old { if o.space == d.space && o.from.x == d.from.x && o.from.y == d.from.y && o.to.x == d.to.x && o.to.y == d.to.y { known = true } }
+        if known { continue }
+        let sizes = ct_plots(r,d,sheet)
+        c.must(sizes.len() == 1,"The dimension that reads ${d.reads} shows ${sizes.len()} times on the sheet")
+        if sizes.len() != 1 { continue }
+        let reads = d.reads.replace(" ","")
+        if !d.upright && ct_near(sizes[0],5.0) && ct_one_of(reads,["5'-0\"","5'","5.0'","5.00'","60\""]) { width += 1 }
+        if d.upright && ct_near(sizes[0],1.0 / 3.0) && ct_one_of(reads,["4\"","0'-4\"","4.0\""]) { thick += 1 }
+    }
+    c.must(width == 1,"No dimension reads 5 ft and plots 5 in long")
+    c.must(thick == 2,"$thick dimensions read 4 in and plot 1/3 in long, not 2")
+    let concrete = 0i64
+    let gravel = 0u64
+    for t in c.after { if t.value.contains("CONC") { concrete += 1 }; if t.value.contains("GRAVEL") { gravel += 1 } }
+    for t in c.before { if t.value.contains("CONC") { concrete -= 1 } }
+    c.must(concrete > 0 && gravel > 0,"The concrete and the gravel are not both labelled")
+    c.keeps([])
+}
