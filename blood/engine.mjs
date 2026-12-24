@@ -48,17 +48,14 @@ import { cliOptionsAPI } from "./cli-options.mjs";
 import { scalarAPI } from "./scalar-api.mjs";
 import { copyAPI } from "./copy-api.mjs";
 import { additionsAPI } from "./additions-api.mjs";
-import { editBuilderAPI } from "./edit-builder.mjs";
 import { pictureAPI } from "./picture-api.mjs";
 import { auxiliaryAPI } from "./auxiliary-api.mjs";
 import { markupAPI } from "./markup-api.mjs";
-import { authorAPI } from "./author-api.mjs";
 import { dimensionAPI } from "./dimension-api.mjs";
 import { pngInputAPI } from "./png-input.mjs";
 import { sheetPreviewAPI } from "./sheet-preview.mjs";
 import { briefAPI } from "./brief.mjs";
 import { cliPlanAPI } from "./cli-plan.mjs";
-import { revisionKitAPI } from "./revision-kit.mjs";
 import { cliFontsAPI } from "./cli-fonts.mjs";
 import { cliWorkbookAPI } from "./cli-workbook.mjs";
 import { cliDocsAPI } from "./cli-docs.mjs";
@@ -226,7 +223,6 @@ export function createEngine(call) {
   }
 
   const editDxf = (bytes, edit, read) => editDXF(bytes, edit, read, call);
-  const author = authorAPI(call);
   const preview = previewAPI(call, tsdraft);
   const codes = paragraphAPI(call);
   const plots = plotAPI(call);
@@ -287,17 +283,14 @@ export function createEngine(call) {
     ...cliDocsAPI(call),
     ...cliWorkbookAPI(call),
     ...cliFontsAPI(call),
-    ...revisionKitAPI(call),
     ...cliPlanAPI(call),
     ...briefAPI(call),
     ...sheetPreviewAPI(call),
     ...pngInputAPI(call),
     ...dimensionAPI(call),
-    ...author,
     ...markupAPI(call),
     ...auxiliaryAPI(call),
     ...pictureAPI(call),
-    ...editBuilderAPI(call, author.DrawingBuilder, preview.editedRead),
     ...additionsAPI(call),
     ...copyAPI(call),
     ...cliOptionsAPI(call),

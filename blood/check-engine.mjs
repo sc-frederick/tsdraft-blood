@@ -189,7 +189,11 @@ async function checkedEngine(call) {
   assert.deepEqual(engine.heldByBlock([tag]), reference.heldByBlock([tag]));
   assert.deepEqual(scalar, [6, 7]);
 
-  const drawing = reference.createDrawing({ units: "in" }).line([0, 0], [3, 4]).build();
+  // Drawings and edits are built in TypeScript, one small call at a time.
+  for (const name of ["createDrawing", "DrawingBuilder", "editDrawing", "statementCall"])
+    assert.equal(engine[name], reference[name], name + " must stay in TypeScript");
+
+  const drawing = engine.createDrawing({ units: "in" }).line([0, 0], [3, 4]).build();
 
   const read = await engine.readDXF(new TextEncoder().encode(reference.toDXF(drawing)), {
     geometry: true,
@@ -198,7 +202,7 @@ async function checkedEngine(call) {
   const header = { name: "new", file: "base.dxf", sha256: read.sha256 };
   const revise = (e) => e.model((m) => m.layer("0", () => m.line([2, 3], [4, 5])));
   const edit = engine.editDrawing(header, revise).build(read);
-  assert.deepEqual(built, [129], "edits must use the registered builder");
+  assert.deepEqual(built, [], "building must not call Blood");
   assert.deepEqual(edit, reference.editDrawing(header, revise).build(read));
 
   checkDXFR12(engine, call);
