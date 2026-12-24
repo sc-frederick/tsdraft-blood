@@ -2,8 +2,7 @@
 // detached format-0 entities. No mutation until every copy has succeeded.
 namespace tsdraft
 
-priv fn sdk_copy_shape(command: std.json.DocNode, read: std.json.DocNode) -> str fails { DrawingError } {
-    if command.get("problem") is .Some(p) { fail drawing_error(p.as_str() ?? "Invalid row") }
+priv fn sdk_copy_shape(d: DrawingBuilder, command: std.json.DocNode, read: std.json.DocNode) -> str fails { DrawingError } {
     let method = cad_str(command,"method")
     let layer = cad_str(command,"layer")
     let args = cad_field(command,"args")
@@ -30,20 +29,23 @@ priv fn sdk_copy_shape(command: std.json.DocNode, read: std.json.DocNode) -> str
         let doc = read_json(request.json())?
         raw = if method == "polyline" { ab_path(doc.root())? } else { ab_text(doc.root())? }
     } else {
-        let d = DrawingBuilder { units:"in", dxf:"R2018", scale:"1", current:layer }
+        let one = DrawingBuilder { units:"in", dxf:"R2018", scale:"1", current:layer }
         let origin = sdk_xy(first)
         match method {
-            "line" => put_line(mut d,Line { from:origin,to:sdk_xy(args.at(1) ?? args) })?,
-            "circle" => put_circle(mut d,Circle { center:origin,radius:cad_at(args,1) })?,
-            "arc" => put_arc(mut d,Arc { center:origin,radius:cad_at(args,1),start_angle:cad_at(args,2),end_angle:cad_at(args,3) })?,
-            "ellipse" => put_ellipse(mut d,Ellipse { center:origin,major_axis:sdk_xy(args.at(1) ?? args),ratio:cad_at(args,2) })?,
+            "line" => put_line(mut one,Line { from:origin,to:sdk_xy(args.at(1) ?? args) })?,
+            "circle" => put_circle(mut one,Circle { center:origin,radius:cad_at(args,1) })?,
+            "arc" => put_arc(mut one,Arc { center:origin,radius:cad_at(args,1),start_angle:cad_at(args,2),end_angle:cad_at(args,3) })?,
+            "ellipse" => put_ellipse(mut one,Ellipse { center:origin,major_axis:sdk_xy(args.at(1) ?? args),ratio:cad_at(args,2) })?,
             _ => fail drawing_error("Unsupported schedule copy $method")
         }
-        raw = d.model[0].clone()
+        raw = one.model[0].clone()
     }
     let pen = DxJson {}
     for field in ["color","transparency","linetype","lineweight","linetypeScale"] {
-        eb_copy(mut pen,options,field)
+        // An entity may name its linetype in a case of its own.
+        if field != "linetype" { eb_copy(mut pen,options,field); continue }
+        let line = author_linetype(d,cad_str(options,field,"ByLayer"))?
+        if !line.is_empty() { pen.put(field,line) }
     }
     if pen.fields.is_empty() { return raw }
     "${raw[0..raw.len()-1]},${pen.fields}}"
@@ -64,18 +66,9 @@ priv fn sdk_copy_held(mut d: DrawingBuilder, command: std.json.DocNode) fails { 
     }
 }
 
-priv fn sdk_copies_held(e: EditBuilder, plan: std.json.DocNode, layout: str) fails { DrawingError } {
-    let d = sdk_scope(e,layout,"in")?.drawing.clone()
-    let list = cad_field(plan,"copies")
-    let it = list.elems()
-    while it.next(list) is .Some(command) {
-        sdk_copy_held(mut d,command) catch {
-            DrawingError { message, rule, .. } => {
-                let which = if plan.get("statements").is_some() { "${cad_str(command,"handle")} is not copied: " } else { "" }
-                fail refusal(rule,"row: $which$message")
-            }
-        }
-    }
+priv fn sdk_copy_drawn(mut d: DrawingBuilder, command: std.json.DocNode, read: std.json.DocNode) -> str fails { DrawingError } {
+    if d.standard.is_some() { sdk_copy_held(mut d,command)? }
+    sdk_copy_shape(d,command,read)?
 }
 
 priv fn sdk_space(e: EditBuilder, layout: str) -> str fails { DrawingError } {
@@ -94,8 +87,10 @@ priv fn sdk_row_plan(mut e: EditBuilder, raw: str, revision: bool) fails { Drawi
     if e.statements.len()+items.len() > 100000 || e.extra.items+copies.len() > EDIT_ADDITIONS {
         fail drawing_error("Too many schedule statements or additions")
     }
-    if e.standard.is_some() && copies.len() != 0 {
-        sdk_copies_held(e,plan,sdk_space(e,cad_str(plan,"space",cad_str(plan,"layout")))?)?
+    let scope = DrawingBuilder { units:"in", dxf:"R2018", scale:"1" }
+    if copies.len() != 0 {
+        let layout = sdk_space(e,cad_str(plan,"space",cad_str(plan,"layout")))?
+        scope = sdk_scope(e,layout,"in")?.drawing.clone()
     }
     let handles = e.handles
     let size = e.size
@@ -113,7 +108,13 @@ priv fn sdk_row_plan(mut e: EditBuilder, raw: str, revision: bool) fails { Drawi
     let read = sdk_held(e)?
     let scan = copies.elems()
     while scan.next(copies) is .Some(c) {
-        let entity = sdk_copy_shape(c,read.root())?
+        if c.get("problem") is .Some(p) { fail drawing_error(p.as_str() ?? "row: refused") }
+        let entity = sdk_copy_drawn(mut scope,c,read.root()) catch {
+            DrawingError { message, rule, .. } => {
+                let which = if plan.get("statements").is_some() { "${cad_str(c,"handle")} is not copied: " } else { "" }
+                fail refusal(rule,"row: $which$message")
+            }
+        }
         copy_bytes += entity.len()
         if size+copy_bytes > 16777216 { fail drawing_error("The edit exceeds 16 MiB") }
         additions.push(move entity)
