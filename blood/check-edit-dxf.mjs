@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import kitchen from "../examples/outdoor-kitchen.ts";
 import site from "../examples/site-plan.ts";
 import { createDrawing, dxfEditor, editDrawing, editDXF, EditError, toDXF } from "../src/index.ts";
-import { editDXF as adapt } from "./edit-dxf.mjs";
 
 const encoder = new TextEncoder();
 
@@ -107,18 +106,6 @@ export async function checkEditDXF(engine) {
     read,
     plan(read, (e) => e.erase("FFFFFFFF")),
   );
-
-  // Exercise an optional call declining the plan, as for an oversized file.
-  let calls = 0;
-
-  const fallback = adapt(bytes, mixed, read, (symbol, _input, _capacity, optional) => {
-    assert.equal(symbol, "tsdraft_edit_dxf");
-    assert.equal(optional, true);
-    calls++;
-  });
-
-  assert.equal(calls, 1);
-  assert.deepEqual(fallback, changed);
 
   // Editing an xref's layer also patches the header. Its new $VISRETAIN
   // shifts the seed. Padding after the name defeats the second lookup.

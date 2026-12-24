@@ -78,7 +78,8 @@ export async function checkIterableReads(call, identities) {
   let decline = false;
 
   const engine = createAdapters((name, ...args) => {
-    const importing = name.startsWith("tsdraft_import_");
+    // One call of every read: the import of a DXF, and the digest of a DWG.
+    const importing = name.startsWith("tsdraft_import_") || name === "tsdraft_sha256";
 
     if (name === "tsdraft_dxf_read" && args[0][0] === 0) batches++;
 
@@ -90,7 +91,7 @@ export async function checkIterableReads(call, identities) {
 
     const result = call(name, ...args);
 
-    if (importing && result?.length > 4) hits.push(name);
+    if (importing && result?.length > 4) hits.push(name.replace(/_(geometry|with)$/, ""));
 
     return result;
   });
@@ -100,49 +101,43 @@ export async function checkIterableReads(call, identities) {
     const file = Buffer.from(dwg ? toDWG(drawing) : toDXF(drawing));
     const read = dwg ? engine.readDWG : engine.readDXF;
     const reference = dwg ? readDWG : readDXF;
-    const symbol = "tsdraft_import_" + format;
+    const symbol = dwg ? "tsdraft_sha256" : "tsdraft_import_dxf";
 
-    async function compare(make, suffix) {
+    async function compare(make, answered = true) {
       const expected = await reference(...make());
       hits = [];
       attempts = 0;
       batches = 0;
       const actual = await read(...make());
-      assert.deepEqual(hits, suffix === undefined ? [] : [symbol + suffix]);
+      assert.deepEqual(hits, answered ? [symbol] : []);
       assert.deepEqual(actual, expected);
       identities(expected, actual, format + " stream");
     }
 
-    await compare(() => [pieces(file)], dwg ? "" : "_with");
+    await compare(() => [pieces(file)]);
     assert.equal(batches, 0, "a completed import must not also run the body scanner");
-    await compare(() => [pieces(file), { geometry: true }], dwg ? "_geometry" : "_with");
-    await compare(() => [pieces(file), { geometry: true, fieldText: false }], "_with");
-    await compare(
-      () => [
-        pieces(file),
-        {
-          geometry: true,
-          only: { layouts: ["a", "B"], areas: [PART_AREA] },
-          blocks: ["00a", "b", "A"],
-        },
-      ],
-      "_with",
-    );
-
-    await compare(
-      () => {
-        const options = { geometry: false };
-
-        async function* changing() {
-          yield file.subarray(0, 30);
-          options.geometry = true;
-          yield* pieces(file.subarray(30));
-        }
-
-        return [changing(), options];
+    await compare(() => [pieces(file), { geometry: true }]);
+    await compare(() => [pieces(file), { geometry: true, fieldText: false }]);
+    await compare(() => [
+      pieces(file),
+      {
+        geometry: true,
+        only: { layouts: ["a", "B"], areas: [PART_AREA] },
+        blocks: ["00a", "b", "A"],
       },
-      dwg ? "_geometry" : "_with",
-    );
+    ]);
+
+    await compare(() => {
+      const options = { geometry: false };
+
+      async function* changing() {
+        yield file.subarray(0, 30);
+        options.geometry = true;
+        yield* pieces(file.subarray(30));
+      }
+
+      return [changing(), options];
+    });
 
     // The engine's DXF method has always adopted the reference reader's
     // promise. DWG and its reference both await the document directly.
@@ -155,10 +150,12 @@ export async function checkIterableReads(call, identities) {
           await observed(baseline, file, failure, plain),
         );
 
-    decline = true;
-    await compare(() => [pieces(file), { geometry: true }]);
-    assert.equal(attempts, 1);
-    decline = false;
+    if (!dwg) {
+      decline = true;
+      await compare(() => [pieces(file), { geometry: true }], false);
+      assert.equal(attempts, 1);
+      decline = false;
+    }
 
     for (const value of [null, { length: 2 ** 30 + 1 }]) {
       const events = [];
@@ -182,10 +179,10 @@ export async function checkIterableReads(call, identities) {
 
     if (dwg) {
       const siteBytes = toDWG(site);
-      await compare(() => [pieces(siteBytes), { geometry: true }], "_geometry");
-      assert.equal(attempts, 1, "a small compressed DWG should need only one parse");
-      await compare(() => [pieces(siteBytes), { geometry: true, fieldText: false }], "_with");
-      assert.equal(attempts, 1, "DWG options should use the same initial capacity");
+      await compare(() => [pieces(siteBytes), { geometry: true }]);
+      assert.equal(attempts, 1, "a DWG should need only one parse");
+      await compare(() => [pieces(siteBytes), { geometry: true, fieldText: false }]);
+      assert.equal(attempts, 1, "a DWG with options should need only one parse");
 
       // The last writes to a held view win, even after its yield.
       await compare(() => {
@@ -197,16 +194,16 @@ export async function checkIterableReads(call, identities) {
         }
 
         return [mutable()];
-      }, "");
+      });
       // A producer may supply array-like parts accepted by Uint8Array.set.
-      await compare(() => [[Array.from(file.subarray(0, 6)), file.subarray(6)]], "");
+      await compare(() => [[Array.from(file.subarray(0, 6)), file.subarray(6)]]);
       hits = [];
       const truncated = file.subarray(0, 100);
       assert.deepEqual(
         await rejected(read, pieces(truncated)),
         await rejected(reference, pieces(truncated)),
       );
-      assert.deepEqual(hits, []);
+      assert.deepEqual(hits, [symbol]);
     } else {
       async function* batched() {
         yield file;
@@ -216,14 +213,14 @@ export async function checkIterableReads(call, identities) {
       // the model must both refer to those bytes.
       const padded = Buffer.concat([Buffer.alloc(7), file, Buffer.alloc(9)]).subarray(7, -9);
 
-      await compare(() => [padded], "");
-      await compare(() => [padded, { geometry: true }], "_geometry");
-      await compare(() => [batched(), { geometry: true }], "_with");
+      await compare(() => [padded]);
+      await compare(() => [padded, { geometry: true }]);
+      await compare(() => [batched(), { geometry: true }]);
       assert.equal(attempts, 1);
       assert.equal(batches, 0, "a large batch should import without replaying its groups");
 
       decline = true;
-      await compare(() => [batched(), { geometry: true }]);
+      await compare(() => [batched(), { geometry: true }], false);
       assert.equal(attempts, 1);
       assert.ok(batches > 0, "a refused batch must replay through the scanner");
       decline = false;
@@ -248,7 +245,7 @@ export async function checkIterableReads(call, identities) {
           yield source.subarray(-22);
         }
 
-        await compare(() => [split(), { geometry: true }], "_with");
+        await compare(() => [split(), { geometry: true }]);
       }
 
       // An ENDSEC inside a header value cannot terminate discovery.
@@ -262,7 +259,7 @@ export async function checkIterableReads(call, identities) {
         yield embedded;
       }
 
-      await compare(() => [oneChunk(), { geometry: true }], "_with");
+      await compare(() => [oneChunk(), { geometry: true }]);
 
       const head = Buffer.from("0\nSECTION\n2\nENTITIES\n0\nPOINT\n10\n2\n20\n3\n");
       const end = Buffer.from("0\nENDSEC\n0\nEOF\n");
@@ -278,7 +275,7 @@ export async function checkIterableReads(call, identities) {
         }
 
         return [reused(), { geometry: true }];
-      }, "_with");
+      });
 
       // A value in many pieces must not send Blood the line again for each.
       async function* large() {
@@ -289,7 +286,7 @@ export async function checkIterableReads(call, identities) {
         yield end;
       }
 
-      await compare(() => [large(), { geometry: true }], "_with");
+      await compare(() => [large(), { geometry: true }]);
       assert.equal(attempts, 1);
       assert.equal(batches, 0, "a long stream is still one import");
 

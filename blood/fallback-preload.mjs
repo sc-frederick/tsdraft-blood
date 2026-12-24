@@ -30,6 +30,7 @@ const jobs = new Set([
 const helpers = new Set([
   "callsite.ts:callOf",
   "edit/model.ts:statementCall",
+  "papers.ts:paperInfo",
   "paragraphs.ts:withLayoutBackend",
   "raster.ts:base64",
   "raster.ts:base64Length",
@@ -41,7 +42,16 @@ const helpers = new Set([
   "text-font.ts:textInk",
 ]);
 
-const isHelper = (label) => label.startsWith("guards.ts:") || helpers.has(label);
+// The part of a job that TypeScript owns. Blood finds a file's records and digest and decodes a
+// DWG's, and TypeScript makes the edit or the read from them. See owners.md.
+const owned = new Set([
+  "edit/dxf.ts:editDXFWith",
+  "read/dwg/reader.ts:readDWGBytes",
+  "read/dwg/reader.ts:readDWGDocument",
+]);
+
+const isHelper = (label) =>
+  label.startsWith("guards.ts:") || helpers.has(label) || owned.has(label);
 
 const isFunction = (value) =>
   value instanceof Function && !/^class\b/.test(Function.prototype.toString.call(value));

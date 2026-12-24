@@ -464,7 +464,7 @@ function reading(
     }),
   };
 
-  const sha256 = hashBytes(file);
+  const sha256 = objectReader?.sha256?.(file) ?? hashBytes(file);
 
   const container =
     number < R2004
@@ -638,6 +638,9 @@ function reading(
 
   return { read, document, decoded: budget.units - budget.left };
 }
+
+/** The kinds of which a read without geometry needs only the fields every entity has. */
+const LINEWORK: ReadonlySet<string> = new Set(["LINE", "LWPOLYLINE", "HATCH", "ARC", "CIRCLE"]);
 
 /** A field's string the reader does not hold: longer than `FIELD_STRING`, or past `FIELD_CHARS`. */
 const TOO_LONG = Symbol("too long");
@@ -1368,6 +1371,7 @@ class DwgReader {
     i: number | undefined,
     fields?: readonly Field[],
     whole = true,
+    common?: readonly Field[],
   ): DecodedObject | undefined {
     if (i === undefined || this.#seen[i]) return undefined;
     this.#seen[i] = 1;
@@ -1389,6 +1393,7 @@ class DwgReader {
       whole,
       this.#budget,
       this.#objectReader,
+      common,
     );
 
     if (decoded.problem !== undefined || !decoded.rec) {
@@ -2838,15 +2843,7 @@ class DwgReader {
     // A partial read first needs the viewports, the blocks an insert may show and the text
     // fields. Plain linework in a space contributes to none of these. The final pass still
     // decodes and checks every record, even one outside every window.
-    if (
-      this.#findingWindows &&
-      space &&
-      (kind === "LINE" ||
-        kind === "LWPOLYLINE" ||
-        kind === "HATCH" ||
-        kind === "ARC" ||
-        kind === "CIRCLE")
-    ) {
+    if (this.#findingWindows && space && LINEWORK.has(kind)) {
       this.#seen[i] = 1;
 
       return;
@@ -2888,7 +2885,9 @@ class DwgReader {
           (kind === "DIMENSION" ? DIMENSION_START : ENTITY_COMMON));
 
     const whole = fields !== ENTITY_COMMON && fields !== DIMENSION_START && !modeler && !ole;
-    const decoded = this.#decoded(i, fields, whole);
+    const target_ = this.#target(space, block);
+    const common = !target_ && LINEWORK.has(kind) ? ENTITY_COMMON : undefined;
+    const decoded = this.#decoded(i, fields, whole, common);
 
     if (!decoded?.rec) return;
     const rec = this.#restored(decoded.rec, kind, own);
@@ -2934,7 +2933,6 @@ class DwgReader {
     if (!known) add(this.#unread.entities, kind);
 
     if (space) this.#count(space, rec, kind, own, layer);
-    const target_ = this.#target(space, block);
 
     switch (kind) {
       case "INSERT":

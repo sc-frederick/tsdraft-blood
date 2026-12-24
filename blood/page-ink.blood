@@ -42,7 +42,15 @@ priv struct PageWriter {
     resources: std.bytes.Bytes = std.bytes.Bytes.new()
     missing: str = ""
     absent: Set<u32> = Set.new()
+    // The layer of the marked content open: where its name is, and its object.
     open: u64 = 0
+    open_number: u32 = 0
+    // The objects of the layers with long names, by where in the page the name is.
+    long_names: Map<u64, u32> = Map.new()
+    // How many bytes of pixels the file's images took so far.
+    image_bytes: u64 = 0
+    // The pictures hold unpaired surrogates, each written as one of PAGE_LONE.
+    lone: bool = false
     document: bool = false
     embeds: PageFonts = PageFonts {}
     paint: PagePaint = PagePaint {}
@@ -52,7 +60,6 @@ priv struct PageWriter {
     images: Vec<PageImage> = []
     image_cache: Map<str,PageImage> = Map.new()
     image_count: u64 = 0
-    image_bytes: u64 = 0
 }
 
 // Reserve on first use in the document, list on first use on this page.
@@ -72,13 +79,13 @@ priv fn page_close(mut w: PageWriter, mut out: std.bytes.Bytes) {
     if w.open != 0 {
         out.push_bytes(b"EMC\n")
         w.open = 0
+        w.open_number = 0
     }
 }
 
-priv fn page_layer_number(mut w: PageWriter, name: str) -> u32 fails { PageError } {
+priv fn page_layer_number(mut w: PageWriter, name: str) -> u32 {
     let number = w.layers.get(name) ?? 0
     if number == 0 {
-        if w.layers.len() >= 16384 { fail PageError {} }
         number = w.next
         w.next += 1
         w.layers.insert(name.clone(), number)
@@ -92,15 +99,22 @@ priv fn page_layer_number(mut w: PageWriter, name: str) -> u32 fails { PageError
 
 priv fn page_mark(mut w: PageWriter, mut out: std.bytes.Bytes, data: [u8], span: u64) fails { PageError } {
     if span == w.open { return }
-    if span != 0 && w.open != 0 && std.bytes.eq(page_bytes(data, span), page_bytes(data, w.open)) { return }
-    page_close(mut w, mut out)
-    if span == 0 { return }
+    if span == 0 { page_close(mut w, mut out); return }
     let raw = page_bytes(data, span)
-    // Avoid work proportional to a long inherited layer name per mark.
-    if raw.len() > 4096 { fail PageError {} }
-    let name = page_str(raw)?
-    let number = page_layer_number(mut w,name)?
+    // A group's name can be long and its marks many, so read it once.
+    let long = raw.len() > 256
+    let number = if long { w.long_names.get(span) ?? 0 } else { 0 }
+    if number == 0 {
+        if w.open != 0 && std.bytes.eq(raw, page_bytes(data, w.open)) { return }
+        let name = page_str(raw)?
+        number = page_layer_number(mut w,name)
+        if long { w.long_names.insert(span, number) }
+    }
+    // One name can be escaped in two ways.
+    if number == w.open_number { return }
+    page_close(mut w, mut out)
     w.open = span
+    w.open_number = number
     out.push_bytes(b"/OC /oc")
     page_reference(mut w, mut out, number)
     out.push_bytes(b" BDC\n")
@@ -174,8 +188,13 @@ priv fn page_rgb_operator(mut out: std.bytes.Bytes, value: u32, stroke: bool) {
 }
 
 priv fn page_width(mut w: PageWriter, mut out: std.bytes.Bytes, v: f64) fails { PageError } {
-    if !(v.abs() < 4503599627370.496) { fail PageError {} }
-    let width = fixed_magnitude(v.abs(), 1000.0)
+    if !(v.abs() < 1e15) { fail PageError { kind: .Number, value: v } }
+    // Past 2^52 thousandths each number is written in full.
+    let width = if v.abs() < 4503599627370.496 { fixed_magnitude(v.abs(), 1000.0) } else {
+        let text = ""
+        std.text.push_f64_trimmed(mut text, v, 3)
+        (std.num.parse_f64(text) ?? v).to_bits()
+    }
     if width == w.pen.width { return }
     w.pen.width = width
     pdf_push_coord(mut out, v)
@@ -184,7 +203,7 @@ priv fn page_width(mut w: PageWriter, mut out: std.bytes.Bytes, v: f64) fails { 
 
 @inline
 priv fn page_coordinate(mut out: std.bytes.Bytes, value: f64) fails { PageError } {
-    if !(value.abs() < 1e15) { fail PageError {} }
+    if !(value.abs() < 1e15) { fail PageError { kind: .Number, value } }
     pdf_push_coord(mut out, value)
 }
 

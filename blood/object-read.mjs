@@ -1,8 +1,9 @@
-import { fieldReader } from "./object-read-fields.mjs";
+import { directories, Directory, fieldReader } from "./object-read-fields.mjs";
 import { BitReader } from "../src/read/dwg/bits.ts";
 import { R2010 } from "../src/read/dwg/schema.ts";
 
 const symbol = "tsdraft_object_read";
+const decoder = new TextDecoder();
 const windowSize = 32 * 1024;
 const batch = 1024;
 
@@ -44,6 +45,11 @@ export function objectReader(call) {
     let next = 0;
     let stop = 0;
     let records;
+    const directory = new Directory();
+    directories.set(data, directory);
+
+    const typeAt = (p) =>
+      format.version >= R2010 ? records.getUint16(p + 12, true) : records.getInt16(p + 12, true);
 
     function fill(i, base) {
       first = i;
@@ -63,6 +69,15 @@ export function objectReader(call) {
       view.setUint32(5, count, true);
       input.set(data.subarray(base, stop), start);
       records = viewOf(call(symbol, input.subarray(0, start + stop - base), stride * count));
+
+      for (let k = 0; k < count; k++) {
+        const p = stride * k;
+        const header = records.getUint8(p + 14);
+        const { offset } = entryAt(first + k);
+        const end = offset + header + records.getUint32(p, true) + 2;
+
+        if (header && end <= data.length) directory.add(offset, end, typeAt(p));
+      }
     }
 
     function checkLarge(start, end) {
@@ -102,10 +117,7 @@ export function objectReader(call) {
         size,
         dataStart,
         handleStreamBits: Number(records.getBigUint64(p + 4, true)),
-        type:
-          format.version >= R2010
-            ? records.getUint16(p + 12, true)
-            : records.getInt16(p + 12, true),
+        type: typeAt(p),
         crcOk: end + 2 <= stop ? flags < 128 : checkLarge(offset, end),
         bytes: data.subarray(offset, end + 2),
         reader: new BitReader(data, dataStart * 8 + (flags & 127), end * 8),
@@ -114,5 +126,7 @@ export function objectReader(call) {
     };
   }
 
-  return { mapPart, frames, decode: fieldReader(call) };
+  const sha256 = (file) => decoder.decode(call("tsdraft_sha256", file, 64));
+
+  return { mapPart, frames, sha256, ...fieldReader(call) };
 }

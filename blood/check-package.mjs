@@ -327,8 +327,7 @@ export { createSession, toPNG, fromBytes, dxf };
     const callbacks = { fonts:{}, missing() {} };
     assert.deepEqual(api.svgToPDF(pictures, callbacks), original.svgToPDF(pictures, callbacks));
     assert.deepEqual(api.svgToPDF([special], callbacks), original.svgToPDF([special], callbacks));
-    // A drawing with an accessor is not packed whole. Its PDF is the one caller
-    // left of the renderer that draws a sheet's marks in Blood.
+    // A drawing with an accessor is not packed whole. toSVG draws its sheets.
     const accessor = { ...sheet, get entities() { return sheet.entities; } };
     assert.deepEqual(api.toPDF(accessor), original.toPDF(sheet));
     const paragraph = { value: "Height: 8", height: 0.1, width: 4 };
@@ -360,27 +359,22 @@ export { createSession, toPNG, fromBytes, dxf };
 
   for (const name of [
     "output",
-    "rewrite_dxf",
+    "dxf_document",
+    "sha256",
     "rewrite_dwg",
-    "render",
     "dwg",
     "lint",
-    "vectors",
     "plot",
     "fields",
     "object_read",
     "quick",
     "handles",
-    "edit_dxf",
-    "operators",
-    "path",
     "dxf_r2018",
     "dxf_read",
     "sections",
     "container",
     "read_container",
     "pdf",
-    "svg_parse",
     "brief",
     "cli_plan",
     "cli_fonts",
@@ -391,6 +385,9 @@ export { createSession, toPNG, fromBytes, dxf };
   ]) {
     assert.ok(reached.has("tsdraft_" + name), "Installed package missed " + name);
   }
+
+  // toSVG draws single pictures in TypeScript.
+  assert.ok(!reached.has("tsdraft_render"), "A picture went to Blood's renderer");
 
   // The library answers small questions itself. See owners.md.
   for (const name of ["scalar", "measure", "curves", "paragraph", "paragraph_layout", "geometry"])
@@ -456,12 +453,9 @@ export default sheet.build();
     assert.ifError(job.error);
     assert.equal(job.status, 0, String(job.stderr));
     assert.deepEqual(JSON.parse(String(job.output[3])), JSON.parse(read(type + ".json")));
-    assert.ok(
-      read("calls")
-        .split("\n")
-        .includes("tsdraft_import_" + type + "_with"),
-      type + " worker skipped Blood",
-    );
+    // Blood reads a DWG's objects for the library's reader, and a DXF whole.
+    const symbol = type === "dwg" ? "tsdraft_object_read" : "tsdraft_import_dxf_with";
+    assert.ok(read("calls").split("\n").includes(symbol), type + " worker skipped Blood");
   }
 
   write("calls", "");
@@ -570,12 +564,7 @@ export default sheet.build();
     }
   }
 
-  assert.ok(
-    plotted.includes("tsdraft_output") || plotted.includes("tsdraft_render"),
-    "the installed CLI used a Blood renderer",
-  );
-
-  for (const name of ["tsdraft_vectors", "tsdraft_pdf"]) {
+  for (const name of ["tsdraft_output", "tsdraft_plot", "tsdraft_pdf"]) {
     assert.ok(plotted.includes(name), "Installed CLI missed " + name);
   }
 

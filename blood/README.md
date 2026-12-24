@@ -87,8 +87,8 @@ favor one side. Each is 1.3 times the highest ratio in two or three runs of the
 same code. Such runs have differed by 12%, so less room would fail at random. A
 limit catches a job that gets clearly slower, such as the builder going back
 through Blood, and not a few percent. For those, time both versions in turn on
-one machine. `lintEdit`, `checkDrawingRead` and `checkEditedCopy` are measured
-but have no limit yet.
+one machine. `editDXF`, `lintEdit`, `checkDrawingRead` and `checkEditedCopy` are
+measured but have no limit yet.
 
 A change that makes a job faster should lower its limit in the same PR, or the
 gain can be lost without anyone noticing. Once CI has run twice on that code, on
@@ -761,10 +761,17 @@ application needs a bundler that handles them. The comparison tests run in Node.
 It defaults to level 5. For a custom level use `deflate: bytes => draft.deflatePDF(bytes, 3)`.
 Leaving out `deflate` keeps the original plain streams. A custom callback,
 including Node's `deflateSync`, retains control over the compressed bytes.
-For standard vector sheets, `draft.svgToPDF` with plain streams or
-`deflate: draft.deflatePDF` can plot the [entire document](document.blood)
-in one call. Fonts, missing-character callbacks and unsupported features
-use the general page writer.
+`draft.svgToPDF` plots the [entire document](document.blood) in one call, and
+gives the bytes or the error of `src/pdf.ts` for any picture. A `deflate` or
+`missing` of the caller runs after that call, on the objects Blood hands back.
+TypeScript plots a set of more than 256 MiB, before compression, of SVG and
+fonts, page content, decoded photos or finished file, so Blood's copies stay
+within Wasm's memory. It also plots with a font map that has getters or is a
+proxy, since it asks only for the fonts the sheets name. Only Node can tell a
+proxy from a plain map, so in a browser a proxy is asked for every font it lists.
+`draft.toPDF` draws and plots in one call as well. A drawing that JSON can't
+carry, or that has an error, is drawn by TypeScript's `toSVG` and plotted from
+those pictures.
 
 ## Plot a saved drawing from npm
 

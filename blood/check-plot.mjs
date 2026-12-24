@@ -17,7 +17,7 @@ import permit, { xrefs } from "../examples/plan-set/set.ts";
 const binary = fileURLToPath(new URL("./dist/tsdraft-blood", import.meta.url));
 const directory = mkdtempSync(join(tmpdir(), "blood-plot-"));
 
-function run(args, input = "", ok = true, command = "pdf") {
+function run(args, input = "", ok = true, command = "pdf", message = /tsdraft-blood/) {
   const { status, stdout, stderr } = spawnSync(binary, [command, ...args], {
     input,
     maxBuffer: 32 * 1024 * 1024,
@@ -27,7 +27,7 @@ function run(args, input = "", ok = true, command = "pdf") {
 
   if (!ok) {
     assert.equal(stdout.length, 0, "a rejected sheet must not leave a partial PDF");
-    assert.match(stderr.toString(), /tsdraft-blood/);
+    assert.match(stderr.toString(), message);
   }
 
   return stdout;
@@ -79,7 +79,13 @@ function check(sheets, title) {
     }),
   );
   assert.equal(index, streams.length);
-  run([files[0], "-"], sheets[0].replace("</svg>", "<unknown/></svg>"), false);
+  run(
+    [files[0], "-"],
+    sheets[0].replace("</svg>", "<unknown/></svg>"),
+    false,
+    "pdf",
+    /malformed vector content on sheet 2/,
+  );
 
   return compressed;
 }

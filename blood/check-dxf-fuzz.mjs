@@ -1,5 +1,6 @@
 // Read broken DXF files with Blood and with TypeScript, and expect the same
-// read or the same error. Blood must answer every one of them itself.
+// read or the same error, and the same list of records for an edit. Blood must
+// answer every one of them itself.
 //
 //   node --experimental-ffi check-dxf-fuzz.mjs                  20 s of each backend
 //   node --experimental-ffi check-dxf-fuzz.mjs --seed 7 --seconds 300 --backend native
@@ -9,12 +10,15 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { parseArgs } from "node:util";
+import { isDeepStrictEqual, parseArgs } from "node:util";
 import { deserialize, serialize } from "node:v8";
 import { isObjectOrArray } from "../src/guards.ts";
 import { createDrawing, fromJSON, readDXF, ReadError, toDXF } from "../src/index.ts";
+import { dxfFile } from "../src/edit/dxf.ts";
 import { mutate, random, seedFiles } from "../test/read-fuzz.ts";
+import { frameData } from "../test/ole-drawing.ts";
 import { cadFixtures } from "./check-cad-dxf.mjs";
+import { dxfEdits } from "./edit-dxf.mjs";
 import { createEngine } from "./engine.mjs";
 import { nativeEngine } from "./native.mjs";
 import { wasmEngine } from "./wasm.mjs";
@@ -90,6 +94,22 @@ function bend(bytes, next) {
   }
 
   return new Uint8Array(Buffer.from(pairs.map((p) => p.join("\n")).join("\n") + "\n", "latin1"));
+}
+
+/** A file of records a read leaves out, some without the handle that says where they belong. */
+function leftOut(next) {
+  const kinds = ["3DFACE", "TOLERANCE", "SHAPE", "XLINE", "ACAD_PROXY_ENTITY"];
+
+  const records = Array.from({ length: 3 + Math.floor(next() * 8) }, (_, i) => [
+    "0",
+    kinds[Math.floor(next() * kinds.length)],
+    ...(next() < 0.7 ? ["5", `A${i}`] : []),
+    "8",
+    "0",
+    ...(next() < 0.2 ? ["67", "1"] : []),
+  ]);
+
+  return dxf(...section("ENTITIES", ...records.flat()), "0", "EOF");
 }
 
 /** Options that mostly name what the file has. */
@@ -171,6 +191,11 @@ function difference(expected, actual) {
     if (keys.length !== Object.keys(b).length || !keys.every((key) => Object.hasOwn(b, key)))
       return `${path}: want keys ${keys}, got ${Object.keys(b)}`;
 
+    // A dictionary's keys come from the file, such as the kinds a space counts. Messages list
+    // them in their order.
+    if (!Object.getPrototypeOf(a) && keys.join("\0") !== Object.keys(b).join("\0"))
+      return `${path}: want keys in the order ${keys}, got ${Object.keys(b)}`;
+
     for (const key of keys) {
       const found = visit(a[key], b[key], `${path}.${Array.isArray(a) ? "#" : key}`);
 
@@ -225,7 +250,27 @@ async function outcome(read, bytes, options, form) {
   }
 }
 
-async function compare(read, bytes, options, form) {
+/** Where Blood and TypeScript differ on what an edit asks of the file as a whole, or nothing. */
+function unlisted(file, bytes) {
+  if (file.sha256(bytes) !== dxfFile.sha256(bytes)) return "another SHA-256";
+  const want = dxfFile.document(bytes);
+  const got = file.document(bytes);
+
+  for (const key of ["bytes", "count", "capped", "names", "starts", "kinds", "sections"])
+    if (!isDeepStrictEqual(want[key], got[key])) return `document.${key}`;
+
+  if (!isDeepStrictEqual(want.header(), got.header())) return "document.header";
+
+  // One record at a time, as a file may hold millions.
+  for (let i = 0; i < want.count; i++)
+    for (const key of ["length", "handle", "owner", "references"]) {
+      const [a, b] = [want[key](i), got[key](i)];
+
+      if (!isDeepStrictEqual(a, b)) return `document.${key}: want ${show(a)}, got ${show(b)}`;
+    }
+}
+
+async function compare({ readDXF: read, file }, bytes, options, form) {
   const want = await outcome(readDXF, bytes, options, form);
   const got = await outcome(read, bytes, options, form);
 
@@ -236,7 +281,10 @@ async function compare(read, bytes, options, form) {
   if (want.seen.join() !== got.seen.join())
     return { want, difference: `want ${want.seen.length} pieces, got ${got.seen.length}` };
 
-  return { want, difference: want.read && difference(want.read, got.read) };
+  return {
+    want,
+    difference: (want.read && difference(want.read, got.read)) ?? unlisted(file, bytes),
+  };
 }
 
 const { values: given } = parseArgs({
@@ -250,13 +298,15 @@ const { values: given } = parseArgs({
 });
 
 function engineOf(call) {
-  return createEngine((name, ...args) => {
+  const { readDXF: read } = createEngine((name, ...args) => {
     const result = call(name, ...args);
 
     if (name.startsWith("tsdraft_import_dxf") && !result) throw new Error("Blood declined a DXF");
 
     return result;
   });
+
+  return { readDXF: read, file: dxfEdits(call).file };
 }
 
 const dxf = (...lines) => new TextEncoder().encode(lines.join("\n") + "\n");
@@ -274,6 +324,48 @@ const bookColor = (() => {
     toDXF(d.build()).replace(
       /(\n *0\r?\nINSERT\r?\n[^]*?\n *8\r?\n[^\n]*\n)/,
       "$1 62\r\n1\r\n420\r\n16711680\r\n430\r\nPANTONE$$Red\r\n",
+    ),
+  );
+})();
+
+// A leader, by the place of each number in its record. A blank one is 0, and not what a missing one is.
+const leader = (() => {
+  const d = createDrawing();
+  d.leaderStyle({ name: "NOTES", textHeight: 0.1, arrowSize: 0.1, landing: 0.2, gap: 0.05 });
+  d.leader("M", { style: "NOTES", at: [10, 10], to: [5, 5] });
+  const text = toDXF(d.build());
+  const start = text.indexOf("CONTEXT_DATA{");
+  const end = start + text.slice(start).search(/\r\n0\r\n[A-Z]/);
+
+  return { before: text.slice(0, start), record: text.slice(start, end), after: text.slice(end) };
+})();
+
+const blanked = [40, 43, 45, 90, 140, 141, 145, 170, 171, 172, 174, 175, 272, 273, 290, 296].map(
+  (code) => {
+    const record = leader.record.replaceAll(new RegExp(`(\n${code}\r\n)[^\r]*`, "g"), "$1 ");
+
+    return [Buffer.from(leader.before + record + leader.after), { geometry: true }, 0];
+  },
+);
+
+// Two sheets with a picture each. The file has sheet B first, which says its picture holds nearly
+// all the bytes a read may, so A has no room for its own, even in a read of A alone.
+const spentFrame = (() => {
+  const d = createDrawing();
+
+  for (const name of ["A", "B"]) d.layout(name, { paper: "ARCH D" }, () => d.line([0, 0], [1, 1]));
+  const data = frameData();
+  const groups = data.toString("hex").match(/.{1,252}/g);
+  const sizes = [100_662_912, data.length];
+
+  return Buffer.from(
+    toDXF(d.build()).replace(
+      /(\n *0\r\n)LINE(\r\n[^]*?\n100\r\n)AcDbLine\r\n[^]*?(?=\n *0\r\n[A-Z])/g,
+      (_, a, b) => {
+        const lines = ["AcDbOle2Frame", "70", "2", "90", sizes.shift()];
+
+        return `${a}OLE2FRAME${b}${[...lines, ...groups.flatMap((g) => ["310", g]), "1", "OLE"].join("\r\n")}\r`;
+      },
     ),
   );
 })();
@@ -299,9 +391,93 @@ const fixed = [
     { geometry: true },
     0,
   ],
+  ...blanked,
+  // An arc's partial flag that is no number.
+  ...["x", " ", "0", "1"].map((flag) => [
+    dxf(
+      ...section(
+        "ENTITIES",
+        ..."0 ARC_DIMENSION 5 A1 100 AcDbEntity 8 0 100 AcDbDimension 2 *D1 70 5".split(" "),
+        ..."100 AcDbArcDimension 13 1 23 0 15 0 25 0 40 0 41 1 70".split(" "),
+        flag,
+      ),
+      "0",
+      "EOF",
+    ),
+    { geometry: true },
+    0,
+  ]),
+  // An entity no reader knows, past the room for geometry.
+  [
+    dxf(
+      ...section(
+        "ENTITIES",
+        "0\nLINE\n8\n0\n10\n0\n20\n0\n11\n1\n21\n1\n".repeat(133_334) +
+          "0\nACAD_PROXY_ENTITY\n5\nA1\n8\n0",
+      ),
+      "0",
+      "EOF",
+    ),
+    { geometry: true },
+    0,
+  ],
+  // Counts of what is left out, in the order the file has them.
+  [
+    dxf(
+      ...section(
+        "ENTITIES",
+        ..."0 LINE 5 A0 8 0 10 0 20 0 11 1 21 1".split(" "),
+        ..."0 ACAD_PROXY_ENTITY 5 A1 8 0 0 LINE 5 A2 8 0 60 1 10 0 20 0 11 1 21 1".split(" "),
+        ..."0 XLINE 5 A3 8 0 10 0 20 0 30 0 11 0 21 0 31 1 0 ACAD_PROXY_ENTITY 5 A4 8 0".split(" "),
+      ),
+      "0",
+      "EOF",
+    ),
+    { geometry: true },
+    0,
+  ],
+  // The same where only some have a handle.
+  [
+    dxf(
+      ...section(
+        "ENTITIES",
+        ..."0 3DFACE 5 A1 8 0 0 TOLERANCE 5 A2 8 0 0 SHAPE 5 A3 8 0 0 TOLERANCE 8 0".split(" "),
+      ),
+      "0",
+      "EOF",
+    ),
+    { geometry: true },
+    0,
+  ],
+  [
+    spentFrame,
+    { geometry: true, olePictures: true, oleObjects: true, only: { layouts: ["A"] } },
+    0,
+  ],
   // Lines too long for a read, which arrive in many pieces.
   [dxf("9".repeat(4_200_000)), {}, 65_536],
   [dxf(...section("ENTITIES", "0", "TEXT", "1", "x".repeat(1_100_000))), {}, 16_384],
+];
+
+// Names with every Latin-1 character but a line feed, a kind longer than a name is read, and more
+// names and header variables than a document lists.
+const wide = Array.from({ length: 256 }, (_, i) => (i === 10 ? "" : String.fromCharCode(i)));
+
+const many = (count, line) => Array.from({ length: count }, (_, i) => line(i)).join("");
+
+const documents = [
+  "",
+  "\r",
+  "0",
+  "\xef\xbb\xbf0\nEOF\n0\nLINE\n",
+  "\xef\xbb\xbf\n0\nLINE\n-0\nCIRCLE\n",
+  `0\n${"K".repeat(70)}\n0\n${"K".repeat(63)}\r\r\n0\n${" ".repeat(80)}\n`,
+  wide
+    .map((c) => `0\nA${c}b\n0\nSECTION\n2\n${c}hea${c}der${c}\n330\n${c}1f${c}\n0\nENDSEC\n`)
+    .join(""),
+  "0\nSECTION\n2\nHEADER\n" + wide.map((c) => `9\n${c}$V${c}v${c}\n5\n1\n`).join(""),
+  many(66_000, (i) => `0\nK${i}\n5\n${i}\n`),
+  "0\nSECTION\n2\nHEADER\n" + many(66_000, (i) => `9\n$V${i}\n70\n0\n`),
 ];
 
 const engines = [];
@@ -335,7 +511,7 @@ if (given.again) {
       : { options: { geometry: true } };
 
     for (const [backend, engine] of engines) {
-      const { difference: found } = await compare(engine.readDXF, bytes, options, form);
+      const { difference: found } = await compare(engine, bytes, options, form);
       console.log(`${backend} ${name}: ${found ?? "same"}`);
 
       if (found) keep(found, bytes, options, form);
@@ -354,14 +530,21 @@ if (given.again) {
     const count = { reads: 0, errors: 0 };
 
     for (const [bytes, options, form] of fixed) {
-      const { difference: found } = await compare(engine.readDXF, bytes, options, form);
+      const { difference: found } = await compare(engine, bytes, options, form);
 
       if (found) keep(found, bytes, options, form);
     }
 
+    for (const text of documents) {
+      const bytes = new Uint8Array(Buffer.from(text, "latin1"));
+      const found = unlisted(engine.file, bytes);
+
+      if (found) keep(found, bytes);
+    }
+
     while (performance.now() < end) {
       const list = next() < 0.8 ? small : files;
-      let bytes = list[Math.floor(next() * list.length)];
+      let bytes = next() < 0.05 ? leftOut(next) : list[Math.floor(next() * list.length)];
 
       if (next() < 0.2) {
         for (let i = Math.floor(next() * 4); i > 0; i--) bytes = mutate(bytes, next);
@@ -370,7 +553,7 @@ if (given.again) {
       const coin = next();
       const size = (coin < 0.8 ? -1 : 1) * (2 + Math.floor(next() ** 3 * 40_000));
       const form = coin < 0.6 ? 0 : coin < 0.7 ? 1 : size;
-      const { want, difference: found } = await compare(engine.readDXF, bytes, options, form);
+      const { want, difference: found } = await compare(engine, bytes, options, form);
       count[want.error === undefined ? "reads" : "errors"]++;
 
       if (found) keep(found, bytes, options, form);

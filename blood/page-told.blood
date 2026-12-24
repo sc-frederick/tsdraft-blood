@@ -1,0 +1,993 @@
+// Reads a picture of a layout as src/pdf.ts does, for the ones the quick reader in page.blood
+// leaves. It walks the picture in the same order, so what it refuses first is what svgToPDF
+// refuses, in the same words. What it takes, it writes again in the spelling the quick reader
+// takes: only the fields that draw, unescaped, and with names of its own for definitions.
+//
+// The quick reader then draws that. A number too large for a page only shows up there, so what
+// comes before a refusal is drawn too, and the first of the two reasons is the one to give.
+namespace tsdraft
+
+/// JavaScript strings may hold half of a surrogate pair, which UTF-8 can't. With PageWriter.lone
+/// set, the last 2,048 characters of Unicode's private use stand for the 2,048 halves.
+priv const PAGE_LONE: u32 = 0x10f800
+
+/// Text as JavaScript's UTF-16 units.
+priv fn page_units(text: str, lone: bool = false) -> Vec<u16> {
+    if !lone { return std.utf16.utf8_to_utf16(text) }
+    let out: Vec<u16> = []
+    for c: u32 in text.chars() {
+        if c >= PAGE_LONE { out.push((c - PAGE_LONE + 0xd800).to_u16()) }
+        else if c > 0xffff {
+            out.push((0xd800 + ((c - 0x10000) >> 10)).to_u16())
+            out.push((0xdc00 + ((c - 0x10000) & 1023)).to_u16())
+        } else { out.push(c.to_u16()) }
+    }
+    out
+}
+
+/// Why the quick reader could not write a page, in the words of svgToPDF, or "" if only its
+/// markup is at fault.
+priv fn page_told(kind: PageFault, value: f64, page: u64) -> str {
+    match kind {
+        .Other => { "" }
+        .Number => { "svgToPDF cannot write ${told_number(value)}: a page holds numbers under 10^15" }
+        .Stretch => {
+            told_refusal("a text under a map that stretches it by ${told_number(value)}", "the element <text> of picture $page")
+        }
+        // The host has TypeScript plot what is too large for one reply.
+        .Large => { "" }
+    }
+}
+
+priv fn told_refusal(what: str, place: str) -> str {
+    "svgToPDF draws only what toSVG draws of a layout, and not $what, in $place"
+}
+
+/// A number as JavaScript shows one.
+priv fn told_number(value: f64) -> str {
+    if value != value { return "NaN" }
+    if !value.is_finite() { return if value > 0.0 { "Infinity" } else { "-Infinity" } }
+    if value == 0.0 { "0" } else { model_number(value) }
+}
+
+priv struct ToldError { message: str }
+
+/// An attribute, by the place of its name in the markup.
+priv struct ToldField {
+    name: str
+    value: str
+}
+
+@derive(Copy)
+priv struct ToldSpan {
+    from: u64 = 0
+    end: u64 = 0
+}
+
+@derive(Copy)
+priv struct ToldAttribute {
+    name: ToldSpan
+    value: ToldSpan
+}
+
+/// What the elements inside a group take from it, as far as it can be refused.
+priv struct ToldGroup {
+    matrix: PageMatrix
+    stroke: str = "none"
+    fill: str = "none"
+}
+
+priv struct ToldGradient {
+    id: str
+    tag: str
+    frame: PageMatrix
+    matrix: str
+    stops: str = ""
+    count: u64 = 0
+    // The offset of the last stop as its function writes it, and whether they run from 0 up.
+    last: f64 = -1.0
+    ordered: bool = true
+    broken: Option<f64> = .None
+}
+
+@derive(Copy)
+priv struct ToldPaint {
+    number: u64
+    frame: PageMatrix
+}
+
+priv struct ToldPicture {
+    page: u64
+    lone: bool
+    at: u64 = 0
+    // The picture again, as far as it is drawn.
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    attributes: Vec<ToldAttribute> = []
+    fields: Vec<ToldField> = []
+    // The tag of each group open, 's' for the root, 'g' or 'd' for definitions.
+    names: Vec<u8> = []
+    groups: Vec<ToldGroup> = []
+    paper: bool = false
+    ended: bool = false
+    // The text open, with its own transform, and what it says.
+    text: Option<ToldGroup> = .None
+    placed: str = ""
+    said: str = ""
+    clip: Option<str> = .None
+    gradient: Option<ToldGradient> = .None
+    // The number of the last definition of each name.
+    clips: Map<str, u64> = Map.new()
+    rasters: Map<str, u64> = Map.new()
+    gradients: Map<str, ToldPaint> = Map.new()
+    count: u64 = 0
+    scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv const TOLD_ELEMENTS: [str; 17] = [
+    "svg", "g", "clipPath", "rect", "line", "polyline", "polygon", "circle", "ellipse", "path", "text", "defs",
+    "image", "use", "linearGradient", "radialGradient", "stop"
+]
+
+priv const TOLD_ATTRIBUTES: [str; 41] = [
+    "xmlns", "viewBox", "transform", "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin",
+    "visibility", "clip-path", "id", "x", "y", "width", "height", "x1", "y1", "x2", "y2", "points", "cx", "cy", "r",
+    "rx", "ry", "d", "font-size", "font-family", "textLength", "lengthAdjust", "xml:space", "font-weight", "href",
+    "opacity", "preserveAspectRatio", "clip-rule", "fill-rule", "gradientUnits", "gradientTransform", "spreadMethod",
+    "offset"
+]
+
+priv const TOLD_DATA: [str; 14] = [
+    "data-font", "data-height", "data-layer", "data-layout", "data-link", "data-link-title", "data-link-view",
+    "data-medium-rotation", "data-opaque", "data-paper", "data-paper-sheet", "data-paper-units", "data-picture",
+    "data-thinnest"
+]
+
+priv fn told_known(names: [str], name: str) -> bool {
+    for known in names { if known == name { return true } }
+    false
+}
+
+/// How many bytes the character at `at` takes if JavaScript's \s has it, or zero.
+@inline
+priv fn told_space(data: [u8], at: u64) -> u64 {
+    let c = data[at]
+    if c == ' ' || (c >= 9 && c <= 13) { return 1 }
+    if c < 0xc2 { return 0 }
+    let d = std.bytes.decode_utf8_at(data, at) catch { std.Malformed { .. } => return 0 }
+    if svg_space(d.c) { d.len } else { 0 }
+}
+
+priv fn told_skip(data: [u8], from: u64) -> u64 {
+    let at = from
+    while at < data.len() {
+        let n = told_space(data, at)
+        if n == 0 { break }
+        at += n
+    }
+    at
+}
+
+priv fn told_trim(data: [u8]) -> [u8] from { data } {
+    let from = told_skip(data, 0)
+    let end = from
+    let at = from
+    while at < data.len() {
+        let n = told_space(data, at)
+        if n == 0 { at += 1; end = at } else { at += n }
+    }
+    data[from..end]
+}
+
+/// `String.split` of trimmed text at each run of spaces, or of spaces and commas. A comma at
+/// either end leaves an empty part there, and empty text is one empty part.
+priv fn told_split(data: [u8], commas: bool) -> Vec<ToldSpan> {
+    let out: Vec<ToldSpan> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < data.len() {
+        let next = at
+        while next < data.len() {
+            let n = if commas && data[next] == ',' { 1u64 } else { told_space(data, next) }
+            if n == 0 { break }
+            next += n
+        }
+        if next == at { at += 1; continue }
+        out.push(ToldSpan { from, end: at })
+        from = next
+        at = next
+    }
+    out.push(ToldSpan { from, end: data.len() })
+    out
+}
+
+/// A number as svgToPDF reads one: not a number for any other text, and endless for one past
+/// the largest.
+priv fn told_numeral(raw: [u8]) -> f64 {
+    let at: u64 = if !raw.is_empty() && raw[0] == '-' { 1 } else { 0 }
+    let digits: u64 = 0
+    while at < raw.len() && page_digit(raw[at]) { at += 1; digits += 1 }
+    if at < raw.len() && raw[at] == '.' {
+        at += 1
+        while at < raw.len() && page_digit(raw[at]) { at += 1; digits += 1 }
+    }
+    if digits == 0 { return std.f64.from_bits(JS_NAN) }
+    if at < raw.len() && raw[at] == 'e' {
+        at += 1
+        if at < raw.len() && (raw[at] == '+' || raw[at] == '-') { at += 1 }
+        let first = at
+        while at < raw.len() && page_digit(raw[at]) { at += 1 }
+        if at == first { return std.f64.from_bits(JS_NAN) }
+    }
+    if at != raw.len() { return std.f64.from_bits(JS_NAN) }
+    std.num.parse_f64_bytes(raw) ?? (if raw[0] == '-' { -std.f64.INFINITY } else { std.f64.INFINITY })
+}
+
+priv fn ToldPicture.view(p: ToldPicture, data: [u8], span: ToldSpan) -> str {
+    std.text.from_utf8_slice(data[span.from..span.end]) ?? ""
+}
+
+/// Text as `JSON.stringify` writes it, and `undefined` for none.
+priv fn ToldPicture.quote(p: ToldPicture, value: Option<str>) -> str {
+    let .Some(text) = value else { return "undefined" }
+    let out = "\""
+    for c: u32 in text.chars() {
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == 8 { out.push("\\b") }
+        else if c == 9 { out.push("\\t") }
+        else if c == 10 { out.push("\\n") }
+        else if c == 12 { out.push("\\f") }
+        else if c == 13 { out.push("\\r") }
+        else if c < 32 || (p.lone && c >= PAGE_LONE) {
+            let unit = if c < 32 { c } else { c - PAGE_LONE + 0xd800 }
+            out.push("\\u")
+            for shift in [12u32, 8, 4, 0] {
+                let digit = ((unit >> shift) & 15).to_u64()
+                out.push("0123456789abcdef"[digit..digit + 1])
+            }
+        } else { out.push_scalar(c) }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn ToldPicture.refuse(p: ToldPicture, what: str) -> ToldError {
+    ToldError { message: told_refusal(what, "picture ${p.page}") }
+}
+
+priv fn ToldPicture.refuse_in(p: ToldPicture, what: str, tag: str) -> ToldError {
+    ToldError { message: told_refusal(what, "the element <$tag> of picture ${p.page}") }
+}
+
+priv fn ToldPicture.get(p: ToldPicture, name: str) -> Option<str> {
+    for field in p.fields { if field.name == name { return .Some(field.value.clone()) } }
+    .None
+}
+
+priv fn ToldPicture.has(p: ToldPicture, name: str) -> bool {
+    for field in p.fields { if field.name == name { return true } }
+    false
+}
+
+/// Whether the element has the attribute with this value.
+priv fn ToldPicture.says(p: ToldPicture, name: str, value: str) -> bool {
+    for field in p.fields { if field.name == name { return field.value == value } }
+    false
+}
+
+/// The first attribute that is not one of these.
+priv fn ToldPicture.extra(p: ToldPicture, names: [str]) -> Option<str> {
+    for field in p.fields { if !told_known(names, field.name) { return .Some(field.name.clone()) } }
+    .None
+}
+
+priv fn ToldPicture.number(p: ToldPicture, name: str, tag: str) -> f64 fails { ToldError } {
+    let given = p.get(name)
+    let value = if given is .Some(text) { told_numeral(text) } else { std.f64.from_bits(JS_NAN) }
+    if !value.is_finite() { fail p.refuse_in("the $name ${p.quote(given)}", tag) }
+    value
+}
+
+// Text with the escapes of toSVG in their place.
+priv fn ToldPicture.unescape(p: ToldPicture, raw: str, tag: str) -> str fails { ToldError } {
+    page_str(raw) catch {
+        PageError { .. } => {
+            let what = "an & that is not one toSVG writes"
+            fail if tag.is_empty() { p.refuse(what) } else { p.refuse_in(what, tag) }
+        }
+    }
+}
+
+priv fn ToldPicture.write(mut p: ToldPicture, name: str, value: str) {
+    p.out.push_str(" ")
+    p.out.push_str(name)
+    p.out.push_str("=\"")
+    p.escape(value)
+    p.out.push_str("\"")
+}
+
+priv fn ToldPicture.escape(mut p: ToldPicture, value: str) {
+    let data: [u8] = value
+    let from: u64 = 0
+    for i in 0..data.len() {
+        let c = data[i]
+        if c != '&' && c != '"' && c != '<' { continue }
+        p.out.push_bytes(data[from..i])
+        p.out.push_str(if c == '&' { "&amp;" } else if c == '<' { "&lt;" } else { "&quot;" })
+        from = i + 1
+    }
+    p.out.push_bytes(data[from..data.len()])
+}
+
+/// Writes these attributes as the element has them.
+priv fn ToldPicture.keep(mut p: ToldPicture, names: [str]) {
+    for name in names { if p.get(name) is .Some(value) { p.write(name, value) } }
+}
+
+/// Read the tag at `at`, and the places of its attributes.
+priv fn ToldPicture.token(mut p: ToldPicture, data: [u8], mut tag: ToldSpan, mut closing: bool, mut single: bool) -> bool fails { ToldError } {
+    let start = p.at
+    let i = start + 1
+    p.attributes.clear()
+    single = false
+    closing = i < data.len() && data[i] == '/'
+    if closing { i += 1 }
+    tag.from = i
+    if i < data.len() && std.text.is_ascii_alpha(data[i]) {
+        while i < data.len() && svg_name(data[i]) { i += 1 }
+        tag.end = i
+        loop {
+            let name = told_skip(data, i)
+            if name == data.len() { break }
+            if data[name] == '/' || data[name] == '>' {
+                single = data[name] == '/'
+                i = if single { name + 1 } else { name }
+                if i == data.len() || data[i] != '>' { break }
+                p.at = i + 1
+                return true
+            }
+            let end = name
+            while end < data.len() && svg_name(data[end]) { end += 1 }
+            if name == i || end == name || end + 2 > data.len() || data[end] != '=' || data[end + 1] != '"' { break }
+            i = std.bytes.find_byte(data, end + 2, data.len(), '"')
+            if i == data.len() { break }
+            p.attributes.push(ToldAttribute { name: ToldSpan { from: name, end }, value: ToldSpan { from: end + 2, end: i } })
+            i += 1
+        }
+    }
+    let before = std.text.from_utf8_slice(data[0..start]) ?? ""
+    fail p.refuse("what it reads at character ${page_units(before, p.lone).len()}")
+}
+
+// The last of a repeated attribute counts, in the place of the first.
+priv fn ToldPicture.read_fields(mut p: ToldPicture, data: [u8], tag: str) fails { ToldError } {
+    p.fields.clear()
+    let other = false
+    for i in 0..p.attributes.len() {
+        let span = p.attributes[i]
+        let name = p.view(data, span.name)
+        if !told_known(TOLD_ATTRIBUTES, name) && name != "stop-color" && !name.starts_with("data-") {
+            fail p.refuse_in("the attribute $name", tag)
+        }
+        let value = p.unescape(p.view(data, span.value), tag)?
+        if name.starts_with("data-") && !told_known(TOLD_DATA, name) {
+            // Nothing reads these, but the first may be refused where none belongs.
+            if other { continue }
+            other = true
+        }
+        let found = false
+        for j in 0..p.fields.len() {
+            if p.fields[j].name == name {
+                p.fields[j].value = value.clone()
+                found = true
+                break
+            }
+        }
+        if !found { p.fields.push(ToldField { name, value }) }
+    }
+}
+
+// A list of transforms with one space between its numbers, and the map it stands for.
+priv fn ToldPicture.transform(p: ToldPicture, list: str, tag: str, mut spelled: str) -> PageMatrix fails { ToldError } {
+    let data: [u8] = list
+    let at: u64 = 0
+    spelled = ""
+    while at < data.len() {
+        let start = at
+        let name = told_skip(data, at)
+        at = name
+        while at < data.len() && std.text.is_ascii_alpha(data[at]) { at += 1 }
+        let open = at
+        let end = if open > name && open < data.len() && data[open] == '(' {
+            std.bytes.find_byte(data, open + 1, data.len(), ')')
+        } else { data.len() }
+        if end == data.len() || told_trim(data[open + 1..end]).is_empty() {
+            fail p.refuse_in("the transform ${p.quote(.Some(list.clone()))}", tag)
+        }
+        at = told_skip(data, end + 1)
+        let inner = told_trim(data[open + 1..end])
+        let step = ""
+        step.push(p.view(data, ToldSpan { from: name, end: open }))
+        step.push("(")
+        let count: u64 = 0
+        let good = true
+        for part in told_split(inner, true) {
+            if !told_numeral(inner[part.from..part.end]).is_finite() { good = false; break }
+            if count > 0 { step.push(" ") }
+            step.push(p.view(inner, part))
+            count += 1
+        }
+        step.push(")")
+        let kind = data[name..open]
+        let known = ((std.bytes.eq(kind, b"translate") || std.bytes.eq(kind, b"scale")) && count <= 2) ||
+            (std.bytes.eq(kind, b"rotate") && (count == 1 || count == 3)) ||
+            (std.bytes.eq(kind, b"skewX") && count == 1) || (std.bytes.eq(kind, b"matrix") && count == 6)
+        if !good || !known {
+            let shown = told_trim(data[start..at])
+            fail p.refuse_in("the transform ${p.view(shown, ToldSpan { end: shown.len() })}", tag)
+        }
+        spelled.push(step)
+    }
+    page_transform(spelled) ?? { fail p.refuse_in("the transform ${p.quote(.Some(list.clone()))}", tag) }
+}
+
+priv fn told_arc(radius: f64) -> ToldError {
+    ToldError { message: "An arc of radius ${told_number(radius)} points needs more than 4096 curves to stay within 0.072 points of it" }
+}
+
+// A path with one space between its parts, checked in order, down to the curves of its arcs.
+priv fn ToldPicture.path(mut p: ToldPicture, given: str, tag: str, scale: f64) -> str fails { ToldError } {
+    let data = told_trim(given)
+    let parts = told_split(data, true)
+    let out = ""
+    let last = PathPoint { x: 0.0, y: 0.0 }
+    let start = last
+    let i: u64 = 0
+    while i < parts.len() {
+        let command = p.view(data, parts[i])
+        i += 1
+        let count: u64 = if command == "M" || command == "L" { 2 } else if command == "Z" { 0 }
+            else if command == "C" { 6 } else if command == "A" { 7 }
+            else { fail p.refuse_in("the path command ${p.quote(.Some(command))}", tag) }
+        if !out.is_empty() { out.push(" ") }
+        out.push(command)
+        let n = [0.0f64; 7]
+        for j in 0..count {
+            n[j] = if i + j < parts.len() { told_numeral(data[parts[i + j].from..parts[i + j].end]) } else { std.f64.from_bits(JS_NAN) }
+            if !n[j].is_finite() { fail p.refuse_in("the path $given", tag) }
+            out.push(" ")
+            out.push(p.view(data, parts[i + j]))
+        }
+        i += count
+        if count == 0 { last = start; continue }
+        let to = PathPoint { x: n[count - 2], y: n[count - 1] }
+        if command == "M" { start = to }
+        if command == "A" {
+            p.scratch.clear()
+            path_arc(mut p.scratch, last, to, PathPoint { x: n[0], y: n[1] }, n[2], n[3] == 1.0, n[4] == 1.0, scale) catch {
+                PathError { arc } => { fail told_arc(arc ?? 0.0) }
+            }
+        }
+        last = to
+    }
+    out
+}
+
+priv fn told_color(value: str) -> bool {
+    let data: [u8] = value
+    let _ = page_color(data, page_span(0, data.len())) catch { PageError { .. } => return data.is_empty() }
+    true
+}
+
+// Whether this color draws. An empty one is refused as any other text is.
+priv fn ToldPicture.ink(p: ToldPicture, value: str, tag: str) -> bool fails { ToldError } {
+    if value.is_empty() || !told_color(value) { fail p.refuse_in("the color ${p.quote(.Some(value.clone()))}", tag) }
+    value != "none"
+}
+
+// The number after `url(#` that a definition of this name was given.
+priv fn told_reference(value: str) -> Option<str> {
+    if !value.starts_with("url(#") || !value.ends_with(")") || value.len() < 7 { return .None }
+    let id = value[5..value.len() - 1].clone()
+    if id.contains(")") { return .None }
+    .Some(id)
+}
+
+priv fn ToldPicture.root(mut p: ToldPicture, single: bool) fails { ToldError } {
+    let format = p.get("data-picture")
+    if !p.says("data-picture", "3") {
+        let shown = if format.is_some() { p.quote(format) } else { "null" }
+        fail p.refuse("a picture of format $shown, where this copy of tsdraft reads format 3")
+    }
+    let view = p.get("viewBox") ?? ""
+    let shown = told_trim(view)
+    let box: Vec<f64> = []
+    let spelled = ""
+    let whole = true
+    for part in told_split(shown, false) {
+        let value = told_numeral(shown[part.from..part.end])
+        if !value.is_finite() { whole = false }
+        if !box.is_empty() { spelled.push(" ") }
+        spelled.push(p.view(shown, part))
+        box.push(value)
+    }
+    let layout = p.get("data-layout")
+    let name = p.get("data-paper")
+    if p.says("data-paper", "") && layout.is_some() && box.len() >= 4 && box[2] == 0.0 && box[3] == 0.0 {
+        fail ToldError { message: "Layout ${p.quote(layout)} has no page setup. Choose a paper size for that layout before plotting" }
+    }
+    let units = p.get("data-paper-units") ?? ""
+    let rotation = p.get("data-medium-rotation") ?? ""
+    if (!p.has("data-paper-units") || !p.has("data-medium-rotation")) && (try cad_paper(name ?? "")) is .Ok(info) {
+        if !p.has("data-paper-units") { units = if info.inches { "in" } else { "mm" } }
+        if !p.has("data-medium-rotation") { rotation = if info.rotated { "1" } else { "0" } }
+    }
+    if !p.groups.is_empty() || p.paper || layout.is_none() || name.is_none() || (units != "in" && units != "mm") ||
+        (rotation != "0" && rotation != "1") || box.len() != 4 || !whole || !(box[2] > 0.0 && box[3] > 0.0) {
+        fail p.refuse("a picture that is not one of a layout")
+    }
+    let k = if units == "in" { 72.0 } else { 72.0 / 25.4 }
+    for side in (if rotation == "1" { [box[3] * k, box[2] * k] } else { [box[2] * k, box[3] * k] }) {
+        if !(side < 1e15) { fail ToldError { message: page_told(.Number, side, p.page) } }
+        if (try plot_length(side)).is_err() {
+            fail p.refuse("a page with a width or height outside 3 to 14,400 points")
+        }
+    }
+    p.paper = true
+    p.out.push_str("<svg data-picture=\"3\"")
+    p.keep(["data-layout", "data-paper"])
+    p.write("data-paper-units", units)
+    p.write("data-medium-rotation", rotation)
+    p.write("viewBox", spelled)
+    p.out.push_str(">")
+    let sheet = plot_sheet(p.out) ?? { fail p.refuse("a picture that is not one of a layout") }
+    if single {
+        p.ended = true
+        p.out.push_str("</svg>")
+        return
+    }
+    p.groups.push(ToldGroup { matrix: sheet.matrix })
+    p.names.push('s')
+}
+
+priv fn ToldPicture.stop(mut p: ToldPicture, tag: str, single: bool) fails { ToldError } {
+    let count = if p.gradient is .Some(g) { g.count } else { 0 }
+    if tag != "stop" || !single || count == 33 { fail p.refuse_in("<$tag> in a gradient", tag) }
+    if p.extra(["offset", "stop-color"]) is .Some(name) { fail p.refuse_in("the attribute $name of a stop", tag) }
+    let color = p.get("stop-color")
+    let raw = color ?? ""
+    let _ = gradient_color(raw) catch { PageError { .. } => { fail p.refuse_in("the stop-color ${p.quote(color)}", tag) } }
+    let offset = p.number("offset", tag)?
+    let .Some(g) = std.mem.replace(mut p.gradient, .None) else { return }
+    if offset.abs() < 1e15 {
+        // Compared as the bounds of the function are written.
+        let at = page_number(gradient_decimal(offset, 9) ?? "") ?? -1.0
+        if (g.count == 0 && at != 0.0) || (g.count > 0 && !(at > g.last)) { g.ordered = false }
+        g.last = at
+    } else if g.broken.is_none() { g.broken = .Some(offset) }
+    g.count += 1
+    g.stops.push("<stop offset=\"${p.get("offset") ?? ""}\" stop-color=\"$raw\"/>")
+    p.gradient = .Some(move g)
+}
+
+priv fn ToldPicture.gradient_end(mut p: ToldPicture, tag: str) fails { ToldError } {
+    let .Some(g) = std.mem.replace(mut p.gradient, .None) else { return }
+    if g.broken is .Some(value) { fail ToldError { message: page_told(.Number, value, p.page) } }
+    if g.count < 2 || !g.ordered || g.last != 1.0 {
+        fail p.refuse_in("the stops of the gradient ${p.quote(.Some(g.id.clone()))}", tag)
+    }
+    p.count += 1
+    p.gradients.insert(g.id.clone(), ToldPaint { number: p.count, frame: g.frame })
+    let own = if tag == "linearGradient" { "x1=\"0\" y1=\"0\" x2=\"1\" y2=\"0\"" } else { "cx=\"0\" cy=\"0\" r=\"1\"" }
+    p.out.push_str("<defs><$tag id=\"${p.count}\" $own gradientUnits=\"userSpaceOnUse\" spreadMethod=\"pad\" gradientTransform=\"${g.matrix}\">${g.stops}</$tag></defs>")
+}
+
+priv fn ToldPicture.gradient_start(mut p: ToldPicture, tag: str, single: bool) fails { ToldError } {
+    let linear = tag == "linearGradient"
+    let expected: Vec<(str, str)> = if linear { [("x1", "0"), ("y1", "0"), ("x2", "1"), ("y2", "0")] }
+        else { [("cx", "0"), ("cy", "0"), ("r", "1")] }
+    expected.push(("gradientUnits", "userSpaceOnUse"))
+    expected.push(("spreadMethod", "pad"))
+    let own = !single
+    let names: Vec<str> = ["id", "gradientTransform"]
+    for (name, value) in expected {
+        if !p.says(name, value) { own = false }
+        names.push(name.clone())
+    }
+    if p.extra(names).is_some() { own = false }
+    let list = p.get("gradientTransform") ?? ""
+    // One matrix, as toSVG writes it.
+    if !list.starts_with("matrix(") || !list.ends_with(")") || list.len() < 8 || list[7..list.len() - 1].contains("(") ||
+        list[7..list.len() - 1].contains(")") { own = false }
+    let id = p.get("id") ?? ""
+    if !p.has("id") || p.gradients.contains(id) || !own {
+        fail p.refuse_in("a gradient that is not one of gradientPicture's", tag)
+    }
+    let matrix = ""
+    let frame = p.transform(list, tag, mut matrix)?
+    p.gradient = .Some(ToldGradient { id, tag: tag.clone(), frame, matrix })
+}
+
+priv fn ToldPicture.raster(mut p: ToldPicture, tag: str, single: bool) fails { ToldError } {
+    if tag != "image" || !single || !p.has("id") { fail p.refuse_in("<$tag> in the definitions", tag) }
+    let href = p.get("href") ?? ""
+    let from: u64 = if href.starts_with("data:image/png;base64,") { 22 }
+        else if href.starts_with("data:image/jpeg;base64,") { 23 } else { 0 }
+    let data: [u8] = href
+    let end = data.len()
+    while end > data.len() - std.num.min(data.len(), 2) && data[end - 1] == '=' { end -= 1 }
+    let good = from != 0 && (data.len() - from) % 4 == 0 && end >= from
+    if good {
+        for i in from..end {
+            let c = data[i]
+            if !std.text.is_ascii_alnum(c) && c != '+' && c != '/' { good = false; break }
+        }
+    }
+    if !good || !p.says("width", "1") || !p.says("height", "1") || !p.says("preserveAspectRatio", "none") {
+        fail p.refuse_in("an image that is not a PNG or a JPEG of the unit square", tag)
+    }
+    p.count += 1
+    p.rasters.insert(p.get("id") ?? "", p.count)
+    p.out.push_str("<defs><image id=\"${p.count}\" width=\"1\" height=\"1\" preserveAspectRatio=\"none\" href=\"")
+    let rest = data.len() - end
+    p.out.push_bytes(data[0..if rest == 0 { end } else { end - 1 }])
+    if rest != 0 {
+        // The last character's spare bits are dropped, whatever they hold.
+        let letters = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        let digit = std.bytes.find_byte(letters, 0, 64, data[end - 1])
+        p.out.push_byte(letters[if rest == 1 { digit & 60 } else { digit & 48 }])
+        p.out.push_str(if rest == 1 { "=" } else { "==" })
+    }
+    p.out.push_str("\"/></defs>")
+}
+
+priv fn ToldPicture.clip_shape(mut p: ToldPicture, tag: str) fails { ToldError } {
+    let id = if p.clip is .Some(id) { id.clone() } else { "" }
+    if tag == "path" {
+        if p.extra(["d", "clip-rule"]) is .Some(name) { fail p.refuse_in("the attribute $name of a clip", tag) }
+        let even = p.get("clip-rule")
+        if even is .Some(rule) && rule != "evenodd" { fail p.refuse_in("the clip-rule $rule", tag) }
+        let d = p.path(p.get("d") ?? "", tag, 1.0)?
+        p.count += 1
+        p.out.push_str("<clipPath id=\"${p.count}\"><path d=\"$d\"")
+        p.keep(["clip-rule"])
+    } else {
+        if tag != "rect" { fail p.refuse_in("<$tag> in a clip path", tag) }
+        let sides = ["x", "y", "width", "height"]
+        if p.extra(sides) is .Some(name) { fail p.refuse_in("the attribute $name of a clip", tag) }
+        for side in sides { let _ = p.number(side, tag)? }
+        p.count += 1
+        p.out.push_str("<clipPath id=\"${p.count}\"><rect")
+        p.keep(sides)
+    }
+    p.out.push_str("/></clipPath>")
+    p.clips.insert(id, p.count)
+}
+
+priv fn ToldPicture.link(mut p: ToldPicture, tag: str, matrix: str) fails { ToldError } {
+    if tag != "rect" || !p.says("visibility", "hidden") || p.names.len() != 2 {
+        fail p.refuse_in("a link that is not a hidden rectangle of the sheet", tag)
+    }
+    let sides = ["x", "y", "width", "height"]
+    let size = [0.0f64; 4]
+    for i in 0..4 { size[i] = p.number(sides[i], tag)? }
+    if !(size[2] > 0.0 && size[3] > 0.0) {
+        fail p.refuse_in("a link of width ${told_number(size[2])} and height ${told_number(size[3])}", tag)
+    }
+    p.out.push_str("<rect visibility=\"hidden\"")
+    if !matrix.is_empty() { p.write("transform", matrix) }
+    p.keep(sides)
+    if p.get("data-link-view") is .Some(view) {
+        let shown = told_trim(view)
+        let box: Vec<f64> = []
+        let spelled = ""
+        for part in told_split(shown, false) {
+            if !box.is_empty() { spelled.push(" ") }
+            spelled.push(p.view(shown, part))
+            box.push(told_numeral(shown[part.from..part.end]))
+        }
+        let whole = box.len() == 4
+        for v in box { if !v.is_finite() { whole = false } }
+        if !whole || !(box[0] < box[2] && box[1] < box[3]) {
+            fail p.refuse_in("the data-link-view ${p.quote(.Some(view.clone()))}", tag)
+        }
+        p.write("data-link-view", spelled)
+    }
+    p.keep(["data-link", "data-link-title"])
+    p.out.push_str("/>")
+}
+
+// The fields of an element that its own children or its paint take.
+priv fn ToldPicture.pens(mut p: ToldPicture, matrix: str, paint: bool) {
+    if !matrix.is_empty() { p.write("transform", matrix) }
+    if paint {
+        for name in ["stroke", "fill"] {
+            // One that isn't a color is refused where something is drawn in it.
+            if p.get(name) is .Some(value) { p.write(name, if value.is_empty() || !told_color(value) { "none" } else { value }) }
+        }
+        p.keep(["stroke-width"])
+    }
+    p.keep(["data-layer"])
+}
+
+priv fn ToldPicture.group_start(mut p: ToldPicture, tag: str, matrix: str, move group: ToldGroup, single: bool) fails { ToldError } {
+    if single { return }
+    let clip = p.get("clip-path")
+    let opacity = p.get("opacity")
+    if clip.is_some() && opacity.is_some() { fail p.refuse_in("a group with both a clip and an opacity", tag) }
+    let number: u64 = 0
+    if clip is .Some(value) {
+        if told_reference(value) is .Some(id) { number = p.clips.get(id) ?? 0 }
+        if number == 0 { fail p.refuse_in("the clip ${p.quote(.Some(value.clone()))}", tag) }
+    }
+    if opacity is .Some(value) && !page_opacity(value) {
+        fail p.refuse_in("the opacity ${p.quote(.Some(value.clone()))}", tag)
+    }
+    p.out.push_str("<g")
+    p.pens(matrix, true)
+    if number != 0 { p.write("clip-path", "url(#$number)") }
+    p.keep(["opacity"])
+    p.out.push_str(">")
+    p.groups.push(move group)
+    p.names.push('g')
+}
+
+// Its fields are still those of its start, as no other element may come before its end.
+priv fn ToldPicture.text_end(mut p: ToldPicture, group: ToldGroup) fails { ToldError } {
+    let said = std.mem.replace(mut p.said, "")
+    if !p.ink(group.fill, "text")? { return }
+    let font = p.get("data-font")
+    let height = p.get("data-height")
+    let tall = told_numeral(height ?? "")
+    if font.is_none() || !(tall > 0.0) || !tall.is_finite() {
+        fail p.refuse_in("a text in the font ${p.quote(font)} of height ${p.quote(height)}", "text")
+    }
+    let weight = p.get("font-weight")
+    if weight is .Some(value) && value != "bold" { fail p.refuse_in("the font-weight ${p.quote(weight)}", "text") }
+    p.out.push_str("<text")
+    let matrix = std.mem.replace(mut p.placed, "")
+    p.pens(matrix, true)
+    p.keep(["font-weight", "data-font", "data-height"])
+    if p.get("textLength") is .Some(length) {
+        let held = told_numeral(length)
+        if held > 0.0 { p.write("textLength", if held.is_finite() { length } else { "Infinity" }) }
+    }
+    p.out.push_str(">")
+    p.escape(said)
+    p.out.push_str("</text>")
+}
+
+priv fn ToldPicture.shade(mut p: ToldPicture, tag: str, id: str, matrix: str, group: ToldGroup) fails { ToldError } {
+    let known = p.gradients.get(id) ?? ToldPaint { number: 0, frame: PageMatrix {} }
+    if tag != "path" || known.number == 0 || !p.says("stroke", "none") {
+        fail p.refuse_in("the fill ${p.quote(p.get("fill"))}", tag)
+    }
+    let rule = p.get("fill-rule")
+    if rule is .Some(value) && value != "evenodd" { fail p.refuse_in("the fill rule ${p.quote(rule)}", tag) }
+    let m = page_compose(group.matrix, known.frame)
+    if !(m.a * m.d - m.b * m.c != 0.0) { return }
+    for value in [m.a, m.b, m.c, m.d, m.x, m.y] { if !value.is_finite() { return } }
+    let d = p.path(p.get("d") ?? "", tag, page_stretch(group.matrix))?
+    p.out.push_str("<path d=\"$d\"")
+    if !matrix.is_empty() { p.write("transform", matrix) }
+    p.out.push_str(" stroke=\"none\" fill=\"url(#${known.number})\"")
+    p.keep(["fill-rule", "data-layer"])
+    p.out.push_str("/>")
+}
+
+priv fn ToldPicture.shape(mut p: ToldPicture, tag: str, matrix: str, group: ToldGroup) fails { ToldError } {
+    let _ = p.ink(group.stroke, tag)?
+    let _ = p.ink(group.fill, tag)?
+    let rule = p.get("fill-rule")
+    if rule is .Some(value) && value != "evenodd" { fail p.refuse_in("the fill rule ${p.quote(rule)}", tag) }
+    let line = ""
+    if tag == "polyline" || tag == "polygon" {
+        let given = p.get("points") ?? ""
+        let shown = told_trim(given)
+        let parts = if shown.is_empty() { [] } else { told_split(shown, true) }
+        let whole = parts.len() % 2 == 0
+        for part in parts {
+            if !told_numeral(shown[part.from..part.end]).is_finite() { whole = false; break }
+            if !line.is_empty() { line.push(" ") }
+            line.push(p.view(shown, part))
+        }
+        if !whole { fail p.refuse_in("the points ${p.quote(.Some(given))}", tag) }
+        line = " points=\"$line\""
+    } else if tag == "path" {
+        line = " d=\"${p.path(p.get("d") ?? "", tag, page_stretch(group.matrix))?}\""
+    } else {
+        let names: Vec<str> = if tag == "line" { ["x1", "y1", "x2", "y2"] }
+            else if tag == "rect" { ["x", "y", "width", "height"] }
+            else if tag == "circle" { ["cx", "cy", "r"] }
+            else if tag == "ellipse" { ["cx", "cy", "rx", "ry"] }
+            else { fail p.refuse_in("<$tag> as a shape", tag) }
+        let n: Vec<f64> = []
+        for name in names {
+            n.push(p.number(name, tag)?)
+            line.push(" $name=\"${p.get(name) ?? ""}\"")
+        }
+        if tag == "circle" || tag == "ellipse" {
+            page_circle(n[0], n[1], n[2], n[n.len() - 1], page_stretch(group.matrix), mut p.scratch) catch {
+                PathError { arc } => { fail told_arc(arc ?? 0.0) }
+            }
+        }
+    }
+    p.out.push_str("<$tag$line")
+    p.pens(matrix, true)
+    p.keep(["fill-rule"])
+    if p.has("data-thinnest") { p.write("data-thinnest", "") }
+    p.out.push_str("/>")
+}
+
+priv fn ToldPicture.close(mut p: ToldPicture, tag: str) fails { ToldError } {
+    if tag == "text" {
+        let .Some(group) = std.mem.replace(mut p.text, .None) else { return }
+        return p.text_end(group)?
+    }
+    if tag == "clipPath" { p.clip = .None; return }
+    if p.gradient.is_some() { return p.gradient_end(tag)? }
+    let _ = p.names.pop() ?? 0
+    if tag == "defs" { return }
+    let _ = (try p.groups.pop()).is_ok()
+    p.ended = p.names.is_empty()
+    p.out.push_str("</$tag>")
+}
+
+priv fn ToldPicture.element(mut p: ToldPicture, tag: str, single: bool) fails { ToldError } {
+    if p.has("opacity") && tag != "g" { fail p.refuse_in("the opacity of <$tag>", tag) }
+    if tag == "svg" { return p.root(single)? }
+    if p.groups.is_empty() { fail p.refuse("<$tag> outside the picture") }
+    let kept = p.names.contains('d')
+    if tag == "defs" {
+        if kept || p.clip.is_some() || !p.fields.is_empty() { fail p.refuse_in("<defs> where it is", tag) }
+        if !single { p.names.push('d') }
+        return
+    }
+    if kept {
+        if p.gradient.is_some() { return p.stop(tag, single)? }
+        if tag == "linearGradient" || tag == "radialGradient" { return p.gradient_start(tag, single)? }
+        return p.raster(tag, single)?
+    }
+    if p.clip.is_some() { return p.clip_shape(tag)? }
+    if tag == "clipPath" {
+        let id = p.get("id")
+        if id.is_none() { fail p.refuse_in("a clip path with no id", tag) }
+        if p.extra(["id"]) is .Some(name) { fail p.refuse_in("the attribute $name of a clip path", tag) }
+        if !single { p.clip = id }
+        return
+    }
+    let parent = p.groups[p.groups.len() - 1].clone()
+    let matrix = ""
+    let map = parent.matrix
+    if p.get("transform") is .Some(list) { map = page_compose(map, p.transform(list, tag, mut matrix)?) }
+    if p.has("stroke-width") && p.number("stroke-width", tag)? < 0.0 {
+        fail p.refuse_in("the stroke-width ${p.get("stroke-width") ?? ""}", tag)
+    }
+    let group = ToldGroup { matrix: map, stroke: p.get("stroke") ?? parent.stroke, fill: p.get("fill") ?? parent.fill }
+    if tag == "g" { return p.group_start(tag, matrix, move group, single)? }
+    if tag == "text" {
+        if !single { p.text = .Some(group); p.placed = matrix }
+        return
+    }
+    if !single { fail p.refuse_in("<$tag> with something inside it", tag) }
+    if tag == "use" {
+        let href = p.get("href")
+        let id = href ?? ""
+        // The pattern's dot takes no line's end.
+        let whole = id.len() > 1 && id.starts_with("#") && !id.contains("\n") && !id.contains("\r") && !id.contains("\u{2028}") && !id.contains("\u{2029}")
+        let number = if whole { p.rasters.get(id[1..]) ?? 0 } else { 0 }
+        if number == 0 { fail p.refuse_in("the use of ${p.quote(href)}", tag) }
+        p.out.push_str("<use href=\"#$number\"")
+        p.pens(matrix, false)
+        if p.has("data-opaque") { p.write("data-opaque", "") }
+        p.out.push_str("/>")
+        return
+    }
+    if p.has("data-link") { return p.link(tag, matrix)? }
+    if p.says("visibility", "hidden") || p.has("data-paper-sheet") { return }
+    if told_reference(p.get("fill") ?? "") is .Some(id) { return p.shade(tag, id, matrix, group)? }
+    p.shape(tag, matrix, group)?
+}
+
+priv fn ToldPicture.read(mut p: ToldPicture, data: [u8]) fails { ToldError } {
+    while p.at < data.len() {
+        if data[p.at] != '<' {
+            let from = p.at
+            p.at = std.bytes.find_byte(data, from, data.len(), '<')
+            if p.text.is_some() {
+                p.said.push(p.unescape(p.view(data, ToldSpan { from, end: p.at }), "")?)
+            } else if !told_trim(data[from..p.at]).is_empty() { fail p.refuse("text outside a text element") }
+            continue
+        }
+        let span = ToldSpan {}
+        let closing = false
+        let single = false
+        let _ = p.token(data, mut span, mut closing, mut single)?
+        let tag = p.view(data, span)
+        if !told_known(TOLD_ELEMENTS, tag) { fail p.refuse("the element <$tag>") }
+        let open: u8 = if tag == "svg" { 's' } else if tag == "g" { 'g' } else if tag == "defs" { 'd' } else { 0 }
+        let inside = if p.gradient is .Some(g) { g.tag.clone() } else { "" }
+        let ends = if tag == "text" { p.text.is_some() } else {
+            p.text.is_none() && (if tag == "clipPath" { p.clip.is_some() }
+                else if tag == "linearGradient" || tag == "radialGradient" { inside == tag }
+                else { p.clip.is_none() && inside.is_empty() && !p.names.is_empty() && p.names[p.names.len() - 1] == open })
+        }
+        if p.ended || (closing && (!ends || !p.attributes.is_empty())) || (!closing && p.text.is_some()) {
+            fail p.refuse("<${if closing { "/" } else { "" }}$tag> where it is")
+        }
+        if closing { p.close(tag)?; continue }
+        p.read_fields(data, tag)?
+        p.element(tag, single)?
+    }
+    if !p.paper || !p.groups.is_empty() || p.text.is_some() || p.clip.is_some() || p.gradient.is_some() {
+        fail p.refuse("a picture that ends before its last element closes")
+    }
+}
+
+/// Add a sheet that the quick reader leaves. On a refusal, `told` says why.
+priv fn plot_told_sheet(mut p: Plotter, picture: [u8], limit: u64) fails { DrawingError } {
+    let told = ToldPicture { page: p.pages.len() + 1, lone: p.w.lone }
+    let why = ""
+    told.read(picture) catch { ToldError { message } => { why = message } }
+    let before = p.bytes.len()
+    if told.paper || why.is_empty() {
+        plot_append_sheet(mut p, told.out, limit) catch {
+            DrawingError { message } => {
+                // What comes before a refusal has no end, which is no reason of its own.
+                if p.told.is_empty() { p.told = if why.is_empty() { message } else { why } }
+                fail drawing_error(message)
+            }
+        }
+    }
+    if !why.is_empty() {
+        // A picture refused after its end has a page by now, which the host is not to hear of.
+        p.bytes.truncate(before)
+        p.told = why
+        fail drawing_error("Unsupported picture")
+    }
+}
+
+priv fn told_test(body: str) -> str {
+    let p = Plotter {}
+    let head = "<svg data-layout=\"L1\" data-paper=\"ANSI A\" data-picture=\"3\" viewBox=\"0 -8 11 8\">"
+    plot_told_sheet(mut p, "$head$body", std.u64.MAX) catch { DrawingError { .. } => { return p.told } }
+    let text = std.text.from_utf8_slice(p.bytes.view_of()[17..]) ?? ""
+    let from = text.find("stream\n") ?? 0
+    text[from + 7..text.find("\nendstream") ?? 0].clone()
+}
+
+test "a picture is refused for the first fault in it" {
+    let what = "svgToPDF draws only what toSVG draws of a layout, and not "
+    let bad = "<g transform=\"turn(1)\"></g>"
+    assert told_test("$bad<x/></svg>") == "${what}the transform turn(1), in the element <g> of picture 1"
+    assert told_test("<x/>$bad</svg>") == "${what}the element <x>, in picture 1"
+    // JavaScript counts the two halves of a character past U+FFFF.
+    assert told_test("<g data-layer=\"\u{1f680}\"></g></svg><") == "${what}what it reads at character 108, in picture 1"
+    // A number that is too large comes before what is wrong after it.
+    let far = "<line x1=\"0\" y1=\"0\" x2=\"1e15\" y2=\"0\" stroke=\"#000000\"/>"
+    assert told_test("$far<x/></svg>") == "svgToPDF cannot write 72000000000000000: a page holds numbers under 10^15"
+    assert told_test("<x/>$far</svg>") == "${what}the element <x>, in picture 1"
+}
+
+test "a picture the quick reader leaves is drawn as one it takes" {
+    let path = "stroke=\"#000000\"/></svg>"
+    assert told_test("<path d=\" M 1,,2\u{2003}L 3 4 \" $path") == told_test("<path d=\"M 1 2 L 3 4\" $path")
+    assert told_test("<path d=\" M 1,,2\u{2003}L 3 4 \" $path").contains(" l\nS")
+}
+
+test "names of definitions and links are read as src/pdf.ts reads them" {
+    let stops = "<stop offset=\"0\" stop-color=\"#bbaacc\"/><stop offset=\"1\" stop-color=\"#0102ff\"/>"
+    let shade = "<defs><linearGradient id=\"a)\" gradientUnits=\"userSpaceOnUse\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"0\" spreadMethod=\"pad\" gradientTransform=\"matrix(2 0 0 3 0 0)\">$stops</linearGradient></defs>"
+    for (body, why) in [
+        ("$shade<path d=\"M 0 0 L 2 0 L 1 2 Z\" fill=\"url(#a))\" stroke=\"none\"/>", "the color \"url(#a))\""),
+        ("<g><rect data-link=\"L1\" data-paper-sheet=\"\" x=\"1\" y=\"-2\" width=\"1\" height=\"1\"/></g>", "a link that is not a hidden rectangle of the sheet"),
+        ("<clipPath id=\"c\" data-b=\"\" data-a=\"\"/>", "the attribute data-b of a clip path"),
+    ] {
+        let p = PageWriter { document: true }
+        let out = std.bytes.Bytes.new()
+        let drawn = true
+        page_content(mut p, mut out, "$body</svg>", PageMatrix {}) catch { PageError { .. } => { drawn = false } }
+        assert !drawn
+        assert told_test("$body</svg>").contains(why)
+    }
+}

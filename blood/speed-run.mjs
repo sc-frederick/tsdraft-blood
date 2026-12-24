@@ -57,6 +57,7 @@ const jobs = {
     },
   },
   toSVG: { drawn: true, run: ({ api }, [d, options]) => api.toSVG(d, { ...options, layout }) },
+  editDXF: { run: ({ api, read, edit }) => api.editDXF(bytes, edit, read) },
   lintEdit: { run: ({ api, edit, read }) => api.lintEdit(edit, read) },
   checkDrawingRead: { run: ({ api, read }) => api.checkDrawingRead(read) },
   checkEditedCopy: {

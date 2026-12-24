@@ -358,6 +358,40 @@ function liveBytes(drawing, options, liveLint = false) {
   if (!left) return input;
 }
 
+// Whether a report with an error may be wrong. Blood measures nothing past 1e100, finds a view empty
+// that shows only a broken entity, and reports a broken record in each place that holds it. JSON
+// holds none in two places, so only a live drawing is given.
+function doubtful(report, drawing) {
+  const errors = report.filter((item) => item.severity === "error");
+
+  if (!errors.length) return false;
+
+  if (report.some(({ message }) => /shows none of the drawing|(under|below) 1e100/.test(message)))
+    return true;
+
+  // The message about a broken record starts with its path.
+  if (errors.filter(({ message }) => /^\w+\[\d/.test(message)).length < 2) return false;
+  const seen = new Set();
+
+  function twice(value) {
+    if (!isObjectOrArray(value)) return false;
+
+    if (Array.isArray(value)) {
+      // lint reads a list to its first empty slot.
+      for (let i = 0; i in value; i++) if (twice(value[i])) return true;
+
+      return false;
+    }
+
+    if (seen.has(value)) return true;
+    seen.add(value);
+
+    return Object.values(value).some(twice);
+  }
+
+  return twice(drawing);
+}
+
 export function lintAPI(call) {
   function native(input, options, drawing, strict = false) {
     if (!input || !originalFaces()) return;
@@ -411,7 +445,9 @@ export function lintAPI(call) {
     lintJSON(json, options) {
       if (!isString(json)) return lint(json, options);
 
-      return native(source(json), options) ?? lint(JSON.parse(json), options);
+      const result = native(source(json), options);
+
+      return result && !doubtful(result) ? result : lint(JSON.parse(json), options);
     },
 
     lint(drawing, options) {
@@ -421,7 +457,8 @@ export function lintAPI(call) {
         ? native(input, options, drawing)
         : native(arrayInput(drawing, options, liveBytes));
 
-      if (result) return located(drawing, result, true) ?? lint(drawing, options);
+      if (result && !doubtful(result, drawing))
+        return located(drawing, result, true) ?? lint(drawing, options);
 
       return lint(drawing, options);
     },
@@ -429,13 +466,15 @@ export function lintAPI(call) {
     lintDWGJSON(json) {
       if (!isString(json)) throw new TypeError("Expected drawing JSON");
 
-      return dwg(source(json))?.issues ?? lintDWG(JSON.parse(json));
+      const issues = dwg(source(json))?.issues;
+
+      return issues && !doubtful(issues) ? issues : lintDWG(JSON.parse(json));
     },
 
     lintDWG(drawing) {
       const result = dwg(liveBytes(drawing));
 
-      if (!result) return lintDWG(drawing);
+      if (!result || doubtful(result.issues, drawing)) return lintDWG(drawing);
 
       if (!result.calls) return result.issues;
 

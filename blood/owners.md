@@ -22,12 +22,12 @@ or from the library's tests.
 | `drawCallouts`         |               110 |    20 |     17 |                    523 |  354 |    302 |
 | `dxfStructure`         |               0.6 |   0.3 |  0.099 |                    325 |   63 |     37 |
 | `editDWG`              |                46 |    24 |     36 |                    574 |  393 |    441 |
-| `editDXF`              |                10 |   9.7 |    6.4 |                    289 |  302 |    301 |
+| `editDXF`†             |               0.2 |  0.09 |   0.06 |                    156 |   39 |     25 |
 | `fromJSON`             |               0.4 |   0.2 |  0.066 |                    283 |   27 |     23 |
 | `lint`                 |             0.045 | 0.067 |  0.059 |                    128 |  111 |    107 |
 | `lintDWG`              |               0.2 |   0.3 |  0.041 |                    106 |   83 |     74 |
 | `placeCallouts`        |                72 |    20 |     15 |                    437 |  254 |    217 |
-| `readDWG`              |               5.6 |   1.3 |    1.9 |                    568 |  620 |    586 |
+| `readDWG`‡             |               6.8 |   6.5 |    5.8 |                    340 |  236 |    238 |
 | `readDXF`              |               1.2 |   0.5 |    0.5 |                    416 |  151 |    145 |
 | `readPicture`          |               0.9 |   0.7 |    0.4 |                   1211 |  914 |    956 |
 | `svgToPDF`\*           |               1.2 |   1.1 |        |                        |      |        |
@@ -35,8 +35,54 @@ or from the library's tests.
 | `toDXF`                |               0.2 |   0.2 |    0.1 |                    111 |   31 |     40 |
 | `toPDF`                |               2.1 |   0.7 |    0.3 |                    953 |  157 |    118 |
 
+`lint` and `lintDWG` leave most drawings with an odd value to TypeScript: one that JSON has no form
+for, such as a field set to `undefined`, a getter or an inherited field. The same goes for a long
+list that several places share, unless the drawing is small. TypeScript is quicker at those. Its
+linter stays for the builders and `lintEdit` anyway, so the lint lines in
+[fallbacks.txt](fallbacks.txt) stay too. TypeScript also gives a report again when it has an error
+and Blood could be wrong: about a record in two places, a number of 1e100 or more, or a view that
+looks empty.
+
+`toDWG` checks a drawing that has a field set to `undefined` with TypeScript's linter, and Blood
+then writes it: 0.22 s native and 0.27 s on Wasm for the permit set, against 0.42 s when TypeScript
+wrote it.
+TypeScript still writes a drawing with a getter, a hidden field or another value that JSON has no
+form for, a drawing past Blood's size limits, a paragraph with more than 64 different slants, and
+any drawing once a caller has changed `FONT_METRICS`, because Blood has its own copy of those
+widths. A test does the last, so the `toDWG` line stays in [fallbacks.txt](fallbacks.txt).
+
+`toDXF` writes every plain drawing in Blood, also one made for R12 that is saved as R2018. It leaves
+the same odd values, and a drawing with an error, to the [adapter](dxf-r2018.mjs). There TypeScript walks
+the drawing and Blood writes its entities. In the library's tests that is 417 drawings that are refused
+and two files of images with a field set to `undefined`, and they reach all the `toDXF` lines in
+fallbacks.txt. The lines stay. Blood would need another form of input for values that JSON has none
+for, and these drawings are rare. Milliseconds for the permit set with one such value on Wasm, measured
+2026-12-24:
+
+| Permit set with                   | Until declined | Adapter | Only the checks in Blood | TypeScript |
+| --------------------------------- | -------------: | ------: | -----------------------: | ---------: |
+| a field set to `undefined`        |              1 |     147 |                      241 |        300 |
+| a getter                          |              1 |     181 |                      284 |        259 |
+| a long list in two places         |             28 |     190 |                      299 |        274 |
+| an unknown layer, so an error     |             44 |      43 |                       43 |        107 |
+| a number that is NaN, so an error |             29 |     118 |                      140 |        108 |
+
 The callout rows place five labels. `dxfEditor` and `dwgEditor` also belong to Blood and read and
 edit the same way as the calls above. So does `OlePictures`, which only the readers use.
+
+† One line moved, measured 2026-12-24. The two languages share this call. TypeScript has the only
+editor. Blood hashes the file and lists where its records are, which was nine tenths of an edit's
+time, and `dxfEditor.records`, `links`, `headerWithoutSeed` and `xrefPathsWritten` use the same list.
+A whole editor in Blood took 138 to 161 ms on Wasm for the same edit. The standalone command
+still has its own.
+
+‡ With geometry, measured 2026-12-24. The small drawing is the site plan example. The two languages
+share this call too. TypeScript's reader answers it and `dwgEditor`. Blood unpacks the file, hashes
+it, decodes its records in batches and lists their references. Blood also has a whole reader, which
+answers the standalone command and `readDWGJSON`. For `readDWG` it would take 4.1 ms on Wasm and 3.9
+native for the small drawing, and 408 and 323 for the permit set, but it refuses most broken files.
+Without geometry it is quicker at every size: 114 ms against 128 on Wasm for the permit set, and 87
+against 115 native.
 
 ## TypeScript, over 1 ms in either language
 

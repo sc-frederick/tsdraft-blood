@@ -32,6 +32,7 @@ const pdfFields = new Set([
   "title",
   "plotTransparency",
   "deflate",
+  "missing",
   "xrefs",
   "images",
   "underlays",
@@ -203,17 +204,18 @@ function prepare(drawing, options, format, compress) {
   if (!sheets && Object.getOwnPropertyDescriptor(drawing, "format")?.value !== 0) return;
 
   if (format === "dxf") {
-    if (Object.getOwnPropertyDescriptor(drawing, "dxf")?.value === "R12") return;
-
     if (Object.keys(options).some((key) => key !== "version")) return;
+    const made = Object.getOwnPropertyDescriptor(drawing, "dxf")?.value;
 
-    if (options.version !== undefined && options.version !== "R2018") return;
+    if (options.version === undefined ? made === "R12" : options.version !== "R2018") return;
   } else {
     const allowed = format === "pdf" ? pdfFields : svgFields;
 
     if (Object.keys(options).some((key) => !allowed.has(key))) return;
 
-    if (options.deflate !== undefined && options.deflate !== compress) return;
+    if (options.deflate !== undefined && !isFunction(options.deflate)) return;
+
+    if (options.missing !== undefined && !isFunction(options.missing)) return;
 
     if (options.plotTransparency !== undefined && !isBoolean(options.plotTransparency)) return;
 
@@ -224,18 +226,24 @@ function prepare(drawing, options, format, compress) {
     if (options.layout !== undefined && !isString(options.layout)) return;
   }
 
-  const { xrefs, images, underlays, fonts, shx, deflate, version: _version, ...display } = options;
+  const { xrefs, images, underlays, fonts, shx, deflate, missing, version, ...display } = options;
 
   const settings = {
     format,
     ...display,
     byNameOnly: true,
-    compress: deflate !== undefined && deflate === compress,
+    compress: deflate !== undefined,
   };
+
+  // For a drawing that was made for R12.
+  if (format === "dxf" && version) settings.version = version;
 
   const live = format === "svg" || format === "pdf";
 
   if (live) settings.live = true;
+
+  // The caller's own functions run on the objects of the file.
+  if (missing || (deflate && deflate !== compress)) settings.events = true;
 
   if (sheets) settings.sheets = true;
 
@@ -370,12 +378,12 @@ function pictures(bytes) {
   return { model, layouts };
 }
 
-export function liveOutput(call, compress) {
+export function liveOutput(call, plots = {}) {
   return function output(format, drawing, options = {}) {
     let args;
 
     try {
-      args = prepare(drawing, options, format, compress);
+      args = prepare(drawing, options, format, plots.deflatePDF);
     } catch {
       // Let the general writer handle an unreadable option, detached buffer
       // or other object with behavior outside the plain-data contract.
@@ -389,7 +397,14 @@ export function liveOutput(call, compress) {
 
     if (format === "pictures") return pictures(bytes);
 
-    if (format === "pdf" && bytes[0] !== 0x7b) return bytes;
+    const { events } = args[2];
+
+    // An error starts with {"ra, which is no object's number.
+    if (format === "pdf" && !(bytes[0] === 0x7b && bytes[3] === 0x61))
+      return events ? plots.replay(bytes, options) : bytes;
+
+    // Sheets before the one at fault may have something to say to the caller.
+    if (events) return;
     const result = decoder.decode(bytes);
 
     if ((format === "svg" || format === "pdf") && result.startsWith("{")) {
