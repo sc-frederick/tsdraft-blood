@@ -1,6 +1,6 @@
 import { callOf } from "../src/callsite.ts";
 import { compactSource } from "./lint-copies.mjs";
-import { arrayInput } from "./lint-arrays.mjs";
+import { lintPacket, lintSource, repeats, restoreHalves } from "./lint-host.mjs";
 import { representable } from "./lint-live.mjs";
 import { lintContext } from "./lint-context.mjs";
 import { drawingBytes, drawingLimit, isProxy, plainBytes } from "./dwg-snapshot.mjs";
@@ -22,7 +22,6 @@ export function located(drawing, diagnostics, unique = false) {
   if (!diagnostics.length) return diagnostics;
   let layouts, blocks;
   const attributes = new Map();
-  const ambiguous = Symbol();
   const capped = unique && diagnostics.some((d) => d.rule === "check-capped");
 
   // Different definitions may have the same label but different recorded
@@ -37,13 +36,16 @@ export function located(drawing, diagnostics, unique = false) {
       if (field === "tag") {
         if (!unique || !map.has(name)) map.set(name, { first: i, duplicates: [], next: 0 });
         else map.get(name).duplicates.push(i);
-      } else map.set(name, unique && map.has(name) ? ambiguous : item);
+      } else if (!unique || !map.has(name)) map.set(name, item);
     }
 
     return map;
   }
 
   for (const item of diagnostics) {
+    const { definition } = item;
+    delete item.definition;
+
     if (item.entity === undefined && item.viewport === undefined && item.attribute === undefined)
       continue;
     let space = drawing;
@@ -56,8 +58,6 @@ export function located(drawing, diagnostics, unique = false) {
       space = layouts.get(item.layout);
     }
 
-    if (space === ambiguous) return;
-
     if (!space) continue;
 
     let call;
@@ -69,11 +69,11 @@ export function located(drawing, diagnostics, unique = false) {
       const tag = attributes.get(space).get(item.attribute);
 
       if (!tag) continue;
-      let index = tag.first;
+      let index = definition ?? tag.first;
 
       // A complete duplicate-tag report visits every definition after
       // the first in order. Other rules cannot identify which one failed.
-      if (tag.duplicates.length) {
+      if (definition === undefined && tag.duplicates.length) {
         if (capped || item.rule !== "duplicate-attribute") return;
         index = tag.duplicates[tag.next++];
 
@@ -85,6 +85,18 @@ export function located(drawing, diagnostics, unique = false) {
 
     if (call) item.call = call;
   }
+
+  return diagnostics;
+}
+
+// Whether a report may give a malformed record that many places hold more than once.
+function repeated(drawing, diagnostics) {
+  return diagnostics.some((item) => item.severity === "error") && repeats(drawing);
+}
+
+// The definition a problem of an attribute is about finds its call. A text has no calls.
+function unlocated(diagnostics) {
+  for (const item of diagnostics ?? []) delete item.definition;
 
   return diagnostics;
 }
@@ -393,6 +405,39 @@ export function lintAPI(call) {
     if (output) return JSON.parse(decoder.decode(output));
   }
 
+  // A drawing that JSON cannot carry, read as the rules read it.
+  function tolerant(drawing, options) {
+    if (!originalFaces()) return;
+    const found = lintSource(drawing, drawingLimit);
+    const settings = lintContext(options, drawing);
+
+    if (!found || !settings) return;
+    const { standard, discipline, version, context } = settings;
+    let input = found.bytes;
+
+    if (found.irregular.length || found.shared || options !== undefined) {
+      const fields = standard === undefined ? undefined : plainBytes(standard);
+
+      if (standard !== undefined && !fields) return;
+      const { irregular, shared, twice } = found;
+      const plain = { irregular, shared, twice, version, discipline };
+      input = lintPacket(input, plain, { standard: fields, context });
+    }
+
+    const output = requestBytes(
+      call,
+      "tsdraft_lint_input",
+      input,
+      Math.min(limit, Math.max(4096, input.length * 2)),
+      32 * 1024 * 1024,
+    );
+
+    if (!output) return;
+    const result = JSON.parse(decoder.decode(output));
+
+    return found.broken ? restoreHalves(result) : result;
+  }
+
   function dwg(input) {
     if (!input || !originalFaces()) return;
 
@@ -411,33 +456,30 @@ export function lintAPI(call) {
     lintJSON(json, options) {
       if (!isString(json)) return lint(json, options);
 
-      return native(source(json), options) ?? lint(JSON.parse(json), options);
+      return unlocated(native(source(json), options)) ?? lint(JSON.parse(json), options);
     },
 
     lint(drawing, options) {
-      const input = liveBytes(drawing, options, options === undefined);
+      let result = native(liveBytes(drawing, options, options === undefined), options, drawing);
 
-      const result = input
-        ? native(input, options, drawing)
-        : native(arrayInput(drawing, options, liveBytes));
+      if (result && repeated(drawing, result)) result = undefined;
+      result ??= tolerant(drawing, options);
 
-      if (result) return located(drawing, result, true) ?? lint(drawing, options);
-
-      return lint(drawing, options);
+      return (result && located(drawing, result, true)) ?? lint(drawing, options);
     },
 
     lintDWGJSON(json) {
       if (!isString(json)) throw new TypeError("Expected drawing JSON");
 
-      return dwg(source(json))?.issues ?? lintDWG(JSON.parse(json));
+      return unlocated(dwg(source(json))?.issues) ?? lintDWG(JSON.parse(json));
     },
 
     lintDWG(drawing) {
       const result = dwg(liveBytes(drawing));
 
-      if (!result) return lintDWG(drawing);
+      if (!result || repeated(drawing, result.issues)) return lintDWG(drawing);
 
-      if (!result.calls) return result.issues;
+      if (!result.calls) return unlocated(result.issues);
 
       return located(drawing, result.issues, true) ?? lintDWG(drawing);
     },
@@ -487,7 +529,7 @@ export function lintAPI(call) {
       const errors = diagnostics.filter((d) => d.severity === "error" || d.rule === "check-capped");
 
       if (errors.length) {
-        const found = text ? errors : located(json, errors, true);
+        const found = text ? unlocated(errors) : located(json, errors, true);
 
         if (!found) return readJSON(json);
         throw new DrawingError(found);

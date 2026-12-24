@@ -5,12 +5,30 @@ priv fn lint_point(n: std.json.DocNode, field: str) -> LintPoint {
     LintPoint { x: lint_xy(p, 0), y: lint_xy(p, 1) }
 }
 
+/// Whether a value is two numbers, each finite or not.
+priv fn lint_pair(v: std.json.DocNode) -> bool {
+    if !v.is_array() || v.len() != 2 { return false }
+    let items = v.elems()
+    while items.next(v) is .Some(x) { if !model_numeric(x) { return false } }
+    true
+}
+
 priv fn lint_far(v: std.json.DocNode) -> bool {
     if v.is_array() { return lint_xy(v, 0).abs() >= 1e100 || lint_xy(v, 1).abs() >= 1e100 }
-    (v.as_f64() ?? 0.0).abs() >= 1e100
+    (model_f64(v) ?? 0.0).abs() >= 1e100
+}
+
+priv fn lint_finite(v: std.json.DocNode) -> bool {
+    if v.is_array() { return lint_xy(v,0).is_finite() && lint_xy(v,1).is_finite() }
+    (model_f64(v) ?? 0.0).is_finite()
 }
 
 priv fn lint_limit(n: std.json.DocNode, fields: [str], label: str, at: LintAt, mut log: LintLog) {
+    if log.unchecked {
+        for field in fields {
+            if n.get(field) is .Some(v) && !lint_finite(v) { lint_error(mut log,at,"geometry","$label must be finite numbers"); return }
+        }
+    }
     for field in fields {
         if n.get(field) is .Some(v) {
             if lint_far(v) { lint_error(mut log, at, "geometry", "$label: $RULE_LARGE"); return }
@@ -18,51 +36,238 @@ priv fn lint_limit(n: std.json.DocNode, fields: [str], label: str, at: LintAt, m
     }
 }
 
-priv fn lint_extent(mut index: LintIndex, p: LintPoint) {
-    if index.bounds is .Some(box) {
-        let next = box
-        next.low.x = std.num.min(next.low.x, p.x)
-        next.low.y = std.num.min(next.low.y, p.y)
-        next.high.x = std.num.max(next.high.x, p.x)
-        next.high.y = std.num.max(next.high.y, p.y)
-        index.bounds = .Some(next)
-    } else { index.bounds = .Some(LintBox { low: p, high: p }) }
+priv fn lint_extent(mut index: LintIndex, p: LintPoint) { index.bounds = lint_widened(index.bounds,p) }
+
+priv fn lint_widened(bounds: Option<LintBox>, p: LintPoint) -> Option<LintBox> {
+    if p.x.is_nan() || p.y.is_nan() { return bounds }
+    let box = bounds ?? return .Some(LintBox { low: p, high: p })
+    box.low.x = std.num.min(box.low.x, p.x)
+    box.low.y = std.num.min(box.low.y, p.y)
+    box.high.x = std.num.max(box.high.x, p.x)
+    box.high.y = std.num.max(box.high.y, p.y)
+    .Some(box)
+}
+
+// What JavaScript's arithmetic reads a value as, or none where it throws.
+priv fn lint_coerced(value: Option<std.json.DocNode>) -> Option<f64> {
+    let v = value ?? return .Some(std.f64.NAN)
+    if model_f64(v) is .Some(x) { return .Some(x) }
+    if v.is_bool() { return .Some(if v.as_bool() ?? false { 1.0 } else { 0.0 }) }
+    if v.is_null() { return .Some(0.0) }
+    if v.is_array() {
+        return match v.len() { 0 => .Some(0.0), 1 => lint_coerced(v.at(0)), _ => .Some(std.f64.NAN) }
+    }
+    let odd = model_odd(v)
+    if odd == .Bigint || odd == .Symbol { return .None }
+    // Its own toString is no function here, so reading it as a number throws.
+    if v.is_object() && v.get("toString") is .Some(_) { return .None }
+    if v.get(MODEL_VALUE) is .Some(own) { return .Some(model_f64(own) ?? std.f64.NAN) }
+    if v.as_str() is .Some(s) {
+        if s.trim().is_empty() { return .Some(0.0) }
+        let x: Option<f64> = try std.num.parse_f64(s.trim())
+        return .Some(x ?? std.f64.NAN)
+    }
+    .Some(std.f64.NAN)
+}
+
+// A coordinate as the reference reads it. It leaves out a point with a NaN, but a value that is
+// no number at all spoils each side of the box it reaches.
+priv fn lint_coordinate(p: std.json.DocNode, i: u64, mut index: LintIndex) -> f64 {
+    let v: Option<std.json.DocNode> = if p.is_array() { p.at(i) } else { .None }
+    let .Some(x) = lint_coerced(v) else { index.unboxed = true; return std.f64.NAN }
+    if x.is_nan() && !(if v is .Some(n) { model_numeric(n) } else { false }) { index.spoiled = true }
+    x
+}
+
+priv fn lint_extent_of(value: Option<std.json.DocNode>, mut index: LintIndex) {
+    let .Some(p) = value else { index.unboxed = true; return }
+    if !p.is_array() && !p.is_str() { index.unboxed = true; return }
+    let x = lint_coordinate(p,0,mut index)
+    let y = lint_coordinate(p,1,mut index)
+    lint_extent(mut index,LintPoint { x,y })
+}
+
+priv fn lint_endless(box: Option<LintBox>) -> bool {
+    let b = box ?? return false
+    !b.low.x.is_finite() || !b.low.y.is_finite() || !b.high.x.is_finite() || !b.high.y.is_finite()
+}
+
+priv fn lint_infinite(n: std.json.DocNode, field: str) -> bool {
+    let .Some(v) = n.get(field) else { return false }
+    if v.is_array() {
+        return !lint_xy(v,0).is_nan() && !lint_xy(v,0).is_finite() || !lint_xy(v,1).is_nan() && !lint_xy(v,1).is_finite()
+    }
+    let x = model_f64(v) ?? 0.0
+    !x.is_nan() && !x.is_finite()
+}
+
+// Whether an infinite size or place leaves what an annotation draws at both ends of an axis. Its
+// box then has no middle, and no view overlaps it. An infinite point that it measures instead
+// draws nothing there.
+priv fn lint_boundless(n: std.json.DocNode, kind: str) -> bool {
+    if kind == "insert" { return lint_infinite(n,"scale") }
+    if kind == "leader" {
+        return n.get("block").is_none() && (lint_infinite(n,"textHeight") || lint_infinite(n,"gap"))
+    }
+    if lint_infinite(n,"scale") { return true }
+    match kind {
+        // Along an axis the other coordinate of the line is multiplied by 0.
+        "linear-dimension" => lint_infinite(n,"line") && lint_num(n,"angle",0.0)%90.0 != 0.0,
+        "aligned-dimension" => lint_infinite(n,"offset"),
+        "radius-dimension" | "diameter-dimension" => lint_infinite(n,"textFromCenter"),
+        "jogged-radius-dimension" => lint_infinite(n,"jog"),
+        "arc-length-dimension" | "angular-dimension" => lint_infinite(n,"at"),
+        _ => false,
+    }
+}
+
+// What an annotation with an infinite number adds to the box, or whether that number is its own to
+// measure.
+priv fn lint_open(n: std.json.DocNode, kind: str, mut index: LintIndex) -> bool {
+    if kind != "insert" && kind != "leader" && !kind.ends_with("-dimension") { return false }
+    let log = LintLog { diagnostics: [] }
+    if kind != "insert" && lint_unstyled(n,kind,index,mut log) { return false }
+    for field in ["line","jog","at","scale"] {
+        // A number where a point belongs cannot be read as one.
+        if field == "scale" && kind != "insert" { continue }
+        let v = n.get(field) ?? continue
+        if !v.is_array() && lint_infinite(n,field) { index.unboxed = true; return true }
+    }
+    if kind == "angular-dimension" && lint_infinite(n,"scale") {
+        // Its text and arrows are nowhere, but its arc is not.
+        lint_extent(mut index,lint_point(n,"vertex"))
+        lint_extent(mut index,lint_point(n,"at"))
+        return true
+    }
+    if kind == "ordinate-dimension" && lint_infinite(n,"scale") {
+        let p = lint_point(n,"feature")
+        let s = lint_num(n,"scale",1.0)
+        lint_extent(mut index,if lint_str(n,"axis") == "x" { LintPoint { x: p.x, y: s } } else { LintPoint { x: s, y: p.y } })
+        return true
+    }
+    if kind == "leader" && lint_infinite(n,"arrowSize") {
+        lint_extent(mut index,lint_point(n,"at"))
+        return true
+    }
+    if lint_boundless(n,kind) {
+        index.spoiled = true
+        // The corners of a block that an infinite scale leaves without a number count for nothing.
+        if kind == "insert" { index.vague = true }
+        return true
+    }
+    false
+}
+
+// A coordinate of a circle's box, whose sum is text where either side is none of JavaScript's
+// numbers. The text can still read as one.
+priv fn lint_reach(a: Option<std.json.DocNode>, b: Option<std.json.DocNode>, sum: bool, mut index: LintIndex) -> f64 {
+    if sum && (lint_wordy(a) || lint_wordy(b)) {
+        let text = "${lint_worded(a)}${lint_worded(b)}"
+        let x: Option<f64> = try std.num.parse_f64(text.trim())
+        if x is .Some(value) { return value }
+        index.spoiled = true
+        return std.f64.NAN
+    }
+    let .Some(x) = lint_coerced(a) else { index.unboxed = true; return std.f64.NAN }
+    let .Some(y) = lint_coerced(b) else { index.unboxed = true; return std.f64.NAN }
+    if sum { x+y } else { x-y }
+}
+
+priv fn lint_wordy(value: Option<std.json.DocNode>) -> bool {
+    let v = value ?? return false
+    v.is_str() || v.is_array() || v.is_object() || model_odd(v) == .Function
+}
+
+priv fn lint_worded(value: Option<std.json.DocNode>) -> str {
+    let v = value ?? return "undefined"
+    if v.as_str() is .Some(s) { return s.clone() }
+    if v.is_array() {
+        return match v.len() { 0 => "", 1 => lint_worded(v.at(0)), _ => "," }
+    }
+    if v.is_object() || model_odd(v) == .Function { return "object" }
+    model_shown(v)
+}
+
+priv fn lint_loop_drawn(n: std.json.DocNode) -> bool {
+    let .Some(points) = n.get("points") else { return false }
+    if !points.is_array() { return false }
+    let it = points.elems()
+    while it.next(points) is .Some(p) {
+        if !p.is_array() || p.len() != 2 || !model_numeric(p.at(0) ?? return false) || !model_numeric(p.at(1) ?? return false) { return false }
+    }
+    true
 }
 
 // For mixed spaces a subset of the box can prove overlap, never emptiness.
 priv fn lint_bounds(n: std.json.DocNode, kind: str, mut index: LintIndex) {
     match kind {
         "line" => {
-            lint_extent(mut index, lint_point(n, "from"))
-            lint_extent(mut index, lint_point(n, "to"))
+            lint_extent_of(n.get("from"),mut index)
+            lint_extent_of(n.get("to"),mut index)
         },
-        "point" => lint_extent(mut index, lint_point(n, "at")),
+        "point" => if n.get("at") is .Some(p) {
+            if p.is_array() && model_f64(p.at(0) ?? return).is_some() && model_f64(p.at(1) ?? return).is_some() && lint_finite(p) {
+                lint_extent(mut index,lint_point(n,"at"))
+            }
+        },
         "circle" | "arc" => {
-            let c = lint_point(n, "center")
-            let r = lint_num(n, "radius", 0.0)
-            lint_extent(mut index, LintPoint { x: c.x - r, y: c.y - r })
-            lint_extent(mut index, LintPoint { x: c.x + r, y: c.y + r })
+            let .Some(c) = n.get("center") else { index.unboxed = true; return }
+            if c.is_null() { index.unboxed = true; return }
+            let r = n.get("radius")
+            for sum in [false,true] {
+                let x = lint_reach(if c.is_array() { c.at(0) } else { .None },r,sum,mut index)
+                let y = lint_reach(if c.is_array() { c.at(1) } else { .None },r,sum,mut index)
+                lint_extent(mut index,LintPoint { x,y })
+            }
         },
         "hatch" => {
             if n.get("loops") is .Some(loops) {
                 let it = loops.elems()
-                while it.next(loops) is .Some(boundary) { lint_bounds(boundary, "polyline", mut index) }
+                // What a loop with a value of the wrong type draws is not known.
+                while it.next(loops) is .Some(boundary) { if lint_loop_drawn(boundary) { lint_bounds(boundary, "polyline", mut index) } else { index.vague = true } }
             }
         },
         "wipeout" | "polyline" => {
             if n.get("bulges").is_some() || n.get("width").is_some() || n.get("widths").is_some() { index.uncertain = true }
+            let before = (index.bounds,index.spoiled)
+            index.bounds = .None
+            index.spoiled = false
             if n.get("points") is .Some(points) {
                 let it = points.elems()
                 while it.next(points) is .Some(p) {
-                    lint_extent(mut index, LintPoint { x: lint_xy(p, 0), y: lint_xy(p, 1) })
+                    if model_odd(p) == .Slot { break }
+                    lint_extent_of(.Some(p),mut index)
                 }
             }
+            // The box of these points goes to the whole one as two corners. A spoiled one is left out.
+            let own: Option<LintBox> = if index.spoiled { .None } else { index.bounds }
+            index.bounds = before.0
+            index.spoiled = before.1
+            if own is .Some(box) {
+                lint_extent(mut index,box.low)
+                lint_extent(mut index,box.high)
+            }
         },
-        _ => { index.uncertain = true },
+        _ => {
+            // An item that is no entity draws nothing.
+            if !n.is_object() || lint_open(n,kind,mut index) { return }
+            if (kind == "text" || kind == "paragraph") && n.get("at") is .Some(p) && p.is_array() && lint_wordy(p.at(1)) {
+                // A height added to what is no number gives text, which has no box.
+                if lint_coerced(p.at(1)).is_none() { index.unboxed = true; return }
+                let x = lint_coerced(p.at(0)) ?? { index.unboxed = true; return }
+                if !x.is_nan() { index.spoiled = true; return }
+            }
+            index.uncertain = true
+        },
     }
 }
 
+priv fn lint_bulge(v: std.json.DocNode) -> str {
+    if !lint_finite(v) { "must be a finite number" } else if lint_far(v) { RULE_LARGE } else { "" }
+}
+
 priv fn lint_width(x: f64) -> str {
+    if !x.is_finite() { return "must be a finite number" }
     if lint_written(x) < 0.0 { return RULE_WIDTH }
     if x >= 1e100 { return RULE_LARGE }
     ""
@@ -84,7 +289,8 @@ priv fn lint_sides(n: std.json.DocNode, sides: u64, at: LintAt, mut log: LintLog
         let i: u64 = 0
         while it.next(list) is .Some(v) {
             if field == "bulges" {
-                if lint_far(v) { lint_error(mut log, at, "geometry", "its bulge $i: $RULE_LARGE"); break }
+                let issue = lint_bulge(v)
+                if !issue.is_empty() { lint_error(mut log, at, "geometry", "its bulge $i: $issue"); break }
             } else {
                 let issue = lint_width(lint_xy(v, 0))
                 if issue.is_empty() { issue = lint_width(lint_xy(v, 1)) }
@@ -148,16 +354,17 @@ priv fn lint_geometry(n: std.json.DocNode, kind: str, at: LintAt, mut log: LintL
         "point" => {
             lint_limit(n, ["at"], "its point", at, mut log)
             let rotation = lint_num(n, "rotation", 0.0)
-            if rotation < 0.0 || rotation >= 360.0 { lint_error(mut log, at, "geometry", "its rotation must be from 0 up to 360") }
+            if !(rotation >= 0.0 && rotation < 360.0) { lint_error(mut log, at, "geometry", "its rotation must be from 0 up to 360") }
         },
         "circle" | "arc" => {
             lint_limit(n, ["center"], "its center", at, mut log)
-            let problem = lint_size(lint_num(n, "radius", 0.0))
+            let r = lint_num(n, "radius", 0.0)
+            let problem = if r.is_finite() { lint_size(r) } else { "This value must be finite" }
             if !problem.is_empty() { lint_error(mut log, at, "geometry", "radius: $problem") }
             if kind == "arc" {
                 let a = lint_num(n, "startAngle", 0.0)
                 let b = lint_num(n, "endAngle", 0.0)
-                if a < 0.0 || b < 0.0 || a >= 360.0 || b >= 360.0 { lint_error(mut log, at, "geometry", "its angles must be from 0 up to 360") }
+                if !(a >= 0.0 && b >= 0.0 && a < 360.0 && b < 360.0) { lint_error(mut log, at, "geometry", "its angles must be from 0 up to 360") }
                 else if a == b { lint_error(mut log, at, "geometry", "its start and end angles must differ") }
                 else if lint_same_angle(a, b) {
                     let delta = b - a + 360.0
@@ -171,14 +378,14 @@ priv fn lint_geometry(n: std.json.DocNode, kind: str, at: LintAt, mut log: LintL
             lint_limit(n, ["center", "majorAxis"], "its center and major axis", at, mut log)
             if log.diagnostics.len() != before { return "" }
             let ratio = lint_written(lint_num(n, "ratio", 0.0))
-            if ratio <= 0.0 || ratio > 1.0 { lint_error(mut log, at, "geometry", RULE_ELLIPSE_RATIO) }
+            if !(ratio > 0.0 && ratio <= 1.0) { lint_error(mut log, at, "geometry", RULE_ELLIPSE_RATIO) }
             let p = lint_point(n, "majorAxis")
             if lint_written(p.x) == 0.0 && lint_written(p.y) == 0.0 { lint_error(mut log, at, "geometry", RULE_ELLIPSE_AXIS) }
             if n.get("startParameter").is_some() != n.get("endParameter").is_some() { lint_error(mut log, at, "geometry", RULE_ELLIPSE_PARAMETERS_PAIR) }
             else if n.get("startParameter").is_some() {
                 let a = lint_num(n, "startParameter", 0.0)
                 let b = lint_num(n, "endParameter", 0.0)
-                if a < 0.0 || b < 0.0 || a >= 360.0 || b >= 360.0 { lint_error(mut log, at, "geometry", RULE_ELLIPSE_PARAMETERS_RANGE) }
+                if !(a >= 0.0 && b >= 0.0 && a < 360.0 && b < 360.0) { lint_error(mut log, at, "geometry", RULE_ELLIPSE_PARAMETERS_RANGE) }
                 else if lint_same_angle(a, b) { lint_error(mut log, at, "geometry", RULE_ELLIPSE_PARAMETERS_SAME) }
             }
         },
@@ -192,7 +399,7 @@ priv fn lint_geometry(n: std.json.DocNode, kind: str, at: LintAt, mut log: LintL
                     for i in 0..2 {
                         if log.unchecked {
                             let value = p.at(i) ?? return ""
-                            if !value.is_number() { lint_error(mut log,at,"geometry","its scale: A scale must be a finite number"); break }
+                            if !(model_f64(value) ?? std.f64.NAN).is_finite() { lint_error(mut log,at,"geometry","its scale: A scale must be a finite number"); break }
                         }
                         let x = lint_xy(p, i)
                         if lint_written(x) == 0.0 { lint_error(mut log, at, "geometry", "its scale: $RULE_SCALE_ZERO"); break }

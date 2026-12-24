@@ -5,7 +5,7 @@ namespace tsdraft
 priv struct FirmWindow {
     priv layout: str = ""
     priv shown: str
-    priv own: str = ""
+    priv own: Option<str> = .None
     priv ratio: f64 = 0.0
     priv scale: f64 = 1.0
     priv view: Option<InspectView> = .None
@@ -17,9 +17,12 @@ priv fn firm_annotations(root: std.json.DocNode,s: std.json.DocNode,mut p: CadPl
     if !firm_model_walk(root,mut f,mut log) { return }
     let model = cad_field(root,"entities")
     let layouts = cad_field(root,"layouts")
+    // No viewport has a scale over units that lint does not know.
+    let scaled = lint_has(["in","ft","mm","cm","m"],cad_str(root,"units"))
     let it = layouts.elems()
     for sheet_index in 0..layouts.len() {
         let sheet = it.next(layouts) ?? break
+        if sheet.len() == 0 { continue }
         let name = cad_str(sheet,"name")
         let paper = cad_str(sheet,"paper")
         let (units,_,_) = rule_paper(paper)
@@ -31,25 +34,24 @@ priv fn firm_annotations(root: std.json.DocNode,s: std.json.DocNode,mut p: CadPl
         // text if even the mandatory scans cannot fit the remaining budget.
         let probe = views.elems()
         let least = 0u64
-        for i in 0..views.len() {
+        let shown = if scaled { views.len() } else { 0 }
+        for i in 0..shown {
             let v = probe.next(views) ?? break
-            if f.seen.contains("invalid/layouts[$sheet_index].viewports[$i]") { continue }
-            let own = cad_str(v,"view",cad_str(v,"id"))
-            let passes = if own.is_empty() || lint_units16(own) > 64 { 2u64 } else { 3u64 }
+            if v.len() == 0 || f.seen.contains("invalid/layouts[$sheet_index].viewports[$i]") { continue }
+            let passes = if firm_own(v).is_none() { 2u64 } else { 3u64 }
             least += 512+model.raw_bytes().len+16*passes*model.len()
             if least > f.left { log.complete = false; return }
         }
         let windows = views.elems()
-        for i in 0..views.len() {
+        for i in 0..shown {
             let v = windows.next(views) ?? break
-            if f.seen.contains("invalid/layouts[$sheet_index].viewports[$i]") { continue }
+            if v.len() == 0 || f.seen.contains("invalid/layouts[$sheet_index].viewports[$i]") { continue }
             if !firm_spend(512+cad_field(root,"entities").raw_bytes().len,mut f,mut log) { return }
             let view = inspect_view(v,cad_paper(paper)?,cad_units(root)?)?
             let ratio = cad_num(v,"ratio")
             let scale = f.scales.get_cloned(model_number(lint_written(ratio))) ?? "a ratio of ${model_number(ratio)}"
             let which = if v.get("id").is_some() { std.json.encode(cad_str(v,"id")) } else { "#$i of $label" }
-            let own = cad_str(v,"view",cad_str(v,"id"))
-            let window = FirmWindow { shown: "in viewport $which at $scale",own: if lint_units16(own) <= 64 { std.text.ascii_lower_str(own) } else { "" },
+            let window = FirmWindow { shown: "in viewport $which at $scale",own: firm_own(v),
                 ratio,scale: view.scale,view: .Some(move view) }
             firm_lettering(root,s,root,mut p,mut window,mut f,mut log)?
         }
@@ -70,17 +72,31 @@ priv fn firm_frozen(layer: str,w: FirmWindow) -> bool {
     false
 }
 
-priv fn firm_wrong(view: str,at: LintAt,geometry: bool,mut w: FirmWindow,mut log: LintLog) {
-    if view.is_empty() || w.own.is_empty() || w.own == std.text.ascii_lower_str(view) || !w.warned.insert(at.entity ?? 0) { return }
+// The view a viewport shows, as its name compares, or nothing when it has none to compare.
+priv fn firm_own(v: std.json.DocNode) -> Option<str> {
+    firm_named(if v.get("view").is_some() { v.get("view") } else { v.get("id") })
+}
+
+priv fn firm_named(n: Option<std.json.DocNode>) -> Option<str> {
+    let .Some(v) = n else { return .None }
+    let .Some(name) = v.as_str() else { return .None }
+    if lint_units16(name) > 64 { return .None }
+    .Some(lint_lower(name))
+}
+
+priv fn firm_wrong(view: Option<str>,at: LintAt,geometry: bool,mut w: FirmWindow,mut log: LintLog) {
+    let .Some(own) = w.own.clone() else { return }
+    let .Some(name) = view.clone() else { return }
+    if own == lint_lower(name) || !w.warned.insert(at.entity ?? 0) { return }
     let reason = if geometry { "which shows a different view" } else { "which shows another view at its scale" }
-    lint_warn(mut log,at,"viewport-shows-other-view","It is drawn for the view ${std.json.encode(view)}, and is shown ${w.shown}, $reason. Keep each view's drawing in its own part of model space, out of the other's viewport, or freeze its layer in this viewport")
+    lint_warn(mut log,at,"viewport-shows-other-view","It is drawn for the view ${std.json.encode(name)}, and is shown ${w.shown}, $reason. Keep each view's drawing in its own part of model space, out of the other's viewport, or freeze its layer in this viewport")
 }
 
 priv fn firm_round(n: f64) -> str {
     model_number(std.num.parse_f64(std.text.fmt_f64_fixed(n,3)) ?? n)
 }
 
-priv fn firm_height(s: std.json.DocNode,at: LintAt,what: str,height: f64,style: str,view: str,note: bool,
+priv fn firm_height(s: std.json.DocNode,at: LintAt,what: str,height: f64,style: str,view: Option<str>,note: bool,
     mut w: FirmWindow,mut f: FirmIndex,mut log: LintLog) {
     let plotted = height*w.scale
     let minimum = cad_num(s,"minTextHeight")
@@ -122,7 +138,7 @@ priv fn firm_lettering(root: std.json.DocNode,s: std.json.DocNode,space: std.jso
     let list = cad_field(space,"entities")
     let m = CadMatrix { a: 1.0,b: 0.0,c: 0.0,d: 1.0,x: 0.0,y: 0.0 }
     for pass in 0..3 {
-        if pass == 2 && w.own.is_empty() { return }
+        if pass == 2 && w.own.is_none() { return }
         let it = list.elems()
         for i in 0..list.len() {
             let e = it.next(list) ?? break
@@ -136,8 +152,7 @@ priv fn firm_lettering(root: std.json.DocNode,s: std.json.DocNode,space: std.jso
             if firm_frozen(layer,w) || (if insert { f.seen.contains("frozen/$layer") } else { f.seen.contains("hidden/$layer") }) { continue }
             let at = firm_at(e,i,base)
             at.prefix = "$kind #$i$suffix: "
-            let view = cad_str(e,"view")
-            if lint_units16(view) > 64 { view = "" }
+            let view: Option<str> = if firm_named(e.get("view")).is_some() { .Some(cad_str(e,"view")) } else { .None }
             if insert || kind == "text" || kind == "paragraph" {
                 if pass == 0 {
                     firm_text(root,s,e,p,m,layer,at,view,0,false,mut w,mut f,mut log)?
@@ -150,15 +165,9 @@ priv fn firm_lettering(root: std.json.DocNode,s: std.json.DocNode,space: std.jso
                 let .Some(style) = f.styles.get_cloned("$family/$key") else { continue }
                 let same = lint_written(w.ratio) == lint_written(style.ratio)
                 if pass == 0 && kind == "leader" {
-                    // Missing note styles are reported by the base rules.
-                    // Extents still measures that note with the default font.
-                    let styles = cad_field(root,"leaderStyles")
-                    let cursor = p.leaders.get_cloned(key) ?? fail drawing_error("Unknown leader style")
-                    let entry = cursor.next(styles) ?? fail drawing_error("Missing leader style")
-                    let font = author_key(cad_str(e,"textStyle",cad_str(entry,"textStyle","Standard")))
-                    if !p.style_index.contains(font) { p.style_index.insert(move font,0) }
                     if same && e.get("text").is_some() {
-                        firm_leader(root,s,e,p,style,at,mut w,mut f,mut log)?
+                        // The base rules report a leader that cannot be drawn.
+                        firm_leader(root,s,e,p,style,at,mut w,mut f,mut log) catch { DrawingError { .. } => { continue } }
                     }
                 }
                 if pass != 1 { continue }
@@ -166,9 +175,9 @@ priv fn firm_lettering(root: std.json.DocNode,s: std.json.DocNode,space: std.jso
                     let bounds = cad_empty()
                     if kind == "leader" {
                         let scratch = scene_scratch()
-                        cad_leader(mut scratch,root,e,p,mut bounds)?
+                        cad_leader(mut scratch,root,e,p,mut bounds) catch { DrawingError { .. } => { continue } }
                     } else {
-                        let .Some(index) = p.picture_index.get_cloned("5/$i") else { log.complete = false; return }
+                        let .Some(index) = p.picture_index.get_cloned("5/$i") else { continue }
                         bounds = p.pictures[index].bounds
                     }
                     if !firm_visible(bounds,w) { continue }
@@ -181,7 +190,7 @@ priv fn firm_lettering(root: std.json.DocNode,s: std.json.DocNode,space: std.jso
                     let why = if style.ratio == 0.0 { "which is for a layout" } else { "for ${style.label}" }
                     lint_error(mut log,at,"$family-off-scale","It is in the $family style $q, $why, and is shown ${w.shown}. Draw it in the view of the viewport that shows it")
                 }
-            } else if pass == 2 && !view.is_empty() && std.text.ascii_lower_str(view) != w.own && kind != "table" {
+            } else if pass == 2 && view.is_some() && firm_named(e.get("view")) != w.own && kind != "table" {
                 if firm_geometry(e,w,mut f,mut log) { firm_wrong(view,at,true,mut w,mut log) }
             }
         }
@@ -190,7 +199,7 @@ priv fn firm_lettering(root: std.json.DocNode,s: std.json.DocNode,space: std.jso
 
 
 priv fn firm_text(root: std.json.DocNode,s: std.json.DocNode,e: std.json.DocNode,p: CadPlan,m: CadMatrix,layer: str,
-    at: LintAt,view: str,depth: u64,title: bool,mut w: FirmWindow,mut f: FirmIndex,mut log: LintLog) fails { DrawingError } {
+    at: LintAt,view: Option<str>,depth: u64,title: bool,mut w: FirmWindow,mut f: FirmIndex,mut log: LintLog) fails { DrawingError } {
     let kind = cad_str(e,"kind")
     if kind != "insert" {
         let what = if depth > 0 { "The text ${std.json.encode(cad_str(e,"value"))} of its block" }
@@ -239,26 +248,29 @@ priv fn firm_text(root: std.json.DocNode,s: std.json.DocNode,e: std.json.DocNode
     }
 }
 
-priv fn firm_measure(s: std.json.DocNode,e: std.json.DocNode,p: CadPlan,m: CadMatrix,at: LintAt,view: str,title: bool,
+priv fn firm_measure(s: std.json.DocNode,e: std.json.DocNode,p: CadPlan,m: CadMatrix,at: LintAt,view: Option<str>,title: bool,
     what: str,value: str,mut w: FirmWindow,mut f: FirmIndex,mut log: LintLog) fails { DrawingError } {
     let height = cad_num(e,"height")
     let dir = cad_vector(cad_num(e,"rotation")*std.f64.PI/180.0)
     let along = js_hypot(m.a*dir.x+m.c*dir.y,m.b*dir.x+m.d*dir.y)
     // A sufficiently deep chain of inserts can shrink the baseline to zero.
     let across = if along==0.0 { 0.0 } else { height*(m.a*m.d-m.b*m.c).abs()/along }
-    if !across.is_finite() || height <= 0.0 { log.complete = false; return }
+    if !across.is_finite() { log.complete = false; return }
     if w.view.is_some() {
-        let bounds = cad_empty()
-        if cad_str(e,"kind") == "paragraph" {
-            bounds = firm_paragraph(e,p,m,value)?
-        } else {
-            let t = cad_text(e,p,value.clone())?
-            cad_text_bounds(t,p,m,mut bounds)
-        }
+        // The base rules report a text that cannot be measured.
+        let bounds = firm_text_bounds(e,p,m,value) catch { DrawingError { .. } => { return } }
         if !firm_visible(bounds,w) { return }
     }
     let role = if title { "" } else { cad_str(e,"style") }
     firm_height(s,at,what,across,role,view,false,mut w,mut f,mut log)
+}
+
+priv fn firm_text_bounds(e: std.json.DocNode,p: CadPlan,m: CadMatrix,value: str) -> GeoBox fails { DrawingError } {
+    if cad_str(e,"kind") == "paragraph" { return firm_paragraph(e,p,m,value)? }
+    let bounds = cad_empty()
+    let t = cad_text(e,p,value.clone())?
+    cad_text_bounds(t,p,m,mut bounds)
+    bounds
 }
 
 priv fn firm_leader(root: std.json.DocNode,s: std.json.DocNode,e: std.json.DocNode,p: CadPlan,style: FirmStyle,
@@ -277,7 +289,7 @@ priv fn firm_leader(root: std.json.DocNode,s: std.json.DocNode,e: std.json.DocNo
     let h = cad_leader_scaled(e,entry,"textHeight",0.0)
     for line in space.texts {
         if firm_visible(line.box,w) {
-            firm_height(s,at,"The line ${std.json.encode(line.value)} of its note",h,role,"",true,mut w,mut f,mut log)
+            firm_height(s,at,"The line ${std.json.encode(line.value)} of its note",h,role,.None,true,mut w,mut f,mut log)
         }
     }
 }
@@ -324,11 +336,11 @@ priv fn firm_geometry(e: std.json.DocNode,w: FirmWindow,mut f: FirmIndex,mut log
     }
     if kind == "point" { return inspect_holds(corners,cad_point(e,"at")) }
     if kind == "ellipse" { return firm_ellipse(e,corners,mut f,mut log) }
-    if kind == "spline" { return firm_spline(e,corners,mut f,mut log) ?? { log.complete = false; return false } }
+    if kind == "spline" { return firm_spline(e,corners,mut f,mut log) ?? false }
     if kind == "hatch" { return firm_fill(e,corners,mut f,mut log) }
     if kind == "wipeout" {
         let list = cad_field(e,"points")
-        if list.len()<3 || !firm_spend(384*list.len(),mut f,mut log) { log.complete = false; return false }
+        if !firm_spend(384*list.len(),mut f,mut log) { return false }
         return firm_face(corners,q_points(list),0.0)
     }
     if kind == "underlay" && !cad_bool(e,"on",true) { return false }
@@ -404,7 +416,6 @@ priv fn firm_paragraph(e: std.json.DocNode,p: CadPlan,m: CadMatrix,value: str) -
         flags: cad_flag(cad_str(e,"lineSpacingStyle") == "exactly",4),
         align: match cad_str(e,"align") { "center" => 1,"right" => 2,_ => 0 },
         down: match cad_str(e,"valign") { "middle" => 1,"bottom" => 2,_ => 0 } }
-    cad_positive(note.height,"paragraph height")?
     if note.width < 0.0 || note.spacing < 0.25 || note.spacing > 4.0 { fail drawing_error("Invalid paragraph size") }
     if e.get("columns") is .Some(c) {
         let count = cad_num(c,"count",1000.0)

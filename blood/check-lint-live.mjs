@@ -258,12 +258,12 @@ function checkSharedLists(check, strict) {
   check(shared, { version: "R2018" }, "tsdraft_output");
   strict(shared);
 
-  // Preserve the live work budget for a costly repeated list.
+  // A long list read again costs work, which Blood counts by the size of the drawing.
   const points = Array.from({ length: 128 }, (_, i) => [i, 0]);
   const poly = { kind: "polyline", layer: "0", points, closed: false };
   const large = { ...drawing, entities: [poly, poly] };
+  check(large);
   const original = lintAPI(() => assert.fail("shared work must stay live"));
-  assert.deepEqual(original.lint(large), lint(large));
   assert.deepEqual(decode(original.fromJSON, large), decode(fromJSON, large));
 }
 
@@ -436,7 +436,7 @@ function checkExceptional(check) {
     [{ ...image, width: NaN, misspelled: undefined }, text],
   ]) {
     [entities[0], entities[1]] = pair;
-    assert.deepEqual(fallback.lint(drawing), lint(drawing));
+    check(drawing);
   }
 
   console.log("Matched " + (count + 1) + " exceptional live drawings directly in Blood.");
@@ -572,7 +572,7 @@ export function checkLintLive(call) {
   check({ ...base, xrefs: [{ name: "Map", path: "a.dwg" }] }, { xrefs }, "tsdraft_output");
 
   // Omitting unknown keys, dictionary entries or bad coordinates could
-  // turn an invalid drawing into a valid one. Leave the live value intact.
+  // turn an invalid drawing into a valid one. Lint has a form for them, which no strict read takes.
   const original = lintAPI(() => assert.fail("not representable"));
   const sparse = { ...base, entities: new Array(1) };
   assert.deepEqual(decode(original.fromJSON, sparse), decode(fromJSON, sparse));
@@ -591,7 +591,7 @@ export function checkLintLive(call) {
     }),
     { ...base, layersExtra: undefined },
   ]) {
-    assert.deepEqual(original.lint(drawing), lint(drawing));
+    check(drawing);
     assert.deepEqual(decode(original.fromJSON, drawing), decode(fromJSON, drawing));
   }
 

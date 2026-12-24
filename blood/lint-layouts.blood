@@ -87,6 +87,9 @@ priv fn lint_layouts(root: std.json.DocNode, list: std.json.DocNode, mut index: 
         lint_entities(n, "layout", name, .None, mut index, mut log)
         if n.get("links") is .Some(links) {
             lint_links(links, name, paper, cad_count(n, "entities"), mut index, mut log)
+            if !log.irregular.is_empty() && log.complete && index.stopped.is_empty() {
+                lint_slot("$path.links",cad_count(n,"links"),"link",LintAt { field:"layout",name:name.clone() },mut log)
+            }
         }
         if input.item is .Some(item) { lint_input_mark(mut log,from,item) }
     }
@@ -164,17 +167,37 @@ priv fn lint_view(root: std.json.DocNode, view: std.json.DocNode, at: LintAt, pa
     let dx = width / (height / lint_written(vh)) / 2.0
     let dy = lint_written(vh) / 2.0
     lint_boxed(root, mut index, mut log)
-    if !index.stopped.is_empty() || lint_reaches(index.bounds, x, y, dx, dy, cos, sin) { return }
-    if index.uncertain {
+    // A box that starts at infinity reads as one of nothing.
+    if index.bounds is .Some(b) && b.low.x == std.f64.INFINITY && !index.uncertain && !index.endless { index.bounds = .None }
+    if index.bounds.is_none() && !index.uncertain && !index.endless && !index.spoiled && !index.vague &&
+        (cad_field(root,"entities").is_array() && cad_count(root,"entities") > 0 || log.irregular.contains("entities")) {
+        // Entities that draw nothing take the unit square.
+        index.bounds = .Some(LintBox { low: LintPoint { x: 0.0, y: 0.0 }, high: LintPoint { x: 1.0, y: 1.0 } })
+    }
+    if !index.stopped.is_empty() || index.unboxed || !index.spoiled && !index.endless && lint_reaches(index.bounds, x, y, dx, dy, cos, sin) { return }
+    if (index.uncertain || index.endless) && !index.spoiled {
         // The cheap box can prove overlap. Before reporting an empty view,
         // measure the whole model once and share it across all sheets.
-        let bounds = lint_model_bounds(root, index, mut log) catch {
-            DrawingError { .. } => { log.complete = false; return }
+        // The measurement takes a drawing with no error in its entities.
+        let bounds: Option<LintBox> = try { .Some(lint_sound_bounds(root, index, mut log)?) } catch {
+            DrawingError { .. } => {
+                let (box, all) = lint_loose_bounds(root, index, mut log)
+                index.vague = index.vague || !all
+                let open = lint_open_bounds(root, index, mut log)
+                if box is .Some(b) { open = lint_widened(lint_widened(open, b.low), b.high) }
+                if open.is_some() || index.vague { open } else { .Some(LintBox { low: LintPoint { x: 0.0, y: 0.0 }, high: LintPoint { x: 1.0, y: 1.0 } }) }
+            }
         }
-        index.bounds = .Some(bounds)
+        if index.endless && lint_open_bounds(root, index, mut log) is .Some(open) {
+            bounds = lint_widened(lint_widened(bounds, open.low), open.high)
+        }
+        index.bounds = bounds
         index.uncertain = false
+        index.endless = false
         if lint_reaches(index.bounds, x, y, dx, dy, cos, sin) { return }
     }
+    // What could not be measured may be what the viewport shows.
+    if index.vague { log.complete = false; return }
     if twist != 0.0 {
         lint_warn(mut log, at, "viewport", "the viewport shows none of the drawing: nothing in model space reaches into the rectangle it shows, ${model_number(lint_written(2.0*dx))} by ${model_number(2.0*dy)} about ${model_number(lint_written(x))}, ${model_number(lint_written(y))}, turned ${model_number(twist)} degrees")
         return
@@ -258,11 +281,8 @@ priv fn lint_links(list: std.json.DocNode, name: str, paper: (str, f64, f64), en
         if n.get("at") is .Some(place) {
             if place.as_str() is .Some(id) {
                 // Links use the layout's id lookup even when the entity
-                // itself has an invalid id. Unicode folding is host-only.
-                if id.len() <= 192 {
-                    for c in id.chars() { if c > 127 { log.complete = false; return } }
-                }
-                if id.len() > 64 || !index.names.contains("sheet/${index.sheet}/${std.text.ascii_lower_str(id)}") {
+                // itself has an invalid id.
+                if lint_units16(id) > 64 || !index.names.contains("sheet/${index.sheet}/${lint_lower(id)}") {
                     lint_warn(mut log, at, "link", "its at names ${std.json.encode(id)}, which is no entity of the layout, so the PDF has no link there")
                 }
             } else if !log.unchecked || model_tuple(place,4) { lint_link_rect(place, "at", paper, at, mut log) }

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { checkLintOdd } from "./check-lint-odd.mjs";
 import { checkLintWalk } from "./check-lint-walk.mjs";
 import { BUILT_IN_STANDARD, createDrawing, lint } from "../src/index.ts";
 import { lintAPI } from "./lint.mjs";
@@ -246,6 +247,7 @@ export function lintContextCases(check) {
 
 export function checkLintContext(call) {
   checkLintWalk(call);
+  checkLintOdd(call);
   let completed = 0;
 
   const api = lintAPI((name, ...args) => {

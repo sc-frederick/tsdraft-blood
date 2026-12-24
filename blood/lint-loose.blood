@@ -1,0 +1,228 @@
+namespace tsdraft
+
+// The box of a model whose entities have errors, which the CAD measurement pass refuses whole. A
+// copy with only what places the ink, without colors, line weights and what is no entity, goes
+// through the rules again. What they still refuse is left out, and the rest is measured.
+priv struct LintLoose {
+    // Whether an entity that may draw something is missing from the copy.
+    priv unsure: bool = false,
+    priv styles: std.BTreeSet<str>,
+    priv media: u64 = 0,
+}
+
+priv fn lint_loose_bounds(root: std.json.DocNode, index: LintIndex, mut log: LintLog) -> (Option<LintBox>, bool) {
+    let work = LintLoose { styles: std.BTreeSet.new() }
+    let o = DxJson {}
+    let units = lint_str(root,"units")
+    o.put("format","0")
+    o.put("units",std.json.encode(if lint_has(["in","ft","mm","cm","m"],units) { units } else { "in" }))
+    o.put("dxf","\"R2018\"")
+    o.put("layers","[{\"name\":\"0\",\"color\":7}]")
+    o.put("textStyles",lint_loose_styles(root,mut work))
+    for field in ["dimensionStyles","leaderStyles","tableStyles"] {
+        let list = cad_field(root,field)
+        let kept: Vec<str> = []
+        let seen: std.BTreeSet<str> = std.BTreeSet.new()
+        let it = list.elems()
+        while it.next(list) is .Some(s) {
+            let key = rule_name(lint_str(s,"name"),mut log).key
+            let sound = match field {
+                "dimensionStyles" => index.dims.contains(key),
+                "leaderStyles" => index.leader_scales.contains(key),
+                _ => index.table_styles.contains(key),
+            }
+            if sound && seen.insert(move key) { kept.push(lint_loose_style(s,work)) }
+        }
+        o.put(field,dx_array(kept))
+    }
+    let names: Vec<str> = []
+    let forms: Vec<Vec<str>> = []
+    let lists: Vec<Vec<str>> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let blocks = cad_field(root,"blocks")
+    let each = blocks.elems()
+    while each.next(blocks) is .Some(b) {
+        let name = lint_str(b,"name")
+        let known = rule_name(name,mut log).key
+        if name.is_empty() || !seen.insert(move known) { continue }
+        let own = DxJson {}
+        own.put("name",std.json.encode(name))
+        let base = lint_point(b,"base")
+        if b.get("base") is .Some(p) && p.is_array() && base.x.is_finite() && base.y.is_finite() { own.put("base",standard_raw(p)) }
+        let tags: std.BTreeSet<str> = std.BTreeSet.new()
+        let given: Vec<str> = []
+        let list = cad_field(b,"attributes")
+        let it = list.elems()
+        while it.next(list) is .Some(d) {
+            if d.is_object() && tags.insert(lint_str(d,"tag")) { given.push(lint_loose_fields(d,mut work)) }
+        }
+        names.push(own.json())
+        forms.push(move given)
+        lists.push(lint_loose_items(b,index,mut work,mut log))
+    }
+    let items = lint_loose_items(root,index,mut work,mut log)
+    let given = lint_loose_doc(o,names,forms,lists,items)
+    let doc = std.json.Doc.parse(given) ?? return (.None,false)
+    let again = LintLog { unchecked: true, diagnostics: [], irregular: std.BTreeSet.new() }
+    let result = lint_run(doc,true,.None,move again)
+    if !result.complete { return (.None,false) }
+    // The places of the entities that the rules refuse, each by its block and its index.
+    let refused: std.BTreeSet<str> = std.BTreeSet.new()
+    for d in result.diagnostics {
+        if d.severity != "error" && d.rule != "check-capped" { continue }
+        let block = d.block ?? ""
+        let list = cad_field(doc.root(),"entities")
+        if !block.is_empty() {
+            let place = lint_loose_place(names,block) ?? return (.None,false)
+            list = cad_field(cad_field(doc.root(),"blocks").at(place) ?? return (.None,false),"entities")
+        }
+        let i = d.entity ?? { work.unsure = true; if !block.is_empty() { let _ = refused.insert(block.clone()) }; continue }
+        let _ = refused.insert("$block/$i")
+        if d.message.contains("is not defined") || !lint_draws_nothing(list.at(i) ?? return (.None,false),d.rule) { work.unsure = true }
+    }
+    if !refused.is_empty() {
+        for i in 0..names.len() {
+            let block = lint_loose_name(names[i])
+            if refused.contains(block) { forms[i] = []; lists[i] = [] } else { lists[i] = lint_loose_rest(lists[i],refused,block) }
+        }
+        items = lint_loose_rest(items,refused,"")
+    }
+    if items.is_empty() { return (.None,!work.unsure) }
+    let sound = std.json.Doc.parse(lint_loose_doc(o,names,forms,lists,items)) ?? return (.None,false)
+    let box: Option<LintBox> = try { .Some(lint_cad_bounds(sound.root())?) } catch { DrawingError { .. } => .None }
+    (box,box.is_some() && !work.unsure)
+}
+
+priv fn lint_loose_name(shell: str) -> str {
+    let doc = std.json.Doc.parse(shell) ?? return ""
+    lint_str(doc.root(),"name")
+}
+
+priv fn lint_loose_place(names: [str], block: str) -> Option<u64> {
+    for i in 0..names.len() { if lint_loose_name(names[i]) == block { return .Some(i) } }
+    .None
+}
+
+priv fn lint_loose_rest(items: [str], refused: std.BTreeSet<str>, block: str) -> Vec<str> {
+    let rest: Vec<str> = []
+    for i in 0..items.len() { if !refused.contains("$block/$i") { rest.push(items[i].clone()) } }
+    rest
+}
+
+// Whether an entity with a problem of its own draws nothing at all, as these do.
+priv fn lint_draws_nothing(e: std.json.DocNode, rule: str) -> bool {
+    if rule.starts_with("undefined-") || rule == "check-capped" { return false }
+    let kind = lint_str(e,"kind")
+    // A table whose cells do not fit is an error that still draws.
+    if kind == "table" { return rule == "format" }
+    // A mirrored image or page is an error that still draws.
+    for field in ["width","height","scale"] {
+        if (kind == "image" || kind == "underlay") && lint_num(e,field,1.0) < 0.0 { return false }
+    }
+    lint_has(["image","underlay","ellipse","spline"],kind)
+}
+
+priv fn lint_loose_doc(o: DxJson, names: [str], forms: [Vec<str>], lists: [Vec<str>], items: [str]) -> str {
+    let blocks: Vec<str> = []
+    for i in 0..names.len() {
+        let name = names[i]
+        blocks.push("${name[0..name.len()-1]},\"attributes\":[${std.text.join(forms[i],",")}],\"entities\":[${std.text.join(lists[i],",")}]}")
+    }
+    let all: Vec<str> = []
+    for item in items { all.push(item.clone()) }
+    let head = o.json()
+    "${head[0..head.len()-1]},\"blocks\":[${std.text.join(blocks,",")}],\"entities\":[${std.text.join(all,",")}]}"
+}
+
+priv fn lint_loose_items(space: std.json.DocNode, index: LintIndex, mut work: LintLoose, mut log: LintLog) -> Vec<str> {
+    let items: Vec<str> = []
+    let list = cad_field(space,"entities")
+    if !list.is_array() { return items }
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        if model_odd(e) == .Slot { break }
+        // An item that is no entity draws nothing, and neither does one in a style that is not
+        // there or an insert of a block that is not.
+        if !e.is_object() { continue }
+        let kind = lint_str(e,"kind")
+        if !kind.ends_with("-dimension") && !lint_has(["line","polyline","circle","point","arc","ellipse","spline",
+            "text","paragraph","insert","leader","image","underlay","hatch","wipeout","table"],kind) { continue }
+        if lint_unstyled(e,kind,index,mut log) { continue }
+        if kind == "insert" && !index.ids.contains("block/${rule_name(lint_str(e,"block"),mut log).key}") { continue }
+        items.push(lint_loose_fields(e,mut work))
+    }
+    items
+}
+
+// The fields of an entity or an attribute that place its ink.
+priv fn lint_loose_fields(e: std.json.DocNode, mut work: LintLoose) -> str {
+    let o = DxJson {}
+    o.put("layer","\"0\"")
+    let kind = lint_str(e,"kind")
+    let lettered = kind.is_empty() || kind == "text"
+    // An item with no rotation is not turned.
+    let turn = e.get("rotation")
+    let still = if turn is .Some(r) { lettered && r.is_null() } else { true }
+    if still && (lettered || lint_has(["paragraph","insert","image","underlay","table"],kind)) { o.put("rotation","0") }
+    let it = e.fields()
+    while it.next(e) is .Some(f) {
+        let key = f.key_str()
+        if key.starts_with(MODEL_UNSET) || key == MODEL_HIDDEN || key == MODEL_INHERITED { continue }
+        if lint_has(["layer","id","view","color","transparency","linetype","lineweight","linetypeScale","linetypeGeneration"],key) { continue }
+        if (key == "style" && (kind.is_empty() || kind == "text" || kind == "paragraph") || key == "textStyle") &&
+            !work.styles.contains(author_key(f.value.as_str() ?? "")) { continue }
+        let read = match kind {
+            "image" => lint_has(["kind","path","pixels","at","width","height","rotation","clip"],key),
+            "underlay" => lint_has(["kind","path","page","pageSize","at","scale","rotation","clip"],key),
+            "ellipse" => lint_has(["kind","center","majorAxis","ratio","startParameter","endParameter"],key),
+            "spline" => lint_has(["kind","degree","knots","controlPoints","weights","fitPoints","startTangent","endTangent"],key) ||
+                key == "closed" && f.value.is_bool(),
+            "hatch" => key == "kind" || key == "loops",
+            "table" => lint_has(["kind","style","at","rotation","columns","title","titleHeight","header","headerHeight","rows","rowHeights"],key),
+            _ => true,
+        }
+        if !read { continue }
+        if key == "page" && f.value.is_str() { o.put(key,"\"1\""); continue }
+        if key == "path" && f.value.is_str() && (kind == "image" || kind == "underlay") {
+            work.media += 1
+            o.put(key,if kind == "image" { "\"i${work.media}.png\"" } else { "\"u${work.media}.pdf\"" })
+            continue
+        }
+        if key == "rotation" && (kind == "point" || lettered && f.value.is_null()) { continue }
+        o.put(key,standard_raw(f.value))
+    }
+    o.json()
+}
+
+priv fn lint_loose_style(s: std.json.DocNode, work: LintLoose) -> str {
+    let o = DxJson {}
+    let it = s.fields()
+    while it.next(s) is .Some(f) {
+        let key = f.key_str()
+        if key.starts_with(MODEL_UNSET) || key == MODEL_HIDDEN || key == MODEL_INHERITED { continue }
+        if key == "textStyle" && !work.styles.contains(author_key(f.value.as_str() ?? "")) { continue }
+        o.put(key,standard_raw(f.value))
+    }
+    o.json()
+}
+
+// The first text style of each name, with a width and a slant that are numbers.
+priv fn lint_loose_styles(root: std.json.DocNode, mut work: LintLoose) -> str {
+    let kept: Vec<str> = []
+    let list = cad_field(root,"textStyles")
+    let it = list.elems()
+    while it.next(list) is .Some(s) {
+        let name = lint_str(s,"name")
+        if name.is_empty() || !work.styles.insert(author_key(name)) { continue }
+        let o = DxJson {}
+        o.put("name",std.json.encode(name))
+        let font = lint_str(s,"font")
+        o.put("font",std.json.encode(if font.is_empty() { "txt.shx" } else { font }))
+        let width = lint_num(s,"widthFactor",1.0)
+        if width > 0.0 && width < 1e100 { o.put("widthFactor",model_number(width)) }
+        let slant = lint_num(s,"obliqueAngle",0.0)
+        if slant.abs() < 1e100 { o.put("obliqueAngle",model_number(slant)) }
+        kept.push(o.json())
+    }
+    dx_array(kept)
+}

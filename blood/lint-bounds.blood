@@ -69,6 +69,75 @@ priv fn lint_model_bounds(root: std.json.DocNode, index: LintIndex, mut log: Lin
     lint_cad_bounds(root)?
 }
 
+priv fn lint_sound_bounds(root: std.json.DocNode, index: LintIndex, mut log: LintLog) -> LintBox fails { DrawingError } {
+    for d in log.diagnostics { if d.severity == "error" { fail drawing_error("The drawing has errors") } }
+    lint_model_bounds(root,index,mut log)?
+}
+
+// Whether a text or an insert of a block has an infinite place.
+priv fn lint_far_text(b: std.json.DocNode) -> bool {
+    let items = cad_field(b,"entities")
+    if !items.is_array() { return false }
+    let item = items.elems()
+    while item.next(items) is .Some(n) {
+        if lint_has(["text","paragraph","insert"],lint_str(n,"kind")) && lint_infinite(n,"at") { return true }
+    }
+    false
+}
+
+// The box of a drawing that no file can hold: what lint_bounds measured, with
+// the corners of each block that an insert places. An infinite point sends the
+// corners it reaches to infinity.
+priv fn lint_open_bounds(root: std.json.DocNode, index: LintIndex, mut log: LintLog) -> Option<LintBox> {
+    let nodes: Vec<std.json.DocNode> = []
+    let blocks = cad_field(root,"blocks")
+    let each = blocks.elems()
+    let source: u64 = 0
+    while each.next(blocks) is .Some(b) {
+        if index.ids.contains("source/$source") { nodes.push(b) }
+        source += 1
+    }
+    let open = index.bounds
+    let left: u64 = 100000
+    lint_open_walk(root,.None,nodes,index,0,mut left,mut open,mut log)
+    open
+}
+
+priv fn lint_open_walk(space: std.json.DocNode, outer: Option<CadMatrix>, nodes: [std.json.DocNode], index: LintIndex, depth: u64,
+    mut left: u64, mut open: Option<LintBox>, mut log: LintLog) {
+    let list = cad_field(space,"entities")
+    if !list.is_array() || depth > 32 { return }
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        if left == 0 { return }
+        left -= 1
+        if lint_str(e,"kind") != "insert" { continue }
+        let id = index.ids.get_cloned("block/${rule_name(lint_str(e,"block"),mut log).key}") ?? continue
+        if id >= nodes.len() || id >= index.boxes.len() { continue }
+        let m = lint_walk_matrix(e,index.bases[id]) ?? continue
+        if outer is .Some(o) { m = cad_compose(o,m) }
+        for field in ["entities","attributes"] {
+            let items = cad_field(nodes[id],field)
+            if !items.is_array() { continue }
+            let item = items.elems()
+            while item.next(items) is .Some(n) {
+                if !lint_has(["text","paragraph"],lint_str(n,"kind")) || !lint_infinite(n,"at") { continue }
+                let q = lint_point(n,"at")
+                let p = cad_map(m,GeoPoint { x: q.x, y: q.y })
+                open = lint_widened(open,LintPoint { x: p.x, y: p.y })
+            }
+        }
+        // A box that starts at infinity reads as one of nothing.
+        if index.boxes[id] is .Some(own) && own.low.x != std.f64.INFINITY {
+            for i in 0..4 {
+                let p = cad_map(m,GeoPoint { x: if i % 2 == 0 { own.low.x } else { own.high.x }, y: if i < 2 { own.low.y } else { own.high.y } })
+                open = lint_widened(open,LintPoint { x: p.x, y: p.y })
+            }
+        }
+        lint_open_walk(nodes[id],.Some(m),nodes,index,depth+1,mut left,mut open,mut log)
+    }
+}
+
 // Reuse the CAD measurement pass, including text ink, attribute placement,
 // curves, dimensions and cells. Compose each chain of insert matrices before
 // mapping the corners. Mapping a child's enclosing rectangle at every level
@@ -115,9 +184,6 @@ priv fn lint_walk_bounds(root: std.json.DocNode, model: CadSpace, blocks: [CadSp
     // blocks uses the unit box. An empty model never asks for this pass.
     if walk_empty(box) {
         box = GeoBox { low: GeoPoint { x: 0.0, y: 0.0 }, high: GeoPoint { x: 1.0, y: 1.0 } }
-    }
-    for n in [box.low.x, box.low.y, box.high.x, box.high.y] {
-        if !n.is_finite() { fail drawing_error("Viewport extent overflow") }
     }
     LintBox { low: LintPoint { x: box.low.x, y: box.low.y }, high: LintPoint { x: box.high.x, y: box.high.y } }
 }

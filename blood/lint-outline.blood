@@ -1,0 +1,301 @@
+// The outline of the block a leader places instead of a note, as leader-outline.ts reads it: from
+// a block that may hold values of any type, following the blocks it inserts eight deep.
+namespace tsdraft
+
+priv const LINT_OUTLINE_DEPTH: u64 = 8
+// How many entities, and points of polylines, one outline reads.
+priv const LINT_OUTLINE_ITEMS: u64 = 4096
+
+@derive(Copy)
+priv struct LintOutline {
+    priv box: Option<GeoBox> = .None
+    // Where it crosses the level line through its base point.
+    priv crossing: Option<(f64, f64)> = .None
+    priv read: u64 = 0
+}
+
+// The blocks of a drawing by their number in the index, and the outline of each once it is known.
+priv struct LintSymbolSet {
+    blocks: std.json.DocNode
+    cursors: Vec<Option<std.json.DocElems>>
+    known: std.BTreeMap<u64, LintOutline> = std.BTreeMap.new()
+}
+
+priv fn lint_symbol_set(root: std.json.DocNode, index: LintIndex) -> LintSymbolSet {
+    let blocks = cad_field(root,"blocks")
+    let cursors: Vec<Option<std.json.DocElems>> = Vec.filled(index.blocks.len(),.None)
+    let it = blocks.elems()
+    let i: u64 = 0
+    loop {
+        let here = it
+        if it.next(blocks).is_none() { break }
+        if index.ids.get_cloned("source/$i") is .Some(id) { cursors[id] = .Some(here) }
+        i += 1
+    }
+    LintSymbolSet { blocks, cursors }
+}
+
+priv fn lint_truthy(v: std.json.DocNode) -> bool {
+    match model_odd(v) {
+        .NaN | .Undefined | .Slot => return false,
+        .Bigint | .Symbol | .Function | .Foreign => return true,
+        .None => {},
+    }
+    if v.as_bool() is .Some(b) { return b }
+    if v.is_number() { return v.as_f64() != .Some(0.0) }
+    if v.as_str() is .Some(s) { return !s.is_empty() }
+    v.is_object() || v.is_array()
+}
+
+priv fn lint_loose_number(v: Option<std.json.DocNode>) -> f64 {
+    if v is .Some(n) { model_f64(n) ?? std.f64.NAN } else { std.f64.NAN }
+}
+
+// The point a list of numbers holds, with NaN for any value that is no number.
+priv fn lint_loose_point(v: Option<std.json.DocNode>, fallback: f64) -> GeoPoint {
+    if v is .Some(n) {
+        if n.is_array() { return GeoPoint { x: lint_loose_number(n.at(0)), y: lint_loose_number(n.at(1)) } }
+    }
+    GeoPoint { x: fallback, y: fallback }
+}
+
+priv fn LintOutline.add(mut o: LintOutline, p: GeoPoint) {
+    if !p.x.is_finite() || !p.y.is_finite() { return }
+    let b = o.box ?? { o.box = .Some(GeoBox { low: p, high: p }); return }
+    o.box = .Some(GeoBox { low: GeoPoint { x: std.f64.min(b.low.x,p.x), y: std.f64.min(b.low.y,p.y) },
+        high: GeoPoint { x: std.f64.max(b.high.x,p.x), y: std.f64.max(b.high.y,p.y) } })
+}
+
+priv fn LintOutline.cross(mut o: LintOutline, x: f64) {
+    if !x.is_finite() { return }
+    let (a, b) = o.crossing ?? (x, x)
+    o.crossing = .Some((std.f64.min(a,x), std.f64.max(b,x)))
+}
+
+priv fn LintOutline.segment(mut o: LintOutline, a: GeoPoint, b: GeoPoint) {
+    o.add(a)
+    o.add(b)
+    if (a.y <= 0.0 && b.y >= 0.0) || (a.y >= 0.0 && b.y <= 0.0) {
+        if a.y == b.y { o.cross(a.x); o.cross(b.x) }
+        else { o.cross(a.x + (b.x-a.x)*(-a.y)/(b.y-a.y)) }
+    }
+}
+
+priv fn LintOutline.points(mut o: LintOutline, m: CadMatrix, points: [GeoPoint]) {
+    for i in 1..points.len() { o.segment(cad_map(m,points[i-1]),cad_map(m,points[i])) }
+}
+
+priv fn LintOutline.round(mut o: LintOutline, m: CadMatrix, e: std.json.DocNode, arc: bool) {
+    let .Some(at) = e.get("center") else { return }
+    if !at.is_array() { return }
+    let center = lint_loose_point(.Some(at),0.0)
+    let r = lint_loose_number(e.get("radius"))
+    let from = if arc { lint_loose_number(e.get("startAngle")) } else { 0.0 }
+    let to = if arc { lint_loose_number(e.get("endAngle")) } else { 360.0 }
+    let sweep = ((to-from) % 360.0 + 360.0) % 360.0
+    if sweep == 0.0 || sweep != sweep { sweep = 360.0 }
+    let last = center
+    for i in 0..65 {
+        let t = (from + sweep*i.to_f64()/64.0)*std.f64.PI/180.0
+        let (sin,cos) = geometry_sin_cos(t)
+        let p = cad_map(m,GeoPoint { x: center.x + r*cos, y: center.y + r*sin })
+        if i > 0 { o.segment(last,p) }
+        last = p
+    }
+}
+
+// A side with a bulge as the arc it is, in 32 chords.
+priv fn LintOutline.bulged(mut o: LintOutline, m: CadMatrix, a: GeoPoint, b: GeoPoint, bulge: f64) {
+    let turn = 4.0*js_atan(bulge)
+    let dx = b.x-a.x
+    let dy = b.y-a.y
+    let chord = js_hypot(dx,dy)
+    if !(chord > 0.0) { return }
+    let off = (1.0-bulge*bulge)/(2.0*bulge)*(chord/2.0)
+    let center = GeoPoint { x: (a.x+b.x)/2.0-dy/chord*off, y: (a.y+b.y)/2.0+dx/chord*off }
+    let r = js_hypot(a.x-center.x,a.y-center.y)
+    let from = js_atan2(a.y-center.y,a.x-center.x)
+    let last = cad_map(m,a)
+    for i in 1..33 {
+        let (sin,cos) = geometry_sin_cos(from + turn*i.to_f64()/32.0)
+        let p = cad_map(m,GeoPoint { x: center.x + r*cos, y: center.y + r*sin })
+        o.segment(last,p)
+        last = p
+    }
+}
+
+// How many items of a list come before its first empty slot, of the first `most`.
+priv fn lint_leading(list: Option<std.json.DocNode>, most: u64) -> u64 {
+    let .Some(n) = list else { return 0 }
+    if !n.is_array() { return 0 }
+    let count: u64 = 0
+    let it = n.elems()
+    while count < most {
+        let v = it.next(n) ?? break
+        if model_odd(v) == .Slot { break }
+        count += 1
+    }
+    count
+}
+
+priv fn LintOutline.polyline(mut o: LintOutline, m: CadMatrix, e: std.json.DocNode) {
+    let count = lint_leading(e.get("points"),LINT_OUTLINE_ITEMS)
+    let bends = lint_leading(e.get("bulges"),count)
+    o.read += count
+    if count == 0 { return }
+    let points = cad_field(e,"points")
+    let bulges = cad_field(e,"bulges")
+    let closed = if e.get("closed") is .Some(v) { lint_truthy(v) } else { false }
+    let sides = if closed && count > 2 { count } else { count-1 }
+    let it = points.elems()
+    let turns = bulges.elems()
+    let first = it.next(points) ?? return
+    let a = first
+    for i in 0..sides {
+        let b = if i+1 < count { it.next(points) ?? return } else { first }
+        let bulge = 0.0
+        if i < bends {
+            if turns.next(bulges) is .Some(v) { if !v.is_null() { bulge = model_f64(v) ?? std.f64.NAN } }
+        }
+        let from = lint_loose_point(.Some(a),std.f64.NAN)
+        let to = lint_loose_point(.Some(b),std.f64.NAN)
+        if bulge == 0.0 || !bulge.is_finite() { o.segment(cad_map(m,from),cad_map(m,to)) }
+        else if a.is_array() && b.is_array() { o.bulged(m,from,to,bulge) }
+        a = b
+    }
+}
+
+// The curve a record of an ellipse or a spline draws, or no points for one the rules refuse.
+priv fn lint_curve_points(e: std.json.DocNode, kind: str) -> Vec<GeoPoint> fails { DrawingError } {
+    if !e.is_object() { return [] }
+    let problems = LintLog { unchecked: true, diagnostics: [] }
+    if kind == "ellipse" {
+        for field in ["center","majorAxis"] { if !lint_file_pair(e,field) { return [] } }
+        for field in ["startParameter","endParameter"] { if e.get(field).is_some() && !lint_input_number(e,field) { return [] } }
+        if !lint_input_number(e,"ratio") { return [] }
+    } else {
+        let fit = e.get("fitPoints").is_some()
+        for field in ["fitPoints","controlPoints","knots","weights"] {
+            if fit != (field == "fitPoints") { continue }
+            let list = e.get(field) ?? { if field == "weights" { continue }; return [] }
+            if !list.is_array() || list.len() > 32767 { return [] }
+            let it = list.elems()
+            while it.next(list) is .Some(v) {
+                let sound = if field == "knots" || field == "weights" { (model_f64(v) ?? std.f64.NAN).is_finite() }
+                    else { model_tuple(v,2) && !lint_far(v) }
+                if !sound { return [] }
+            }
+        }
+        if fit {
+            for field in ["startTangent","endTangent"] {
+                if e.get(field).is_some() && (!lint_file_pair(e,field) || lint_far(cad_field(e,field))) { return [] }
+            }
+        } else {
+            if !lint_input_number(e,"degree") { return [] }
+            if e.get("closed") is .Some(v) { if v.as_bool().is_none() { return [] } }
+        }
+    }
+    let _ = lint_geometry(e,kind,LintAt {},mut problems)
+    if !problems.complete { fail drawing_error("Unresolved leader outline") }
+    if !problems.diagnostics.is_empty() { return [] }
+    let out: Vec<GeoPoint> = []
+    if kind == "spline" { cad_spline_samples(e,mut out)?; return out }
+    let center = cad_pair(cad_field(e,"center"))
+    let axis = cad_pair(cad_field(e,"majorAxis"))
+    let ratio = lint_num(e,"ratio",0.0)
+    let tau = 2.0*std.f64.PI
+    let from = 0.0
+    let turn = tau
+    if e.get("startParameter").is_some() {
+        let start = cad_round(lint_num(e,"startParameter",0.0))
+        let end = cad_round(lint_num(e,"endParameter",0.0))
+        if start >= 360.0 { start = 0.0 }
+        if end >= 360.0 { end = 0.0 }
+        from = start*std.f64.PI/180.0
+        turn = (end*std.f64.PI/180.0-from) % tau
+        if turn < 0.0 { turn += tau }
+        if turn == 0.0 { turn = tau }
+    }
+    for i in 0..33 {
+        let d = cad_vector(from+turn*i.to_f64()/32.0)
+        out.push(GeoPoint { x: center.x+axis.x*d.x-axis.y*ratio*d.y, y: center.y+axis.y*d.x+axis.x*ratio*d.y })
+    }
+    out
+}
+
+priv fn lint_outline_walk(s: LintSymbolSet, id: u64, m: CadMatrix, depth: u64, index: LintIndex, mut open: Vec<u64>, mut o: LintOutline) fails { DrawingError } {
+    let cursor = s.cursors[id] ?? return
+    let block = cursor.next(s.blocks) ?? return
+    let list = block.get("entities") ?? return
+    if !list.is_array() { return }
+    open.push(id)
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        if model_odd(e) == .Slot { break }
+        o.read += 1
+        if o.read > LINT_OUTLINE_ITEMS { break }
+        if !e.is_object() { continue }
+        let kind = lint_str(e,"kind")
+        match kind {
+            "line" => o.segment(cad_map(m,lint_loose_point(e.get("from"),std.f64.NAN)),cad_map(m,lint_loose_point(e.get("to"),std.f64.NAN))),
+            "polyline" => o.polyline(m,e),
+            "circle" | "arc" => o.round(m,e,kind == "arc"),
+            "ellipse" | "spline" => {
+                for field in ["fitPoints","controlPoints","knots","weights"] {
+                    if e.get(field) is .Some(v) { if v.is_array() { o.read += v.len() } }
+                }
+                if o.read > LINT_OUTLINE_ITEMS { break }
+                let points = lint_curve_points(e,kind)?
+                o.read += points.len()
+                o.points(m,points)
+            },
+            "insert" => {
+                if depth >= LINT_OUTLINE_DEPTH { continue }
+                let name = if e.get("block") is .Some(v) { v.as_str() ?? continue } else { continue }
+                let unread = LintLog { diagnostics: [] }
+                let inner = index.ids.get_cloned("block/${rule_name(name,mut unread).key}") ?? continue
+                if open.contains(inner) { continue }
+                let cursor = s.cursors[inner] ?? continue
+                let nested = cursor.next(s.blocks) ?? continue
+                let scale = lint_loose_point(e.get("scale"),1.0)
+                let turn = lint_loose_number(e.get("rotation"))
+                if turn != turn { turn = 0.0 }
+                let (sin,cos) = geometry_sin_cos(turn*std.f64.PI/180.0)
+                let base = lint_loose_point(nested.get("base"),0.0)
+                let at = lint_loose_point(e.get("at"),0.0)
+                let placed = CadMatrix { a: cos*scale.x, b: sin*scale.x, c: -sin*scale.y, d: cos*scale.y,
+                    x: at.x-(cos*scale.x*base.x-sin*scale.y*base.y), y: at.y-(sin*scale.x*base.x+cos*scale.y*base.y) }
+                lint_outline_walk(s,inner,cad_compose(m,placed),depth+1,index,mut open,mut o)?
+            },
+            _ => {},
+        }
+    }
+    open.truncate(open.len()-1)
+}
+
+priv fn lint_outline(mut s: LintSymbolSet, id: u64, index: LintIndex) -> LintOutline fails { DrawingError } {
+    if s.known.get_cloned(id) is .Some(known) { return known }
+    let o = LintOutline {}
+    let cursor = s.cursors[id] ?? return o
+    let block = cursor.next(s.blocks) ?? return o
+    let base = lint_loose_point(block.get("base"),0.0)
+    let open: Vec<u64> = []
+    lint_outline_walk(s,id,CadMatrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, x: -base.x, y: -base.y },0,index,mut open,mut o)?
+    s.known.insert(id,o)
+    o
+}
+
+// How far any side of an outline is from its base point.
+priv fn lint_outline_reach(o: LintOutline) -> f64 {
+    let b = o.box ?? return 0.0
+    std.num.max(std.num.max(b.low.x.abs(),b.low.y.abs()),std.num.max(b.high.x.abs(),b.high.y.abs()))
+}
+
+// As the leader picture takes the block it holds.
+priv fn lint_outline_json(o: LintOutline) -> str {
+    let none = GeoPoint { x: 0.0, y: 0.0 }
+    let out = DxJson {}
+    out.put("box",la_box(o.box ?? GeoBox { low: none, high: none }))
+    if o.crossing is .Some((a,b)) { out.put("crossing","[${model_number(a)},${model_number(b)}]") }
+    out.json()
+}

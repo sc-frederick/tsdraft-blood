@@ -64,6 +64,8 @@ priv struct ModelProblems {
     priv probing: bool = false,
     priv mode: ModelMode = .Full,
     priv unsupported: bool = false,
+    // Probing for lint, whose rules judge the finiteness of a number.
+    priv live: bool = false,
     priv scope: ModelCheck = .Drawing,
     priv extra: Vec<str> = [],
 }
@@ -102,6 +104,7 @@ priv fn model_format(root: std.json.DocNode, mut problems: ModelProblems) {
 // Keep JS's spelling of numbers in unknown-kind and unknown-format messages.
 // Both runtimes use shortest round trips, with different exponent thresholds.
 priv fn model_number(x: f64) -> str {
+    if !x.is_finite() { return if x != x { "NaN" } else if x > 0.0 { "Infinity" } else { "-Infinity" } }
     let s: str = ""
     std.text.push_f64_shortest_compact(mut s, x)
     let e = s.find("e") ?? return s.clone()
@@ -122,12 +125,86 @@ priv fn model_number(x: f64) -> str {
     out
 }
 
+// A live drawing can hold values that JSON has no form for. The host sends each
+// as a number past any f64, which lint-host.mjs spells in this one way.
+@derive(Copy, std.Eq)
+priv enum ModelOdd { None, NaN, Undefined, Bigint, Symbol, Function, Slot, Foreign }
+
+priv fn model_odd(n: std.json.DocNode) -> ModelOdd {
+    if !n.is_number() || n.as_f64().is_some() { return .None }
+    let raw = n.raw_bytes()
+    if raw.len != 10 || !std.bytes.eq(raw[1..10],b".0e404404") { return .None }
+    match raw[0] {
+        '1' => .NaN,
+        '2' => .Undefined,
+        '3' => .Bigint,
+        '4' => .Symbol,
+        '5' => .Function,
+        '6' => .Slot,
+        '7' => .Foreign,
+        _ => .None,
+    }
+}
+
+/// What is wrong with a live list that has no item at `i`. The host ends the list there.
+priv fn model_slot(at: str, i: u64) -> str {
+    "$at has no item at index $i. An array cannot have empty slots"
+}
+
+// Three marks on the names of a live object's fields, in a plane that has no characters. One says
+// that the field holds undefined, so no rule finds it by its own name. The others name the lists
+// of the fields that no walk over the object's keys sees, and of those it inherits.
+priv const MODEL_UNSET: str = "\u{de000}"
+priv const MODEL_HIDDEN: str = "\u{de001}"
+priv const MODEL_INHERITED: str = "\u{de002}"
+// The number that arithmetic reads an object as, such as the time of a Date.
+priv const MODEL_VALUE: str = "\u{de003}"
+
+// Half of a surrogate pair, which UTF-8 cannot hold, comes as a character of that same plane.
+priv fn model_half(c: u32) -> bool { c >= 0xdd800 && c <= 0xddfff }
+
+priv fn model_named(names: Option<std.json.DocNode>, key: str) -> bool {
+    let list = names ?? return false
+    let it = list.elems()
+    while it.next(list) is .Some(name) { if (name.as_str() ?? "") == key { return true } }
+    false
+}
+
+/// Whether an object has this field and it holds undefined.
+priv fn model_unset(n: std.json.DocNode, key: str) -> bool { n.get("$MODEL_UNSET$key").is_some() }
+
+/// How many code units JavaScript has for a character.
+priv fn model_units(c: u32) -> u64 { if c > 65535 && !model_half(c) { 2 } else { 1 } }
+
+/// Whether the host's value is a number, finite or not.
+priv fn model_numeric(n: std.json.DocNode) -> bool {
+    if !n.is_number() { return false }
+    let odd = model_odd(n)
+    odd == .None || odd == .NaN
+}
+
+/// The host's number, which can be infinite or not a number.
+priv fn model_f64(n: std.json.DocNode) -> Option<f64> {
+    if n.as_f64() is .Some(x) { return .Some(x) }
+    if !model_numeric(n) { return .None }
+    if model_odd(n) == .NaN { return .Some(std.f64.NAN) }
+    .Some(if n.raw_bytes()[0] == 45 { std.f64.NEG_INFINITY } else { std.f64.INFINITY })
+}
+
 priv fn model_shown(n: std.json.DocNode) -> str {
     if n.is_array() { return "an array" }
     if n.is_object() { return "a value of type object" }
     if n.is_number() {
         if n.as_f64() is .Some(x) { return model_number(x) }
-        return if n.raw_bytes()[0] == 45 { "-Infinity" } else { "Infinity" }
+        return match model_odd(n) {
+            .NaN => "NaN",
+            .Undefined | .Slot => "undefined",
+            .Foreign => "an array",
+            .Bigint => "a value of type bigint",
+            .Symbol => "a value of type symbol",
+            .Function => "a value of type function",
+            .None => if n.raw_bytes()[0] == 45 { "-Infinity" } else { "Infinity" },
+        }
     }
     if n.as_str() is .Some(s) { return std.json.encode(s) }
     n.encode()
@@ -138,6 +215,20 @@ priv fn model_tuple(n: std.json.DocNode, size: u64) -> bool {
     let items = n.elems()
     while items.next(n) is .Some(x) {
         if x.as_f64().is_none() { return false }
+    }
+    true
+}
+
+// lint leaves the finiteness of a number to its rules.
+priv fn model_is_number(n: std.json.DocNode, problems: ModelProblems) -> bool {
+    if problems.mode == .Full && !problems.live { n.as_f64().is_some() } else { model_numeric(n) }
+}
+
+priv fn model_numbers(n: std.json.DocNode, size: u64, problems: ModelProblems) -> bool {
+    if !n.is_array() || n.len() != size { return false }
+    let items = n.elems()
+    while items.next(n) is .Some(x) {
+        if !model_is_number(x,problems) { return false }
     }
     true
 }
@@ -154,6 +245,10 @@ priv fn model_check(n: std.json.DocNode, at: str, check: ModelCheck, lists: u64,
         let i: u64 = 0
         while items.next(n) is .Some(item) {
             if problems.overflow { return }
+            if problems.mode != .Full && model_odd(item) == .Slot {
+                model_problem(mut problems,model_slot(at,i))
+                return
+            }
             if problems.probing {
                 if check == .Entity && lists == 1 && model_plain(item) { continue }
                 model_check(item, "", check, lists - 1, mut problems)
@@ -167,23 +262,23 @@ priv fn model_check(n: std.json.DocNode, at: str, check: ModelCheck, lists: u64,
         .Left => {},
         .String => if !n.is_str() { model_problem(mut problems,"$at must be a string") },
         .Number | .NumberOrName => {
-            if !(check == .NumberOrName && n.is_str()) && n.as_f64().is_none() {
+            if !(check == .NumberOrName && n.is_str()) && !model_is_number(n,problems) {
                 model_problem(mut problems,"$at must be a number")
             }
         },
         .Boolean => if !n.is_bool() { model_problem(mut problems,"$at must be true or false") },
-        .Point => if !model_tuple(n, 2) { model_problem(mut problems,"$at must be a point, [x, y]") },
-        .Scale => if !model_tuple(n, 2) { model_problem(mut problems,"$at must be a scale along each axis, [x, y]") },
-        .SideWidths => if !model_tuple(n, 2) {
+        .Point => if !model_numbers(n,2,problems) { model_problem(mut problems,"$at must be a point, [x, y]") },
+        .Scale => if !model_numbers(n,2,problems) { model_problem(mut problems,"$at must be a scale along each axis, [x, y]") },
+        .SideWidths => if !model_numbers(n,2,problems) {
             model_problem(mut problems,"$at must be the widths at a side's start and end, [start, end]")
         },
         .Rect | .RectOrName => {
-            if !(check == .RectOrName && n.is_str()) && !model_tuple(n, 4) {
+            if !(check == .RectOrName && n.is_str()) && !model_numbers(n,4,problems) {
                 model_problem(mut problems,"$at must be a rectangle, [x0, y0, x1, y1]")
             }
         },
         .EntityColor => {
-            if n.is_number() || n.is_str() { return }
+            if model_numeric(n) || n.is_str() { return }
             if n.is_array() && n.len() == 3 { model_check(n, at, .Number, 1, mut problems) }
             else { model_problem(mut problems,"$at must be a number, a string or a list of three numbers") }
         },
@@ -262,13 +357,17 @@ priv fn model_order(key: str, index: u64) -> u64 {
     4294967295 + index
 }
 
-priv fn model_members(n: std.json.DocNode) -> Vec<ModelMember> {
+priv fn model_members(n: std.json.DocNode, inherited: bool = false) -> Vec<ModelMember> {
+    let hidden = n.get(MODEL_HIDDEN)
+    let given: Option<std.json.DocNode> = if inherited { .None } else { n.get(MODEL_INHERITED) }
     let cursor = n.fields()
     let entries: Vec<ModelMember> = []
     loop {
         let before = cursor
         let .Some(f) = cursor.next(n) else { break }
         let key = f.key_str()
+        if key.starts_with(MODEL_UNSET) { key = key[MODEL_UNSET.len()..key.len()].clone() }
+        if key == MODEL_HIDDEN || key == MODEL_INHERITED || key == MODEL_VALUE || model_named(hidden,key) || model_named(given,key) { continue }
         let order = model_order(key, entries.len())
         entries.push(ModelMember { key: move key, order: order, index: entries.len(), cursor: before })
     }
