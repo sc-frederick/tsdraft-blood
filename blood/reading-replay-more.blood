@@ -1,0 +1,330 @@
+// The recorded calls of the reading and editing tests that need more than one step: pictures of a
+// read, an edit's preview, limits, texts an edit changes and the plot pens.
+namespace tsdraft
+
+// Steps of TypeScript's own work that have no call of their own in Blood. What they feed is
+// replayed in the same case. reference/DROPPED.md says which.
+priv const RR_INNER: [str; 1] = ["costOf"]
+
+priv fn rr_field(c: RrCase, args: std.json.DocNode, i: u64) -> Option<str> fails { DrawingError } {
+    let n = args.at(i) ?? return .None
+    if !rr_given(n) { return .None }
+    .Some(rr_plain(c,n)?)
+}
+
+// An argument as the drawing tests' replay takes it, which marks bytes with "$$".
+priv fn rr_marked(c: RrCase, n: std.json.DocNode) -> str fails { DrawingError } {
+    if rr_kept(c,n,"\x24json") is .Some(_) {
+        let doc = rr_doc(rr_json(c,n)?)?
+        return rr_marked(c,doc.root())?
+    }
+    if rr_kept(c,n,"\x24text") is .Some(_) { return rr_json(c,n)? }
+    if n.is_object() {
+        if !rr_given(n) { return "{\"$$\":\"undefined\"}" }
+        if n.get("\x24base64") is .Some(v) { return "{\"$$\":\"bytes\",\"base64\":${standard_raw(v)}}" }
+        if n.get("\x24utf8").is_some() || n.get("\x24bytes").is_some() {
+            return "{\"$$\":\"bytes\",\"base64\":${std.json.encode(std.enc.base64_str(rr_bytes(c,n)?,.Standard))}}"
+        }
+        if n.get("\x24set") is .Some(v) { return "{\"$$\":\"set\",\"items\":${rr_marked(c,v)?}}" }
+        let o = DxJson {}
+        let it = n.fields()
+        while it.next(n) is .Some(f) { if rr_given(f.value) { o.put(f.key_str(),rr_marked(c,f.value)?) } }
+        return o.json()
+    }
+    if n.is_array() {
+        let parts: Vec<str> = []
+        let it = n.elems()
+        while it.next(n) is .Some(e) { parts.push(rr_marked(c,e)?) }
+        return dx_array(parts)
+    }
+    standard_raw(n)
+}
+
+/// A call the drawing tests' replay knows too.
+priv fn rr_shared(c: RrCase, name: str, args: std.json.DocNode) -> RrValue fails { DrawingError } {
+    let doc = rr_doc(rr_marked(c,args)?)?
+    match replay_call(name,doc.root()) {
+        .Json(text) => .Json(text),
+        .Text(text) => .Json(std.json.encode(text)),
+        .Data(bytes) => .Bytes(bytes),
+        .Yes(yes) => .Json(if yes { "true" } else { "false" }),
+        .Refused(message) => fail drawing_error(message),
+        .Untyped(why) => fail drawing_error("The replay cannot pass $why"),
+        .Drawn | .Absent(_) => .Unknown
+    }
+}
+
+/// `readPicture`, whole and in the pieces an edit's preview takes apart.
+priv fn rr_picture(c: RrCase, args: std.json.DocNode) -> str fails { DrawingError } {
+    let node = DxJson {}
+    let files = DxJson {}
+    let refs = "{}"
+    let config = rr_doc(rr_options(c,args,1)?)?
+    let root = config.root()
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        let key = f.key_str()
+        if key == "xrefs" { refs = standard_raw(f.value) }
+        else if lint_has(["images","underlays","pageSizes"],key) { files.put(key,standard_raw(f.value)) }
+        else { node.put(key,standard_raw(f.value)) }
+    }
+    let read = read_document(rr_json(c,rr_arg(args,0)?)?)?
+    let library = rr_doc(refs)?
+    let assets: Option<std.json.Doc> = .None
+    if !files.fields.is_empty() { assets = .Some(export_assets(files.json())?) }
+    let settings = rr_doc(node.json())?
+    let layout: Option<str> = if settings.root().get("layout") is .Some(v) { v.as_str() } else { .None }
+    let options = scene_options(settings.root())?
+    let whole = read_picture(read,layout,library,assets,options)?
+    let parts = rr_doc(read_picture(read,layout,library,assets,options,true)?)?
+    let o = DxJson {}
+    o.text("svg",whole)
+    let list = parts.root().fields()
+    while list.next(parts.root()) is .Some(f) { if f.key_str() != "svg" { o.put(f.key_str(),standard_raw(f.value)) } }
+    o.json()
+}
+
+priv fn rr_preview(c: RrCase, args: std.json.DocNode) -> std.json.Doc from {} fails { DrawingError } {
+    let read = read_document(rr_json(c,rr_arg(args,0)?)?)?
+    let plan = edit_document(rr_json(c,rr_arg(args,1)?)?)?
+    let text = edit_preview(plan,read,true)?
+    let made = std.json.Doc.new()
+    made.parse_into(text) catch { std.json.Bad { .. } => fail drawing_error("Damaged preview") }
+    move made
+}
+
+priv fn rr_within(c: RrCase, args: std.json.DocNode) -> str fails { DrawingError } {
+    let input = rr_arg(args,0)?
+    let options = rr_options(c,args,1)?
+    let settings = read_settings(options)?
+    let bounds = rr_doc(rr_options(c,args,2)?)?
+    let limits = ReadLimits {}
+    let it = bounds.root().fields()
+    while it.next(bounds.root()) is .Some(f) {
+        let n = f.value.as_u64() ?? fail drawing_error("Expected a whole limit")
+        match f.key_str() {
+            "census" => { limits.census = n }
+            "blockItems" => { limits.block_items = n }
+            "geometryItems" => { limits.geometry_items = n }
+            _ => fail drawing_error("An unknown limit ${f.key_str()}")
+        }
+    }
+    let decoded = input.is_str() || input.get("\x24text").is_some()
+    let bytes = rr_bytes(c,input)?
+    dx_read(bytes,bytes,read_options(settings.root(),false)?,decoded,limits)?
+}
+
+/// The request for a text an edit changes: the styles in place of a read.
+priv fn rr_styled(c: RrCase, op: str, entity: str, styles: str) -> DxJson fails { DrawingError } {
+    let r = DxJson {}
+    r.text("op",op)
+    r.put("e",entity)
+    r.put("textStyles",styles)
+    r
+}
+
+priv fn rr_change(r: DxJson) -> str fails { DrawingError } {
+    let doc = rr_doc(r.json())?
+    let fonts = false
+    ch_answer(doc.root(),mut fonts)?
+}
+
+priv fn rr_part(op: str, value: str) -> str fails { DrawingError } {
+    let doc = rr_doc("{\"op\":${std.json.encode(op)},\"value\":$value}")?
+    part_request(doc.root())?
+}
+
+priv fn rr_reach(op: str, key: str, value: str) -> str fails { DrawingError } {
+    let doc = rr_doc("{\"op\":${std.json.encode(op)},${std.json.encode(key)}:$value}")?
+    ra_command(doc)?
+}
+
+priv fn rr_text(c: RrCase, args: std.json.DocNode, i: u64) -> str fails { DrawingError } {
+    let doc = rr_doc(rr_json(c,rr_arg(args,i)?)?)?
+    let text = doc.root().as_str() ?? fail drawing_error("Expected text")
+    text.clone()
+}
+
+priv fn rr_more(c: RrCase, name: str, args: std.json.DocNode) -> RrValue fails { DrawingError } {
+    if lint_has(RR_INNER,name) { return .Untyped }
+    match name {
+        "readDXFWithin" => .Json(rr_within(c,args)?),
+        "readPicture" => .Json(rr_picture(c,args)?),
+        "toSVG" => {
+            let first = rr_doc(rr_json(c,rr_arg(args,0)?)?)?
+            // A test draws what pictureDrawing made of a read, which the recording keeps as the read.
+            if first.root().get("sha256").is_none() { return rr_shared(c,name,args)? }
+            let picture = rr_doc(rr_picture(c,args)?)?
+            .Json(rp_raw(picture.root(),"svg"))
+        }
+        "svgToPDF" | "leaderPicture" | "measureText" | "measureParagraph" | "measureMtext" |
+        "parseParagraph" | "idHandle" | "defineStandard" => rr_shared(c,name,args)?,
+        "storedPng" => rr_shared(c,"raster.storedPng",args)?,
+        "joinPicture" => {
+            let doc = rr_doc("{\"pieces\":${rr_json(c,rr_arg(args,0)?)?},\"defs\":${rr_json(c,rr_arg(args,1)?)?}}")?
+            .Json(std.json.encode(mod_join(doc.root())?))
+        }
+        "edgesInPlan" => .Json(rr_edges(c,args)?),
+        "pictureDrawing" => .Json(rr_converted(c,args)?),
+        "editedRead" => {
+            let made = rr_preview(c,args)?
+            .Json(rp_raw(made.root(),"edited"))
+        }
+        "editPreview" => {
+            let made = rr_preview(c,args)?
+            let o = DxJson {}
+            for key in ["edited","erased","moved","added","drawn","blocks","redrawn","whole"] { o.put(key,rp_raw(made.root(),key)) }
+            .Json(o.json())
+        }
+        "editedPicture" | "changesPicture" => {
+            let change = rr_doc(rr_json(c,rr_arg(args,1)?)?)?
+            let o = DxJson {}
+            o.put("kept",rr_json(c,rr_arg(args,0)?)?)
+            let it = change.root().fields()
+            while it.next(change.root()) is .Some(f) { o.put(f.key_str(),standard_raw(f.value)) }
+            let doc = rr_doc(o.json())?
+            .Json(std.json.encode(ma_picture(doc.root(),name == "changesPicture")?))
+        }
+        "changedParagraph" => .Json(rr_change(rr_paragraph(c,args)?)?),
+        "paragraphReads" => {
+            let r = DxJson {}
+            r.text("op",name)
+            r.text("value",rr_text(c,args,0)?)
+            .Json(rr_change(r)?)
+        }
+        "storedLength" => {
+            let r = DxJson {}
+            r.text("op",name)
+            r.text("value",rr_text(c,args,0)?)
+            .Json(rr_change(r)?)
+        }
+        "placedText" => {
+            let r = rr_styled(c,name,rr_json(c,rr_arg(args,0)?)?,rr_json(c,rr_arg(args,3)?)?)?
+            r.text("value",rr_text(c,args,1)?)
+            r.put("height",rr_json(c,rr_arg(args,2)?)?)
+            .Json(rr_change(r)?)
+        }
+        "storedStartProblem" => {
+            let r = rr_styled(c,name,rr_json(c,rr_arg(args,2)?)?,rr_json(c,rr_arg(args,4)?)?)?
+            r.text("what",rr_text(c,args,0)?)
+            r.put("attribute",rr_json(c,rr_arg(args,1)?)?)
+            r.put("c",rr_json(c,rr_arg(args,3)?)?)
+            .Json(rr_change(r)?)
+        }
+        "readColor" | "markOf" | "viewportWindow" => .Json(rr_part(name,(rr_field(c,args,0)?) ?? "null")?),
+        "markHash" => .Json(rr_reach("hash","e",rr_json(c,rr_arg(args,0)?)?)?),
+        "markUnchanged" => .Json(rr_reach("unchanged","e",rr_json(c,rr_arg(args,0)?)?)?),
+        "recordAdditions" => .Json(rr_reach("records","groups",rr_json(c,rr_arg(args,0)?)?)?),
+        "textOnce" => .Json(std.json.encode(dx_text(rr_text(c,args,0)?)?)),
+        "readSchedule" => {
+            let read = read_document(rr_json(c,rr_arg(args,0)?)?)?
+            .Json(read_schedule(read,rr_doc(rr_json(c,rr_arg(args,1)?)?)?)?)
+        }
+        _ => .Unknown
+    }
+}
+
+/// A paragraph's change by `value`, or by the word to replace.
+priv fn rr_paragraph(c: RrCase, args: std.json.DocNode) -> DxJson fails { DrawingError } {
+    let r = DxJson {}
+    r.text("op","changedParagraph")
+    r.text("value",rr_text(c,args,0)?)
+    r.put("c",rr_json(c,rr_arg(args,1)?)?)
+    r
+}
+
+// What a read's picture draws holds the engine's own marks, whose names start with a line, and
+// each entity's place and handle in the file. TypeScript keeps those beside the drawing.
+priv fn rr_unmarked(n: std.json.DocNode, entity: bool = false) -> str {
+    if n.is_array() {
+        let parts: Vec<str> = []
+        let it = n.elems()
+        while it.next(n) is .Some(e) { parts.push(rr_unmarked(e,entity)) }
+        return dx_array(parts)
+    }
+    if !n.is_object() { return standard_raw(n) }
+    let o = DxJson {}
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        let key = f.key_str()
+        if key.starts_with("_") || (entity && (key == "handle" || key == "linetypeScale" || key == "fade")) { continue }
+        if rr_default(key,f.value) { continue }
+        if key == "path" { if n.get("_path") is .Some(own) { o.put(key,standard_raw(own)); continue } }
+        o.put(key,rr_unmarked(f.value,key == "entities"))
+    }
+    o.json()
+}
+
+priv fn rr_sources(list: std.json.DocNode) -> str {
+    let out: Vec<str> = []
+    let it = list.elems()
+    while it.next(list) is .Some(e) {
+        let o = DxJson {}
+        o.put("index",rp_raw(e,"_index"))
+        if e.get("handle") is .Some(h) { o.put("handle",standard_raw(h)) }
+        out.push(o.json())
+    }
+    dx_array(out)
+}
+
+/// What the engine writes out and TypeScript leaves unsaid: a value nothing would look different without.
+priv fn rr_default(key: str, v: std.json.DocNode) -> bool {
+    match key {
+        "twist" | "rotation" | "angle" | "width" => (v.as_f64() ?? 1.0) == 0.0,
+        "transparent" | "invertClip" | "monochrome" | "linetypeGeneration" | "closed" => !(v.as_bool() ?? true),
+        "on" | "centered" => v.as_bool() ?? false,
+        "frozenLayers" => v.is_array() && v.len() == 0,
+        "align" => (v.as_str() ?? "") == "left",
+        "valign" => (v.as_str() ?? "") == "top",
+        "lineSpacing" => (v.as_f64() ?? 0.0) == 1.0,
+        "lineSpacingStyle" => (v.as_str() ?? "") == "at-least",
+        "shaft" => (v.as_str() ?? "") == "straight",
+        "flags" => true,
+        _ => false
+    }
+}
+
+/// `pictureDrawing`: the drawing a read's picture shows, and where each entity comes from.
+priv fn rr_converted(c: RrCase, args: std.json.DocNode) -> str fails { DrawingError } {
+    let packet = DxJson {}
+    packet.put("read",rr_json(c,rr_arg(args,0)?)?)
+    let options = rr_doc(rr_options(c,args,1)?)?
+    for key in ["xrefs","pageSizes"] { packet.put(key,rp_raw(options.root(),key,"{}")) }
+    for key in ["layout","file"] { if options.root().get(key) is .Some(v) { packet.put(key,standard_raw(v)) } }
+    let made = rr_doc(pic_convert(packet.json())?)?
+    let drawing = cad_field(made.root(),"drawing")
+    let sheets: Vec<str> = []
+    let layouts = cad_field(drawing,"layouts")
+    let it = layouts.elems()
+    while it.next(layouts) is .Some(sheet) { sheets.push(rr_sources(cad_field(sheet,"entities"))) }
+    let sources = DxJson {}
+    sources.put("model",rr_sources(cad_field(drawing,"entities")))
+    sources.array("layouts",sheets)
+    let o = DxJson {}
+    o.put("drawing",rr_unmarked(drawing))
+    o.put("sources",sources.json())
+    o.put("notes",rp_raw(made.root(),"notes"))
+    o.put("handles","{}")
+    o.put("xrefs",rr_unmarked(cad_field(made.root(),"xrefs")))
+    o.json()
+}
+
+/// The edges of a solid from above, each with the solid's pen.
+priv fn rr_edges(c: RrCase, args: std.json.DocNode) -> str fails { DrawingError } {
+    let doc = rr_doc("{\"solid\":${rr_json(c,rr_arg(args,0)?)?}}")?
+    let made = rr_doc(mod_plan(cad_field(doc.root(),"solid"))?)?
+    let pen = cad_field(made.root(),"pen")
+    let out: Vec<str> = []
+    let curves = cad_field(made.root(),"curves")
+    let it = curves.elems()
+    while it.next(curves) is .Some(pair) {
+        let o = DxJson {}
+        let own = pen.fields()
+        while own.next(pen) is .Some(f) { if f.key_str() != "linetypeScale" { o.put(f.key_str(),standard_raw(f.value)) } }
+        let curve = pair.at(1) ?? continue
+        let each = curve.fields()
+        while each.next(curve) is .Some(f) { o.put(f.key_str(),standard_raw(f.value)) }
+        out.push(o.json())
+    }
+    dx_array(out)
+}
