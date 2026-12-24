@@ -43,70 +43,139 @@ priv fn call_drawing_refs(root: std.json.DocNode) fails { DrawingError } {
     }
 }
 
-// A referenced drawing matters only where an insert actually displays it.
-// Follow the block graph once per reference. Nested overlays are absent
-// from this host, but off layers can still show other layers of a block.
-priv fn call_references(root:std.json.DocNode,provided:std.json.DocNode,depth:u64,draw:bool,
-    mut remaining:u64) fails { DrawingError } {
-    if depth >= 16 || cad_count(root,"xrefs") == 0 { return }
+// The names of the xrefs one drawing shows through its inserts, in the order first met, each block
+// walked once. A host's frozen layers hide an insert. Inside a reference the host judges layers.
+priv fn call_shown(root: std.json.DocNode,depth: u64,draw: bool) -> Vec<str> fails { DrawingError } {
+    let shown: Vec<str> = []
     let xrefs = cad_field(root,"xrefs")
+    let entities = cad_field(cad_field(root,"model"),"entities")
+    if !xrefs.is_array() || !entities.is_array() { return shown }
     let refs = xrefs.elems()
-    let names:Map<str,str> = Map.new()
+    let names: Map<str,str> = Map.new()
     while refs.next(xrefs) is .Some(x) {
         if depth > 0 && cad_bool(x,"overlay") { continue }
-        let name = cad_str(x,"name")
-        names.insert(author_key(name),name.clone())
+        if x.get("name") is .Some(name) && name.is_str() { names.insert(author_key(cad_str(x,"name")),cad_str(x,"name")) }
     }
+    if names.is_empty() { return shown }
     let layers = cad_field(root,"layers")
-    let frozen:Map<str,bool> = Map.new()
+    let frozen: Map<str,bool> = Map.new()
     if depth == 0 {
         let scan = layers.elems()
         while scan.next(layers) is .Some(l) {
             frozen.insert(call_layer_key(cad_str(l,"name"))?,cad_bool(l,"frozen") || (!draw && !cad_bool(l,"plot",true)))
         }
     }
-    let available:Map<str,str> = Map.new()
-    let fields = provided.fields()
-    while fields.next(provided) is .Some(f) { available.insert(author_key(f.key_str()),f.key_str().clone()) }
     let blocks = cad_field(root,"blocks")
     let bs = blocks.elems()
-    let by_name:Map<str,std.json.DocElems> = Map.new()
+    let by_name: Map<str,std.json.DocElems> = Map.new()
     loop {
         let cursor = bs
         let .Some(b) = bs.next(blocks) else { break }
         let key = author_key(cad_str(b,"name"))
         if !by_name.contains(key) { by_name.insert(key,cursor) }
     }
-    let seen:std.Set<str> = std.Set.new()
-    let pending:Vec<str> = [""]
+    let seen: std.Set<str> = std.Set.new()
+    let pending: Vec<str> = [""]
     while !pending.is_empty() {
         let current = pending.pop() ?? break
-        let space = if current.is_empty() { cad_field(root,"model") } else {
+        let list = if current.is_empty() { entities } else {
             let cursor = by_name.get_cloned(current) ?? continue
-            cursor.next(blocks) ?? continue
+            cad_field(cursor.next(blocks) ?? continue,"entities")
         }
-        let list = cad_field(space,"entities")
         let it = list.elems()
         while it.next(list) is .Some(e) {
             if cad_str(e,"kind") != "insert" { continue }
             let layer = cad_str(e,"layer")
             if (current.is_empty() || layer != "0") && (frozen.get_cloned(call_layer_key(layer)?) ?? false) { continue }
             let key = author_key(cad_str(e,"block"))
-            if !seen.insert(key.clone()) { continue }
-            if names.get_view(key) is .Some(name) {
-                let .Some(actual) = available.get_view(key) else {
-                    fail drawing_error("xrefs: model space shows the xref ${std.json.encode(name)}, and no read of it was given")
-                }
-                let child = cad_field(provided,actual)
-                if remaining == 0 { fail drawing_error("Callouts exceed 256 references") }
-                remaining -= 1
-                if child.get("read").is_some() {
-                    call_references(cad_field(child,"read"),cad_field(child,"xrefs"),depth+1,draw,mut remaining)?
-                } else {
-                    let empty = read_json("{}")?
-                    call_references(child,empty.root(),depth+1,draw,mut remaining)?
-                }
-            } else if !key.is_empty() { pending.push(key) }
+            if key.is_empty() || !seen.insert(key.clone()) { continue }
+            if names.get_cloned(key) is .Some(name) { shown.push(name) } else { pending.push(key) }
         }
     }
+    move shown
+}
+
+// The value given for a reference, by the CAD spelling of its name. The last of two alike stands.
+priv fn call_given(provided: std.json.DocNode,name: str) -> std.json.DocNode from { provided } {
+    let found = cad_field(provided,"")
+    let wanted = author_key(name)
+    let fields = provided.fields()
+    while fields.next(provided) is .Some(f) { if author_key(f.key_str()) == wanted { found = f.value } }
+    found
+}
+
+// Goes down one way to its read, then sorts what that read shows into the read and the missing.
+priv fn call_follow(read: std.json.DocNode,given: std.json.DocNode,path: Vec<str>,depth: u64,draw: bool,
+    mut queue: Vec<Vec<str>>,mut missing: Vec<Vec<str>>) fails { DrawingError } {
+    if depth < path.len() {
+        let value = call_given(given,path[depth])
+        if value.get("read").is_some() {
+            call_follow(cad_field(value,"read"),cad_field(value,"xrefs"),path,depth+1,draw,mut queue,mut missing)?
+        } else { call_follow(value,cad_field(given,""),path,depth+1,draw,mut queue,mut missing)? }
+        return
+    }
+    for name in call_shown(read,depth,draw)? {
+        let value = call_given(given,name)
+        let way = path.clone()
+        way.push(name.clone())
+        if cad_field(value,"read").get("format").is_none() && value.get("format").is_none() { missing.push(move way) }
+        else if queue.len() <= 256 { queue.push(move way) }
+    }
+}
+
+/// The way to each reference model space shows with no read given for it, from the one the host
+/// inserts to the one missing. Reads given are followed breadth first, at most 256 of them.
+priv fn call_missing(root: std.json.DocNode,provided: std.json.DocNode,draw: bool) -> Vec<Vec<str>> fails { DrawingError } {
+    let missing: Vec<Vec<str>> = []
+    let queue: Vec<Vec<str>> = [[]]
+    let next: u64 = 0
+    while next < queue.len() {
+        let path = queue[next].clone()
+        next += 1
+        if path.len() < 16 { call_follow(root,provided,path,0,draw,mut queue,mut missing)? }
+    }
+    move missing
+}
+
+/// A name in quotes, cut after its first 255 characters.
+priv fn call_quoted(name: str,mut cut: bool) -> str {
+    let kept = ""
+    let n: u64 = 0
+    for c in name.chars() {
+        if n == 255 {
+            cut = true
+            return std.json.encode("$kept…")
+        }
+        n += 1
+        kept.push(std.text.from_scalar(c))
+    }
+    std.json.encode(name)
+}
+
+/// Refuse to place notes against a reference nothing was given for.
+priv fn call_references(root: std.json.DocNode,provided: std.json.DocNode,draw: bool) fails { DrawingError } {
+    let missing = call_missing(root,provided,draw)?
+    if missing.is_empty() { return }
+    let cut = false
+    let listed: Vec<str> = []
+    for i in 0..std.num.min(missing.len(),3) {
+        let names: Vec<str> = []
+        for k in 0..missing[i].len() { names.push(call_quoted(missing[i][missing[i].len()-1-k],mut cut)) }
+        listed.push(std.text.join(names," inside "))
+    }
+    let shown = std.text.join(listed,", ")
+    if missing.len() > 3 { shown.push(", and ${missing.len()-3} more") }
+    let way = "xrefs: { name: read }"
+    for path in missing {
+        if path.len() < 2 { continue }
+        let inner = ""
+        for k in 0..path.len() {
+            let name = call_quoted(path[path.len()-1-k],mut cut)
+            inner = if inner.is_empty() { "{ $name: read }" } else { "{ $name: { read, xrefs: $inner } }" }
+        }
+        way = "the read of one inside another under its host's, xrefs: $inner"
+        break
+    }
+    let note = if cut { ". A name longer than 255 characters is cut here, at \"…\": give its read under its full name" } else { "" }
+    fail drawing_error("xrefs: model space shows the xref $shown, and no read of it was given: pass $way, as inspectReadText takes them. Where its file cannot be found, give under its name the read of an empty drawing, await readDXF(toDXF(createDrawing({ units: \"in\" }).build()), { geometry: true }), and the notes are placed as if it drew nothing$note")
 }

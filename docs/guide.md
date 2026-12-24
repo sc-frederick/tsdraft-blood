@@ -275,8 +275,8 @@ even where the drawing itself built.
 Inspect each nonempty sheet before model space, in the order shown. The brief reports rule
 violations. Only the pictures show whether you drew what you meant.
 
-On each sheet, look for text cut by the viewport frame, upside-down labels (see
-rotated 180° with [`e.transform`](editing.md#erase-and-move)) and additions that clash with the viewport contents.
+On each sheet, look for text cut by the viewport frame, upside-down labels (turn
+them with [`e.transform`](editing.md#erase-and-move)) and additions that clash with the viewport contents.
 
 ### 3. Look closer
 
