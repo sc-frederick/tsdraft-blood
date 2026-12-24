@@ -13,7 +13,7 @@ const PACKED = 64 * 1024;
 const CHUNK = 4096;
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
-function sum(bytes) {
+export function sum(bytes) {
   let marks = "";
   for (let i = 0; i < bytes.length; i += CHUNK) {
     marks += sha256(bytes.subarray(i, i + CHUNK)).slice(0, 8);

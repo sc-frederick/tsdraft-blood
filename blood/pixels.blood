@@ -1,0 +1,231 @@
+// Draw a picture as pixels. The markup is the renderer's own, read by the
+// scanner the plotter uses, so an unknown element or a file reference is
+// refused rather than skipped. Pen widths follow the transform, as they do
+// in the SVG once px_pen has turned screen pens into drawing units.
+//
+// The canvas is opaque from the start. A clip or an opacity draws straight
+// onto it and then blends with a copy taken before the group.
+namespace tsdraft
+
+priv const PX_BACKGROUND: u32 = 0xff0c0b0b
+priv const PX_FOREGROUND: u32 = 0xf2f2f3
+priv const PX_LIMIT: f64 = 16000000.0
+
+@derive(Copy)
+priv struct PxGroup {
+    matrix: PageMatrix
+    stroke: u64 = 0
+    fill: u64 = 0
+    width: f64 = 1.0
+    scale: f64 = 1.0
+    cap: svg.LineCap = .Butt
+    join: svg.LineJoin = .Miter
+    held: bool = false
+}
+
+@derive(Copy)
+priv struct PxClip {
+    rect: PageRectangle
+    matrix: PageMatrix
+}
+
+priv struct PxHold {
+    before: Vec<u8>
+    clip: Option<PxClip> = .None
+    opacity: f64 = 1.0
+}
+
+priv struct Px {
+    canvas: svg.Canvas
+    // Coverage of a clip, an image or a gradient. All zero between uses.
+    mask: svg.Canvas
+    // The multiple that turns a written pen width into drawing units.
+    units: f64
+    text: PxText
+    path: svg.PathBuf = svg.path_buf_new(64)
+    part: svg.PathBuf = svg.path_buf_new(64)
+    outline: svg.PathBuf = svg.path_buf_new(256)
+    raster: svg.RasterScratch
+    pen: svg.StrokeScratch = svg.stroke_scratch_new()
+    scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    holds: Vec<PxHold> = []
+    // Copies are large. Use them again.
+    spare: Vec<Vec<u8>> = []
+    image_ids: Map<str,u64> = Map.new()
+    images: Vec<PxPicture> = []
+    gradient_ids: Map<str,u64> = Map.new()
+    gradients: Vec<PxGradient> = []
+}
+
+priv fn px_ink(data: [u8], span: u64) -> u32 fails { PageError } {
+    if span != 0 && std.bytes.eq(page_bytes(data,span),b"currentColor") { return PX_FOREGROUND }
+    page_color(data,span)?
+}
+
+// Packed RGBA with the red byte first in memory.
+@inline
+priv fn px_color(rgb: u32) -> u32 {
+    0xff000000 | ((rgb & 255) << 16) | (rgb & 0xff00) | (rgb >> 16)
+}
+
+priv fn px_child(parent: PxGroup, data: [u8], t: PageTag) -> PxGroup fails { PageError } {
+    let child = parent
+    child.held = false
+    if t.transform != 0 {
+        child.matrix = page_compose(parent.matrix,page_transform(page_bytes(data,t.transform))?)
+        child.scale = page_pen(child.matrix)
+    }
+    if t.stroke != 0 { child.stroke = t.stroke }
+    if t.fill != 0 { child.fill = t.fill }
+    if t.pen != 0 {
+        child.width = page_field(data,t.pen)?
+        if child.width < 0.0 { fail PageError {} }
+    }
+    if t.cap != 0 {
+        let cap = page_bytes(data,t.cap)
+        child.cap = if std.bytes.eq(cap,b"round") { .Round } else if std.bytes.eq(cap,b"square") { .Square } else { .Butt }
+    }
+    if t.join != 0 {
+        let join = page_bytes(data,t.join)
+        child.join = if std.bytes.eq(join,b"round") { .Round } else if std.bytes.eq(join,b"bevel") { .Bevel } else { .Miter }
+    }
+    child
+}
+
+// The name inside url(#name).
+priv fn px_name(raw: [u8]) -> str fails { PageError } {
+    if raw.len() < 7 || !std.bytes.eq(raw[0..5],b"url(#") || raw[raw.len()-1] != ')' { fail PageError {} }
+    page_str(raw[5..raw.len()-1])?
+}
+
+priv fn px_clip_shape(mut scan: PageScan, data: [u8]) -> PageRectangle fails { PageError } {
+    let shape = page_tag(mut scan,data)?
+    if !shape.single { fail PageError {} }
+    let rect = if shape.kind == .Path && shape.path != 0 {
+        PageRectangle { x:0.0, y:0.0, w:0.0, h:0.0, path:shape.path, even:shape.clip_even }
+    } else {
+        if shape.kind != .Rect { fail PageError {} }
+        page_rectangle(data,shape)?
+    }
+    let close = page_tag(mut scan,data)?
+    if close.kind != .Clip || !close.closing { fail PageError {} }
+    rect
+}
+
+priv fn px_figure(mut p: Px, data: [u8], t: PageTag, group: PxGroup) fails { PageError } {
+    if t.hidden { return }
+    let shade = group.fill != 0 && page_bytes(data,group.fill).len() > 0 && page_bytes(data,group.fill)[0] == 'u'
+    let fill = if shade { PAGE_NONE } else { px_ink(data,group.fill)? }
+    let stroke = px_ink(data,group.stroke)?
+    let pen = group.width*p.units*group.scale
+    if !pen.is_finite() { fail PageError {} }
+    if fill == PAGE_NONE && !shade && (stroke == PAGE_NONE || pen <= 0.0) { return }
+    px_shape(mut p,data,t,group.matrix)?
+    if t.kind != .Line {
+        if shade { px_shade(mut p,px_name(page_bytes(data,group.fill))?,group.matrix,t.even)? }
+        if fill != PAGE_NONE { px_fill(mut p,px_color(fill),t.even) }
+    }
+    if stroke != PAGE_NONE && pen > 0.0 {
+        px_stroke(mut p,svg.StrokeStyle { width:pen, cap:group.cap, join:group.join, miter_limit:4.0 },px_color(stroke))
+    }
+}
+
+priv fn px_content(mut p: Px, data: [u8], root: PageMatrix) fails { PageError } {
+    let scan = PageScan { picture:true }
+    let head = page_tag(mut scan,data)?
+    if head.kind != .Root || head.closing || head.single { fail PageError {} }
+    let current = PxGroup { matrix:root, scale:page_pen(root) }
+    let stack: Vec<PxGroup> = []
+    let clips: Map<str,PageRectangle> = Map.new()
+    loop {
+        let t = page_tag(mut scan,data)?
+        if t.closing {
+            if t.kind == .Root && stack.is_empty() {
+                page_spaces(mut scan,data)
+                if scan.at != data.len() { fail PageError {} }
+                return
+            }
+            if t.kind != .Group { fail PageError {} }
+            if current.held { px_release(mut p,data)? }
+            current = stack.pop() ?? { fail PageError {} }
+            continue
+        }
+        match t.kind {
+            .Root | .Linear | .Radial | .Stop | .Image => { fail PageError {} }
+            .Defs => {
+                if !t.single { px_definitions(mut p,mut scan,data)? }
+                continue
+            }
+            .Clip => {
+                if t.id == 0 || clips.len() >= 65536 { fail PageError {} }
+                if !t.single { clips.insert(page_str(page_bytes(data,t.id))?,px_clip_shape(mut scan,data)?) }
+                continue
+            }
+            _ => {}
+        }
+        let child = px_child(current,data,t)?
+        if t.kind == .Group {
+            if t.single { continue }
+            if stack.len() >= 512 { fail PageError {} }
+            if t.clip != 0 || t.opacity != 0 {
+                let hold = PxHold { before:px_copy(mut p) }
+                if t.clip != 0 {
+                    let rect = clips.get(px_name(page_bytes(data,t.clip))?) ?? { fail PageError {} }
+                    hold.clip = .Some(PxClip { rect, matrix:child.matrix })
+                }
+                if t.opacity != 0 { hold.opacity = std.num.clamp(page_field(data,t.opacity)?,0.0,1.0) }
+                p.holds.push(move hold)
+                child.held = true
+            }
+            stack.push(current)
+            current = child
+        } else if t.kind == .Text {
+            if t.single { continue }
+            let start = scan.at
+            scan.at = std.bytes.find_byte(data,start,data.len(),'<')
+            let raw = data[start..scan.at]
+            let close = page_tag(mut scan,data)?
+            if close.kind != .Text || !close.closing { fail PageError {} }
+            px_text(mut p,data,t,child,raw)?
+        } else {
+            if !t.single { fail PageError {} }
+            if t.kind == .Use { px_image(mut p,data,t,child.matrix)? }
+            else { px_figure(mut p,data,t,child)? }
+        }
+    }
+}
+
+// Where the picture's own frame lands on a canvas of whole pixels.
+priv fn px_frame(svg: str, width: u64, height: u64) -> PageMatrix fails { PageError } {
+    let data: [u8] = svg
+    let scan = PageScan { picture:true }
+    let _ = page_tag(mut scan,data)?
+    if scan.box == 0 { fail PageError {} }
+    let raw = page_bytes(data,scan.box)
+    let values = [0.0f64;4]
+    let at = 0u64
+    for i in 0..4 {
+        let end = std.bytes.find_byte(raw,at,raw.len(),' ')
+        if (end == raw.len()) != (i == 3) { fail PageError {} }
+        values[i] = page_number(raw[at..end])?
+        at = end+1
+    }
+    if values[2] <= 0.0 || values[3] <= 0.0 { fail PageError {} }
+    let a = width.to_f64()/values[2]
+    let d = height.to_f64()/values[3]
+    PageMatrix { a, d, x:-values[0]*a, y:-values[1]*d }
+}
+
+/// Opaque RGBA rows of `picture`, stretched over `width` by `height` pixels.
+priv fn px_render(picture: str, width: u64, height: u64, units: f64, move text: PxText) -> Vec<u8> fails { PageError } {
+    let root = px_frame(picture,width,height)?
+    let p = Px {
+        canvas: svg.canvas_try_new(width,height) ?? { fail PageError {} },
+        mask: svg.canvas_try_new(1,1) ?? { fail PageError {} },
+        raster: svg.raster_scratch_new(width,height),
+        units, text:move text
+    }
+    svg.canvas_clear(mut p.canvas,PX_BACKGROUND)
+    px_content(mut p,picture,root)?
+    move p.canvas.pixels
+}

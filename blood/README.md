@@ -43,7 +43,7 @@ node blood/verify.mjs checks --shard 1/6
 ```
 
 Use [build.sh](build.sh) alone to rebuild. All generated files go in `blood/dist/`.
-The build names `tsdraft.compress_page` as its entry point. Blood includes all
+The build names `tsdraft.exports.compress_page` as its entry point. Blood includes all
 exports listed in the manifest. The header in `dist/tsdraft.h` describes the
 native ABI.
 
@@ -238,7 +238,6 @@ By default, use a **new output directory** under an existing folder. Plan paths 
 relative to the plan. For `--edit` the resolved source must also match the
 explicit source argument. Keep CAD sources and sheet references inside the
 project, without symlinks. The command never changes an original drawing.
-Install resvg beside the command for sheet and workbook PNGs.
 
 The command checks each copy, substitutes all the copies together when
 redrawing references, and verifies which sheets show the edited files. It
@@ -368,7 +367,7 @@ and produces the previews or verified copy. The module runs once per build.
 Use `--dxf NEW.dxf` or `--dwg NEW.dwg` with `render --input edit-module` to
 save a copy in the source format. Blood uses the exact plan it previewed.
 It runs the five write checks, including proof of the affected sheets, before
-publishing the copy. Install resvg for those checks. A refused copy leaves
+publishing the copy. A refused copy leaves
 the previews available. An existing destination is never replaced.
 Use `write` to keep the proof sheets and their record.
 
@@ -382,11 +381,11 @@ Set `--timeout MS` from 1 to 600000 to change the budget. A timed-out program
 is terminated with its process group. Blood rejects output over 64 MiB,
 including the drawing or edit plan, which must fit in 16 MiB.
 
-### Optional PNGs
+### PNGs
 
-Run `blood/install-resvg.sh` to download the pinned resvg 0.51.0 executable
-and verify its SHA-256 digest. Keep `resvg` and `fonts/` beside `tsdraft-blood`.
-Run `blood/verify.sh` after installation to include the raster comparisons.
+The command draws PNGs itself. Text in a named font uses a TrueType file from the
+project, then one installed on the system, then the built-in JetBrains Mono. Set
+`TSDRAFT_SYSTEM_FONTS=0` for the same picture on every machine.
 
 ```sh
 "$cli" render shop.dwg --pngs 2 --width 1200 --brief
@@ -448,7 +447,7 @@ export. A saved geometry read needs `"input": "read"`. For an edit preview,
 give `"edit": "revision.json"` with the original drawing. `shows` accepts the
 same filters as the standalone query command. Its `xrefs` is a map from
 reference names to CAD paths. `render` accepts the same map for CAD input,
-or a JSON filename. With resvg installed, `render` attaches up to two PNGs by
+or a JSON filename. `render` attaches up to two PNGs by
 default. Set `images` from 0 to 8 to change the limit. The server caps the
 combined image data at 16 MiB before base64 encoding.
 
@@ -659,7 +658,7 @@ drawings or CAD files without Node. For example, run these after installation.
 ```
 
 The executable finds its preview page, font, docs and MCP skill relative to
-itself. The optional `resvg` rasterizer is separate. Keep the executable with
+itself. Keep the executable with
 its files if you move it. The Wasm fallback covers the JS interface and the
 `tsdraft` command. The standalone executable requires a matching CPU and libc.
 

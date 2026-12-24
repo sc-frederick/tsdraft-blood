@@ -1,0 +1,192 @@
+// The library's own functions in a recorded test, each made on the engine.
+namespace tsdraft
+
+priv fn replay_call(name: str, args: std.json.DocNode) -> Answer {
+    replay_call_checked(name,args) catch {
+        Untyped { why } => Answer.Untyped(why)
+        DrawingError { message, .. } => Answer.Refused(message)
+    }
+}
+
+// A recorded value as plain JSON: bytes as base64, an object by its fields, and a function left out.
+priv fn replay_plain_into(n: std.json.DocNode, mut out: str) {
+    if n.is_array() {
+        out.push("[")
+        let it = n.elems()
+        let first = true
+        while it.next(n) is .Some(item) {
+            if !first { out.push(",") }
+            first = false
+            replay_plain_into(item,mut out)
+        }
+        out.push("]")
+        return
+    }
+    if !n.is_object() { out.push(standard_raw(n)); return }
+    let mark = replay_mark(n)
+    if mark == "bytes" { out.push(rp_raw(n,"base64")); return }
+    if mark == "object" { replay_plain_into(cad_field(n,"fields"),mut out); return }
+    out.push("{")
+    let first = true
+    let it = n.fields()
+    while it.next(n) is .Some(field) {
+        let kind = replay_mark(field.value)
+        if kind == "function" || kind == "undefined" { continue }
+        if !first { out.push(",") }
+        first = false
+        out.push("${std.json.encode(field.key_str())}:")
+        replay_plain_into(field.value,mut out)
+    }
+    out.push("}")
+}
+
+priv fn replay_plain(n: std.json.DocNode) -> str {
+    let raw = standard_raw(n)
+    if !raw.contains("\"$$\":") { return raw }
+    let out = ""
+    replay_plain_into(n,mut out)
+    move out
+}
+
+priv fn replay_bytes(n: std.json.DocNode) -> Vec<u8> fails { Untyped } {
+    if replay_mark(n) != "bytes" { fail Untyped { why:"bytes" } }
+    std.enc.base64_decode_vec(cad_str(n,"base64"),.Standard) ?? fail Untyped { why:"damaged bytes" }
+}
+
+// Splits options into the engine's settings, the files it is given and the drawings behind xrefs.
+priv struct ReplayFiles {
+    priv node: DxJson = DxJson {}
+    priv files: DxJson = DxJson {}
+    priv refs: str = ""
+}
+
+priv fn replay_files(options: Option<std.json.DocNode>, format: str) -> ReplayFiles {
+    let o = ReplayFiles {}
+    o.node.text("format",format)
+    let .Some(n) = options else { return o }
+    let it = n.fields()
+    while it.next(n) is .Some(field) {
+        let key = field.key_str()
+        let kind = replay_mark(field.value)
+        if kind == "function" || kind == "undefined" { continue }
+        if lint_has(["images","underlays","fonts","shx"],key) { o.files.put(key,replay_plain(field.value)) }
+        else if key == "xrefs" { o.refs = replay_plain(field.value) }
+        else { o.node.put(key,replay_plain(field.value)) }
+    }
+    o
+}
+
+priv fn ReplayFiles.assets(o: ReplayFiles) -> str { if o.files.fields.is_empty() { "" } else { o.files.json() } }
+
+priv fn replay_lint(args: std.json.DocNode) -> Answer fails { Untyped, DrawingError } {
+    let doc = replay_parse(replay_plain(replay_given(args,0)?))?
+    let context = DxJson {}
+    let standard = ""
+    let version = ""
+    let discipline: Option<str> = .None
+    if replay_options(args,1) is .Some(n) {
+        let it = n.fields()
+        while it.next(n) is .Some(field) {
+            let key = field.key_str()
+            if key == "standard" { standard = replay_plain(field.value) }
+            else if key == "version" { version = replay_str(field.value)? }
+            else if key == "discipline" { discipline = .Some(replay_str(field.value)?) }
+            else { context.put(key,replay_plain(field.value)) }
+        }
+    }
+    let extra = if context.fields.is_empty() { "" } else { context.json() }
+    let report = configured_lint(doc,standard,discipline,version,extra)?
+    if !report.complete { return .Absent("lint gives no verdict") }
+    .Json(lint_json(report))
+}
+
+priv fn replay_to_dxf(args: std.json.DocNode) -> Answer fails { Untyped, DrawingError } {
+    let text = replay_plain(replay_given(args,0)?)
+    let options = replay_options(args,1)
+    if options is .Some(n) && n.get("version") is .Some(v) {
+        let was = replay_parse(text)?
+        text = inspect_replace(was.root(),"dxf",standard_raw(v))
+    }
+    let model = DrawingModel.from_json(text)?
+    .Text(model.to_dxf()?)
+}
+
+priv fn replay_to_svg(args: std.json.DocNode) -> Answer fails { Untyped, DrawingError } {
+    let o = replay_files(replay_options(args,1),"svg")
+    let node = replay_parse(o.node.json())?
+    .Text(live_svg_model(replay_plain(replay_given(args,0)?),o.refs,o.assets(),node.root())?)
+}
+
+priv fn replay_to_pdf(args: std.json.DocNode) -> Answer fails { Untyped, DrawingError } {
+    let first = replay_given(args,0)?
+    let o = replay_files(replay_options(args,1),"pdf")
+    let text = if first.is_array() {
+        let sheets = "["
+        let it = first.elems()
+        while it.next(first) is .Some(sheet) {
+            if sheets.len() > 1 { sheets.push(",") }
+            let own = replay_files(.Some(sheet),"")
+            let one = DxJson {}
+            one.put("drawing",replay_plain(cad_field(sheet,"drawing")))
+            one.put("layouts","[${rp_raw(sheet,"layout")}]")
+            one.put("refs",std.json.encode(if own.refs.is_empty() { "{}" } else { own.refs }))
+            one.put("files",std.json.encode(own.assets()))
+            sheets.push(one.json())
+        }
+        sheets.push("]")
+        o.node.flag("sheets",true)
+        move sheets
+    } else { replay_plain(first) }
+    let node = replay_parse(o.node.json())?
+    .Data(live_pdf_bytes(text,o.refs,o.assets(),node.root())?)
+}
+
+priv fn replay_standard(args: std.json.DocNode) -> Answer fails { Untyped, DrawingError } {
+    let document = replay_plain(replay_given(args,0)?)
+    let files = ""
+    if replay_options(args,1) is .Some(n) {
+        if n.get("files") is .Some(f) { files = replay_plain(f) }
+    }
+    .Json(resolve_document(document,files,false)?)
+}
+
+priv fn replay_inspect(args: std.json.DocNode, dimensions: bool) -> Answer fails { Untyped, DrawingError } {
+    let fields = if args.at(1) is .Some(n) && n.is_object() && n.len() > 0 { replay_plain(n) } else { "" }
+    .Json(inspect_live_input(replay_plain(replay_given(args,0)?),fields,dimensions)?)
+}
+
+priv fn replay_call_checked(name: str, args: std.json.DocNode) -> Answer fails { Untyped, DrawingError } {
+    match name {
+        "lint" => replay_lint(args)?
+        "toDXF" => replay_to_dxf(args)?
+        "toSVG" => replay_to_svg(args)?
+        "toPDF" => replay_to_pdf(args)?
+        "defineStandard" => replay_standard(args)?
+        "inspectText" => replay_inspect(args,false)?
+        "inspectDimensions" => replay_inspect(args,true)?
+        "fromJSON" => {
+            let given = replay_given(args,0)?
+            let text = if given.as_str() is .Some(s) { s.clone() } else { replay_plain(given) }
+            let model = DrawingModel.from_json(move text)?
+            .Json(standard_raw(model.doc.root()))
+        }
+        "checkIntent" => {
+            let doc = replay_parse(replay_plain(replay_given(args,0)?))?
+            let intent = replay_parse(replay_plain(replay_given(args,1)?))?
+            .Json(check_intent(doc,intent)?)
+        }
+        "pdfPageSize" => {
+            let bytes = replay_bytes(replay_given(args,0)?)?
+            let page = replay_given(args,1)?
+            let number = if page.as_str() is .Some(text) { std.num.parse_u64(text) ?? 0 } else { page.as_u64() ?? 0 }
+            match pdf_page_size(bytes,number) {
+                .Some(size) => { let (w,h) = size; Answer.Json("[${model_number(w)},${model_number(h)}]") }
+                .None => .Json("null")
+            }
+        }
+        _ => {
+            if replay_text_answer(name,args)? is .Some(answer) { return move answer }
+            .Absent("no call of $name yet")
+        }
+    }
+}

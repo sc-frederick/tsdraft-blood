@@ -129,7 +129,7 @@ async function check(ext, editor, data) {
   const target = "export " + ext + "/client." + ext;
   const take = [...args, flag, target];
 
-  if (existsSync(join(dirname(binary), "resvg"))) {
+  {
     const beforeCalls = readFileSync(path("runs-" + ext), "utf8");
     const renderedCopy = invoke(take);
     assert.equal(readFileSync(path("runs-" + ext), "utf8"), beforeCalls + "1");

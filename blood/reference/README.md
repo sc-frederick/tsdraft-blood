@@ -48,6 +48,54 @@ A failure gives the byte and line, or the JSON path, with both sides. `drawing(.
 files writes `drawing.json`, `out.dxf`, `out.dwg`, `out.pdf`, `model.svg`, `layout-1.svg` and on,
 `lint.json`, `text.json` and `dimensions.json`. A refused output has its message in `NAME.error`.
 
+## Library calls
+
+`calls/` has the bytes in and out of each library call the old comparison scripts made, one file per
+script. A script saved its calls only after every comparison with TypeScript had passed, so the
+output is Blood's own where the two agreed. `reference-calls_tests.blood` replays them.
+
+A call that gave nothing was declined, and TypeScript answered or refused in its place. Those stay
+in the files too. When you teach Blood to answer one, check the answer against TypeScript.
+
+```sh
+blood test reference-calls_tests.blood -k "calls schedule"
+blood build tsdraft.reference.main --dev -o dist/reference
+dist/reference schedule 12 out   # writes out.input, out.want and out.got
+```
+
+A change that is meant to alter output needs new calls. Until the TypeScript goes, run
+`node --experimental-ffi --import ./reference/record.mjs check-schedule.mjs` with a built library.
+
+## Program runs
+
+`runs/` has whole runs of `tsdraft-blood` and the `*-check` programs: arguments, input and files, then
+the exit status, output and files made. They were saved like the calls, and only if a second run in
+another folder with no Node gave the same. Folders, times and sessions are replaced by fixed names.
+
+```sh
+blood build tsdraft.reference.repeat.main --dev -o dist/repeat
+dist/repeat dist               # every file, or add 1/4 for a share
+dist/repeat dist inspect 12    # one run, keeping its folder to look at
+```
+
+`cd blood && node --experimental-ffi --import ./reference/record.mjs check-inspect.mjs dist/tsdraft-blood` records
+both kinds. Set `UNSTABLE=1` to list the runs it leaves out and why.
+
+## The TypeScript library's own tests
+
+`data/library/FILE/NN.json` is one test of `test/FILE.test.ts`: every call it made, with the answer or
+the whole error text. [library-replay.blood](../library-replay.blood) makes the same calls in Blood.
+To see what differs, from the repository root:
+
+```
+(cd blood && blood build tsdraft.library_check.main --dev -o /tmp/library-check)
+/tmp/library-check drawn leaders/08
+```
+
+`LIBRARY="drawn" node blood/reference/capture.mjs library` records a file again.
+`python3 blood/reference/library-tests/decoder.py` rewrites `library-decode.blood` after a public
+builder record gains a field. A new builder call goes in `replay_op` in `library-builder.blood`.
+
 ## Storage
 
 Names in code have no storage suffix. Up to 2 KB is stored as it is, up to 64 KB packed as `NAME.gz`.

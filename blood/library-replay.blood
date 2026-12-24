@@ -1,0 +1,465 @@
+// Replays a recorded test of the TypeScript library. reference/library-tests/ says how the
+// recordings are made. Each step is one call the test made, with the answer tsdraft 0.9.1 gave.
+// The same call here must give the same answer: every value, and every word of a refusal.
+namespace tsdraft
+
+/// A value Blood has no way to pass: the compiler refuses what TypeScript found at run time.
+priv struct Untyped { priv why: str }
+
+priv enum Answer {
+    /// A call that gives nothing back, such as one that draws.
+    Drawn
+    Json(str)
+    Text(str)
+    Data(Vec<u8>)
+    Yes(bool)
+    Refused(str)
+    Untyped(str)
+    /// Nothing in Blood takes this call yet.
+    Absent(str)
+}
+
+pub struct ReplayReport {
+    /// Calls whose answer was the same.
+    pub same: u64 = 0
+    /// Calls the compiler refuses in Blood, all of them refused by the reference too.
+    pub untyped: u64 = 0
+    /// Calls with an argument JSON cannot hold, such as a getter or a list with holes.
+    pub unfit: u64 = 0
+    pub wrong: Vec<str> = []
+}
+
+priv struct Replay {
+    priv report: ReplayReport = ReplayReport {}
+    priv slots: Map<str,u64> = Map.new()
+    priv builders: Vec<DrawingBuilder> = []
+    /// The builder whose layout is open, which the calls of a sheet go to.
+    priv open: u64 = 0
+    /// Builders that a call the driver cannot make left behind the reference.
+    priv behind: Set<str> = Set.new()
+}
+
+priv fn replay_known(n: std.json.DocNode, names: [str]) fails { Untyped } {
+    if !n.is_object() { fail Untyped { why:"options that are no object" } }
+    let it = n.fields()
+    while it.next(n) is .Some(field) {
+        let key = field.key_str()
+        if !lint_has(names,key) { fail Untyped { why:"no field $key" } }
+    }
+}
+
+priv fn replay_need(n: std.json.DocNode, name: str) -> std.json.DocNode from { n } fails { Untyped } {
+    n.get(name) ?? fail Untyped { why:"$name is not given" }
+}
+
+priv fn replay_mark(n: std.json.DocNode) -> str {
+    if !n.is_object() { return "" }
+    let mark = n.get("$$") ?? return ""
+    mark.as_str() ?? ""
+}
+
+priv fn replay_f64(n: std.json.DocNode) -> f64 fails { Untyped } {
+    if n.as_f64() is .Some(x) { return x }
+    match replay_mark(n) {
+        "NaN" => std.f64.NAN,
+        "Infinity" => std.f64.INFINITY,
+        "-Infinity" => -std.f64.INFINITY,
+        _ => { fail Untyped { why:"a number" } }
+    }
+}
+
+/// A name, or the id of the view TypeScript passes as an object.
+priv fn replay_str(n: std.json.DocNode) -> str fails { Untyped } {
+    if n.as_str() is .Some(s) { return s }
+    if n.is_object() {
+        let held = n.get("fields") ?? n
+        if held.get("ratio").is_some() && held.get("id") is .Some(id) {
+            return id.as_str() ?? fail Untyped { why:"a view" }
+        }
+    }
+    fail Untyped { why:"text" }
+}
+
+priv fn replay_bool(n: std.json.DocNode) -> bool fails { Untyped } {
+    n.as_bool() ?? fail Untyped { why:"true or false" }
+}
+
+priv fn replay_whole(n: std.json.DocNode, most: f64) -> f64 fails { Untyped } {
+    let x = replay_f64(n)?
+    if !(x >= 0.0 && x <= most && x.floor() == x) { fail Untyped { why:"a whole number up to $most" } }
+    x
+}
+
+priv fn replay_i64(n: std.json.DocNode) -> i64 fails { Untyped } {
+    let x = replay_f64(n)?
+    if !(x.abs() <= 9007199254740991.0 && x.floor() == x) { fail Untyped { why:"a whole number" } }
+    x.to_i64()
+}
+
+priv fn replay_known_but(n: std.json.DocNode, names: [str], leave: [str]) fails { Untyped } {
+    let all: Vec<str> = []
+    for name in names { all.push(name.clone()) }
+    for name in leave { all.push(name.clone()) }
+    replay_known(n,all)?
+}
+
+priv fn replay_want_list(n: std.json.DocNode, count: u64, why: str) fails { Untyped } {
+    if !n.is_array() || count > 0 && n.len() != count { fail Untyped { why:why.clone() } }
+}
+
+priv fn replay_pair(n: std.json.DocNode) -> (f64, f64) fails { Untyped } {
+    replay_want_list(n,2,"a point")?
+    (replay_f64(n.at(0) ?? n)?,replay_f64(n.at(1) ?? n)?)
+}
+
+priv fn replay_point(n: std.json.DocNode) -> Point fails { Untyped } { pair(replay_pair(n)?) }
+
+priv fn replay_area(n: std.json.DocNode) -> (f64, f64, f64, f64) fails { Untyped } {
+    replay_want_list(n,4,"a rectangle")?
+    (replay_f64(n.at(0) ?? n)?,replay_f64(n.at(1) ?? n)?,replay_f64(n.at(2) ?? n)?,replay_f64(n.at(3) ?? n)?)
+}
+
+priv fn replay_pairs(n: std.json.DocNode) -> Vec<(f64, f64)> fails { Untyped } {
+    replay_want_list(n,0,"a list of points")?
+    let out: Vec<(f64, f64)> = []
+    let it = n.elems()
+    while it.next(n) is .Some(p) { out.push(replay_pair(p)?) }
+    move out
+}
+
+priv fn replay_numbers(n: std.json.DocNode) -> Vec<f64> fails { Untyped } {
+    replay_want_list(n,0,"a list of numbers")?
+    let out: Vec<f64> = []
+    let it = n.elems()
+    while it.next(n) is .Some(x) { out.push(replay_f64(x)?) }
+    move out
+}
+
+priv fn replay_vec_str(n: std.json.DocNode) -> Vec<str> fails { Untyped } {
+    replay_want_list(n,0,"a list of names")?
+    let out: Vec<str> = []
+    let it = n.elems()
+    while it.next(n) is .Some(x) { out.push(replay_str(x)?) }
+    move out
+}
+
+priv fn replay_fields(n: std.json.DocNode) -> Vec<(str, str)> fails { Untyped } {
+    if !n.is_object() { fail Untyped { why:"named values" } }
+    let out: Vec<(str, str)> = []
+    let it = n.fields()
+    while it.next(n) is .Some(item) { out.push((item.key_str(),replay_str(item.value)?)) }
+    move out
+}
+
+priv fn replay_rgb(n: std.json.DocNode) -> (i64, i64, i64) fails { Untyped } {
+    replay_want_list(n,3,"a color")?
+    (replay_i64(n.at(0) ?? n)?,replay_i64(n.at(1) ?? n)?,replay_i64(n.at(2) ?? n)?)
+}
+
+// A number that Blood has given a meaning of its own cannot be passed as itself.
+priv fn replay_unnamed(x: f64) -> f64 fails { Untyped } {
+    if x == -1.0 || x == -2.0 || x == -3.0 { fail Untyped { why:"a value that stands for a name" } }
+    x
+}
+
+priv fn replay_ink(n: std.json.DocNode) -> (i64, (i64, i64, i64)) fails { Untyped } {
+    if n.as_str() is .Some(name) {
+        if name == "ByLayer" { return (BY_LAYER,UNSET_RGB) }
+        if name == "ByBlock" { return (BY_BLOCK,UNSET_RGB) }
+        fail Untyped { why:"a color" }
+    }
+    if n.is_array() { return (BY_LAYER,replay_rgb(n)?) }
+    (replay_unnamed(replay_i64(n)?.to_f64())?.to_i64(),UNSET_RGB)
+}
+
+priv fn replay_clear(n: std.json.DocNode) -> i64 fails { Untyped } {
+    if n.is_array() { fail Untyped { why:"a transparency" } }
+    replay_ink(n)?.0
+}
+
+priv fn replay_weight(n: std.json.DocNode) -> f64 fails { Untyped } {
+    if n.as_str() is .Some(name) {
+        return match name {
+            "ByLayer" => LINEWEIGHT_BY_LAYER,
+            "ByBlock" => LINEWEIGHT_BY_BLOCK,
+            "Default" => LINEWEIGHT_DEFAULT,
+            _ => { fail Untyped { why:"a lineweight" } }
+        }
+    }
+    replay_unnamed(replay_f64(n)?)?
+}
+
+// A definition given in place of its name is defined as it is used.
+priv fn replay_line_name(mut d: DrawingBuilder, n: std.json.DocNode) -> str fails { Untyped } {
+    if !n.is_object() { return replay_str(n)? }
+    replay_linetype_call(mut d,n)?
+    replay_str(replay_need(n,"name")?)?
+}
+
+priv fn replay_linetype_call(mut d: DrawingBuilder, n: std.json.DocNode) fails { Untyped } {
+    let o = replay_linetype_options(mut d,n,["name","pattern"])?
+    d.linetype(replay_str(replay_need(n,"name")?)?,replay_numbers(replay_need(n,"pattern")?)?,o)
+}
+
+priv fn replay_style_name(mut d: DrawingBuilder, n: std.json.DocNode) -> str fails { Untyped } {
+    if !n.is_object() { return replay_str(n)? }
+    replay_text_style_call(mut d,n)?
+    replay_str(replay_need(n,"name")?)?
+}
+
+priv fn replay_text_style_call(mut d: DrawingBuilder, n: std.json.DocNode) fails { Untyped } {
+    let o = replay_text_style_options(mut d,n,["name","font"])?
+    d.text_style(replay_str(replay_need(n,"name")?)?,replay_str(replay_need(n,"font")?)?,o)
+}
+
+// The view of this drawing with the recorded one's id.
+priv fn replay_view(d: DrawingBuilder, n: std.json.DocNode) -> DrawingView fails { Untyped } {
+    let id = replay_str(n)?
+    for i in 0..d.views.len() { if d.views[i].id == id { return d.views[i].shown } }
+    DrawingView { slot:d.views.len()+1 }
+}
+
+priv fn replay_mask(n: std.json.DocNode) -> (bool, i64, f64) fails { Untyped } {
+    if n.as_bool() is .Some(on) { return (on,UNSET_COUNT,UNSET) }
+    replay_known(n,["color","offsetFactor"])?
+    let color = if n.get("color") is .Some(v) { replay_i64(v)? } else { UNSET_COUNT }
+    let offset = if n.get("offsetFactor") is .Some(v) { replay_f64(v)? } else { UNSET }
+    (true,color,offset)
+}
+
+priv fn replay_text_mask(n: std.json.DocNode) -> (bool, i64) fails { Untyped } {
+    let (on,color,_) = replay_mask(n)?
+    (on,color)
+}
+
+priv fn replay_marks(n: std.json.DocNode) -> Vec<LinetypeMark> fails { Untyped } {
+    replay_want_list(n,0,"a list of marks")?
+    let out: Vec<LinetypeMark> = []
+    let spare = create_drawing()
+    let it = n.elems()
+    while it.next(n) is .Some(mark) {
+        if !mark.is_object() { fail Untyped { why:"a mark" } }
+        out.push(if mark.get("glyph").is_some() {
+            linetype_shape(replay_str(replay_need(mark,"file")?)?,replay_linetype_shape_options(mut spare,mark,["file"])?)
+        } else {
+            linetype_text(replay_str(replay_need(mark,"text")?)?,replay_linetype_text_options(mut spare,mark,["text"])?)
+        })
+    }
+    move out
+}
+
+priv fn replay_cell_style_of(n: std.json.DocNode) -> CellStyle fails { Untyped } {
+    let spare = create_drawing()
+    replay_cell_style(mut spare,n,[])?
+}
+
+priv fn replay_table_cell(n: std.json.DocNode) -> TableCell fails { Untyped } {
+    if n.is_null() { return covered() }
+    if n.as_str() is .Some(s) { return cell(s) }
+    let spare = create_drawing()
+    let o = replay_cell_options(mut spare,n,["text"])?
+    cell(if n.get("text") is .Some(v) { replay_str(v)? } else { UNSET_TEXT },o)
+}
+
+// Cells of text alone, or a mix.
+priv fn replay_row(n: std.json.DocNode) -> (Vec<str>, Vec<TableCell>) fails { Untyped } {
+    replay_want_list(n,0,"a row of cells")?
+    let texts: Vec<str> = []
+    let cells: Vec<TableCell> = []
+    let it = n.elems()
+    while it.next(n) is .Some(item) {
+        if item.is_str() { texts.push(replay_str(item)?) }
+        cells.push(replay_table_cell(item)?)
+    }
+    if texts.len() == cells.len() { return (move texts,[]) }
+    ([],move cells)
+}
+
+priv fn replay_rows(n: std.json.DocNode) -> (Vec<Vec<str>>, Vec<Vec<TableCell>>) fails { Untyped } {
+    replay_want_list(n,0,"rows of cells")?
+    let texts: Vec<Vec<str>> = []
+    let cells: Vec<Vec<TableCell>> = []
+    let it = n.elems()
+    while it.next(n) is .Some(item) {
+        let (plain,mixed) = replay_row(item)?
+        if mixed.is_empty() {
+            let row: Vec<TableCell> = []
+            for text in plain { row.push(cell(text)) }
+            cells.push(move row)
+            texts.push(move plain)
+        } else { cells.push(move mixed) }
+    }
+    if texts.len() == cells.len() { return (move texts,[]) }
+    ([],move cells)
+}
+
+priv fn replay_row_heights(n: std.json.DocNode) -> Vec<f64> fails { Untyped } {
+    replay_want_list(n,0,"a list of heights")?
+    let out: Vec<f64> = []
+    let it = n.elems()
+    while it.next(n) is .Some(x) { out.push(if x.is_null() { 0.0 } else { replay_f64(x)? }) }
+    move out
+}
+
+// A point, points, or a path of points for each shaft.
+priv fn replay_is_point(n: std.json.DocNode) -> bool {
+    let first = n.at(0) ?? return false
+    first.is_number() || !replay_mark(first).is_empty()
+}
+
+priv fn replay_shafts(n: std.json.DocNode) -> ((f64, f64), Vec<(f64, f64)>, Vec<Vec<(f64, f64)>>) fails { Untyped } {
+    replay_want_list(n,0,"a list of shafts")?
+    if replay_is_point(n) { return (replay_pair(n)?,[],[]) }
+    let (points,paths) = replay_far_shafts(n)?
+    (UNSET_POINT,move points,move paths)
+}
+
+priv fn replay_far_shafts(n: std.json.DocNode) -> (Vec<(f64, f64)>, Vec<Vec<(f64, f64)>>) fails { Untyped } {
+    replay_want_list(n,0,"a list of shafts")?
+    if replay_is_point(n) { return ([replay_pair(n)?],[]) }
+    let points: Vec<(f64, f64)> = []
+    let paths: Vec<Vec<(f64, f64)>> = []
+    let it = n.elems()
+    while it.next(n) is .Some(shaft) {
+        if replay_is_point(shaft) { points.push(replay_pair(shaft)?); paths.push([replay_pair(shaft)?]) }
+        else { paths.push(replay_pairs(shaft)?) }
+    }
+    if points.len() == paths.len() { (move points,[]) } else { ([],move paths) }
+}
+
+// The value of a step's argument, with the values kept in files of their own put back.
+priv fn replay_whole_value(n: std.json.DocNode) -> str needs { std.sys.Fs, std.sys.Clock } fails { reference.Failure } {
+    match replay_mark(n) {
+        "value" => reference.text("library/values/${lint_str(n,"id")}.json")?,
+        "text" => reference.text("library/values/${lint_str(n,"id")}.txt")?,
+        "data" => {
+            let data = reference.bytes("library/values/${lint_str(n,"id")}.bin")?
+            "{\"$$\":\"bytes\",\"base64\":\"${std.enc.base64_str(data,.Standard)}\"}"
+        }
+        _ => standard_raw(n)
+    }
+}
+
+priv fn replay_arguments(step: std.json.DocNode) -> str needs { std.sys.Fs, std.sys.Clock } fails { reference.Failure } {
+    let list = step.get("args") ?? return "[]"
+    let out = "["
+    let it = list.elems()
+    while it.next(list) is .Some(item) {
+        if out.len() > 1 { out.push(",") }
+        out.push(replay_whole_value(item)?)
+    }
+    out.push("]")
+    move out
+}
+
+// The answer of the reference, against the one Blood gave.
+priv fn replay_difference(step: std.json.DocNode, answer: Answer) -> Option<str> needs { std.sys.Fs } {
+    if step.get("error") is .Some(error) {
+        let want = error.as_str() ?? ""
+        return match answer {
+            .Refused(got) => if got == want { .None } else { .Some("is refused in other words\n  want: $want\n  got:  $got") },
+            .Untyped(_) => .None,
+            .Absent(why) => .Some(why.clone()),
+            _ => .Some("is taken, and the reference refuses it: $want")
+        }
+    }
+    let result = step.get("result")
+    let mark = if result is .Some(n) { replay_mark(n) } else { "undefined" }
+    let id = if result is .Some(n) { lint_str(n,"id") } else { "" }
+    match answer {
+        .Refused(got) => .Some("is refused, and the reference takes it: $got"),
+        .Untyped(why) => .Some("cannot be written in Blood: $why"),
+        .Absent(why) => .Some(why.clone()),
+        .Drawn => if mark == "undefined" { .None } else { .Some("gives nothing") },
+        .Yes(got) => {
+            let want = if result is .Some(n) { n.as_bool() ?? false } else { false }
+            if want == got { .None } else { .Some("gives $got") }
+        }
+        .Data(got) => {
+            if mark == "data" { return reference.compare("library/values/$id.bin",got) }
+            if mark != "bytes" { return .Some("gives bytes") }
+            let .Some(n) = result else { return .None }
+            let want = std.enc.base64_decode_vec(cad_str(n,"base64"),.Standard) ?? return .Some("damaged bytes")
+            reference.difference(want,got)
+        }
+        .Text(got) => {
+            if mark == "text" { return reference.compare("library/values/$id.txt",std.bytes.of_str(got)) }
+            let .Some(n) = result else { return .Some("gives text") }
+            let want = n.as_str() ?? return .Some("gives text, wanted ${n.encode()}")
+            if want == got { return .None }
+            reference.difference(std.bytes.of_str(want),std.bytes.of_str(got))
+        }
+        .Json(got) => {
+            if mark == "undefined" { return if got == "null" { .None } else { .Some("gives $got, wanted nothing") } }
+            if mark == "value" { return reference.compare_json("library/values/$id.json",got) }
+            let .Some(n) = result else { return .None }
+            if mark == "object" { return replay_object_difference(n,got) }
+            reference.json_difference(standard_raw(n),got)
+        }
+    }
+}
+
+// An object with functions, such as a view: its functions are methods in Blood.
+priv fn replay_object_difference(n: std.json.DocNode, got: str) -> Option<str> {
+    let fields = n.get("fields") ?? return .Some("a damaged object")
+    let want = "{"
+    let it = fields.fields()
+    while it.next(fields) is .Some(field) {
+        if replay_mark(field.value) == "function" { continue }
+        if want.len() > 1 { want.push(",") }
+        want.push("${std.json.encode(field.key_str())}:${standard_raw(field.value)}")
+    }
+    want.push("}")
+    reference.json_difference(want,got)
+}
+
+// Notes on a step whose arguments are values no JSON holds. Whatever Blood reads is JSON.
+priv const REPLAY_UNFIT: [str; 10] = ["hole","getter","cycle","slots","large","proxy","bigint","symbol","surrogate","keys"]
+
+priv fn replay_unfit(step: std.json.DocNode) -> bool {
+    let notes = step.get("notes") ?? return false
+    let it = notes.elems()
+    while it.next(notes) is .Some(note) { if lint_has(REPLAY_UNFIT,note.as_str() ?? "") { return true } }
+    false
+}
+
+priv fn replay_judge(mut r: Replay, step: std.json.DocNode, move answer: Answer) needs { std.sys.Fs } {
+    if replay_difference(step,answer) is .Some(why) {
+        r.report.wrong.push("${lint_str(step,"fn")}: $why")
+    } else if answer is .Untyped(_) { r.report.untyped += 1 }
+    else { r.report.same += 1 }
+}
+
+priv fn replay_steps(mut r: Replay, steps: std.json.DocNode) needs { std.sys.Fs, std.sys.Clock } fails { reference.Failure } {
+    let it = steps.elems()
+    while it.next(steps) is .Some(step) {
+        let name = lint_str(step,"fn")
+        if name == "$$limit" || name == "$$more" { continue }
+        if replay_unfit(step) {
+            r.report.unfit += 1
+            if step.get("on") is .Some(on) && step.get("error").is_none() { let _ = r.behind.insert(on.as_str() ?? "") }
+            continue
+        }
+        let text = replay_arguments(step)?
+        let args = std.json.Doc.parse(text) ?? fail .Missing { why:"Damaged arguments of $name" }
+        let start = std.sys.Clock.now()
+        if step.get("on") is .Some(on) { replay_drawn(mut r,step,name,on.as_str() ?? "",args.root())? }
+        else {
+            let answer = replay_call(name,args.root())
+            replay_judge(mut r,step,move answer)
+        }
+        if step.get("ms") is .Some(limit) {
+            let took = ((std.sys.Clock.now())-start)/1000000
+            if took > (limit.as_u64() ?? 0) { r.report.wrong.push("$name: took $took ms, past ${limit.encode()} ms") }
+        }
+    }
+}
+
+/// Run a recorded test by its place in data/library/.
+pub fn replay_test(name: str) -> ReplayReport needs { std.sys.Fs, std.sys.Clock } fails { reference.Failure } {
+    let text = reference.text("library/$name.json")?
+    let doc = std.json.Doc.parse(text) ?? fail .Missing { why:"Damaged recording $name" }
+    let r = Replay {}
+    replay_steps(mut r,cad_field(doc.root(),"steps"))?
+    r.report
+}
