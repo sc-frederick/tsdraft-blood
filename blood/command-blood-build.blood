@@ -5,6 +5,8 @@ namespace tsdraft
 priv const BLOOD_FORMAT: str = "tsdraft.blood-program.1"
 priv const BLOOD_LIMIT_NS: u64 = 300000000000
 priv const BLOOD_KEEP: u64 = 256
+/// The drawing was saved while it was compiled. Whoever asked starts over.
+priv const BLOOD_MOVED: str = MCT_CHANGED
 
 priv struct BloodProgram {
     exe: str = ""
@@ -334,6 +336,10 @@ priv fn blood_run(compiler: str, work: str, args: [str], watch: bool, mut input:
     let until = std.sys.Clock.now()+limit
     let child = std.sys.spawn_io(cmd,options)?
     child.close_stdin()
+    // A command that is killed leaves its compiler to finish. The next one waits for it.
+    let holder = std.path.join(work,"compiler.txt")
+    std.sys.Fs.write_atomic(holder,"${child.pid()}") catch { e => { child.abort(); fail e } }
+    defer { let _ = try std.sys.Fs.remove(holder) }
     let bytes = std.bytes.Bytes.new()
     let reply = BloodReply {}
     try {
@@ -359,6 +365,22 @@ priv fn blood_run(compiler: str, work: str, args: [str], watch: bool, mut input:
 priv fn blood_compile(compiler: str, work: str, out: str, watch: bool, mut input: MctInput, limit: u64 = BLOOD_LIMIT_NS) -> BloodReply
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { DrawingError, std.sys.IoError } {
     blood_run(compiler,work,["build","tsdraft_run.main","--dev","-o",out.clone()],watch,mut input,limit)?
+}
+
+// Two compilers must not write in one workspace. The lock keeps commands
+// apart, and this a compiler whose command was killed.
+priv fn blood_alone(work: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let holder = std.path.join(work,"compiler.txt")
+    let text = blood_text(holder) ?? return
+    let pid = std.num.parse_u64(text) ?? return
+    let until = std.sys.Clock.now()+30000000000
+    while std.sys.Clock.now() < until {
+        if (try std.sys.Process.kill(pid,0)) is .Err(_) { break }
+        // Where the system tells, a number that now belongs to something else is no reason to wait.
+        if (std.sys.Fs.exists("/proc/self") ?? false) && (std.sys.Fs.resolve("/proc/$pid/cwd") ?? "") != (std.sys.Fs.resolve(work) ?? work) { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    let _ = try std.sys.Fs.remove(holder)
 }
 
 // The compiler's messages, or whatever it said in their place.
@@ -473,16 +495,27 @@ priv fn blood_program(path: str, folder: str, mut files: RenderQueue) -> BloodPr
     let result = BloodProgram { names:task.names.clone(),shifts:task.shifts.clone() }
     let programs = std.path.join(task.root,"built")
     result.exe = std.path.join(programs,task.key)
+    if !files.memory && !files.quiet { session_note(path,folder) }
     if std.sys.Fs.exists(result.exe)? { result.ms = render_elapsed(start); return move result }
+    let refused = std.path.join(task.root,"refused")
+    let known = std.path.join(refused,task.key)
     let work = std.path.join(task.root,"work")
     std.sys.Fs.make_dir_all(programs)?
     std.sys.Fs.make_dir_all(work)?
     let exe = result.exe.clone()
     let watch = files.memory
     let edits = blood_has(task.form,"edit")
-    let output = std.sys.Fs.with_lock(std.path.join(task.root,"lock"),.Exclusive) {
+    std.sys.Fs.make_dir_all(refused)?
+    // A save makes this compile useless, so it ends at once and the caller starts over.
+    files.mcp.watch = files.sources.clone()
+    let built = try std.sys.Fs.with_lock(std.path.join(task.root,"lock"),.Exclusive) {
         // Another command may have built the same drawing while this one waited.
         if std.sys.Fs.exists(exe)? { return Option<BloodReply>.None }
+        if (try std.sys.Fs.read_regular_bounded(known,1048576)) is .Ok(said) {
+            return .Some(BloodReply { text:std.text.from_utf8_lossy(said.view_of()) })
+        }
+        mct_poll(mut files.mcp)?
+        blood_alone(work)
         blood_install(task.library,work,task.mark)?
         blood_stage(work,task.sources,task.entry)?
         let made = std.path.join(work,if edits { "edit" } else { "out" })
@@ -492,9 +525,15 @@ priv fn blood_program(path: str, folder: str, mut files: RenderQueue) -> BloodPr
             // Without the file it would generate the whole library again.
             blood_publish(made,exe)?
             blood_prune(programs)?
+        } else if !output.timed_out && blood_messages(output.text).len() > 0 && output.text.contains("--> drawing/s") {
+            // The same text is refused again, so a render after the session needn't ask.
+            let _ = try std.sys.Fs.write_atomic(known,output.text)
+            blood_prune(refused)?
         }
         Option.Some(move output)
-    }?
+    }
+    files.mcp.watch = DevFiles {}
+    let output = match built { .Ok(value) => value, .Err(why) => fail why }
     result.ms = render_elapsed(start)
     result.fresh = true
     let .Some(reply) = output else { return move result }

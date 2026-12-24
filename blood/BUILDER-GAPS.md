@@ -82,11 +82,11 @@ that aren't builder calls. Rows are closed in order of use.
 
 | TypeScript | Uses | Blood today | Status |
 | --- | ---: | --- | --- |
-| `DASHED`, `PHANTOM`, `HIDDEN`, `CENTER`, `DOT`, `DASHDOT` | 80 | By name only, such as `"DASHED"` | part |
+| `DASHED`, `PHANTOM`, `HIDDEN`, `CENTER`, `DOT`, `DASHDOT` | 80 | `known_linetype("DASHED")` in `builder-linetypes.blood`, added by track 7 | yes |
 | `view.paper(length)` | 33 | `DrawingView.paper` | text |
 | `FONTS`, `PAPERS`, `PLOT_STYLE_TABLES`, `LINEWEIGHTS`, `capHeightOf` | 40 | private | no |
 | `toSVG`, `toDXF`, `toPDF`, `toDWG`, `toJSON`, `fromJSON` | 63 | `DrawingModel` | ok |
-| `measureText`, `measureParagraph`, `measureTable`, `layoutParagraph` | 17 | byte interface only | no |
+| `measureText`, `measureParagraph`, `measureTable`, `layoutParagraph` | 17 | `d.measure_table(table)` in `builder-table.blood`, added by track 7; the rest by the byte interface only | part |
 | `fromPaper` | 11 | `from_paper` | text |
 | `stack`, `list`, `paragraphFormat`, `underline`, `bold`, `plain`, `superscript`, `subscript` | 28 | none | no |
 | `lint`, `inspectText`, `inspectDimensions`, `checkIntent` | 17 | `DrawingModel` | ok |
