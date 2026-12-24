@@ -694,7 +694,14 @@ Name a layer on every addition. You can add entities to existing spaces. You can
 viewports here.
 
 Reuse the source file's layers, linetypes, blocks and styles. For `file-definition`, remove the
-conflicting options or define a missing name. A layer name alone reuses the file's definition.
+conflicting options or define a missing name. A layer name alone reuses the file's definition, and
+so do the properties the layer has in the file. Any other property is refused.
+
+With a `standard`, additions take their layers, pens, roles and styles from it. Where the file has a
+layer of the standard, the two must agree. Text, leaders and dimensions need a view in every space, a
+sheet too: `let paper = batch.drawing.view("sheet", scale: "full")`, if the standard's scale `full`
+has a ratio of 1. A view stays declared for later batches of its space. `cloud` and `delta` need the
+revision layer in the standard. `row` can't copy a row with text, since a copied text has no role.
 
 Use `Standard` for the file's standard multileader, dimension or table style. A standard's text
 role or leader `style_name` can select an existing style. A new drawing refuses `style_name` set to

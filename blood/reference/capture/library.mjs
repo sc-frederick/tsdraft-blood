@@ -5,13 +5,13 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { files } from "../library-tests/files.mjs";
+import { files, own } from "../library-tests/files.mjs";
 import { pack } from "../library-tests/pack.mjs";
 
 const root = join(import.meta.dirname, "../../..");
 const given = process.env.LIBRARY_RECORDED;
 const folder = given ?? mkdtempSync(join(tmpdir(), "tsdraft-library-"));
-const wanted = process.env.LIBRARY?.split(" ") ?? files;
+const wanted = process.env.LIBRARY?.split(" ") ?? [...files, ...own];
 const queue = [...wanted];
 
 async function record(file) {
@@ -23,7 +23,7 @@ async function record(file) {
       "--max-old-space-size=3000",
       "--import",
       "./blood/reference/library-tests/record.mjs",
-      `test/${file}.test.ts`,
+      own.includes(file) ? `blood/reference/library-tests/test/${file}.test.ts` : `test/${file}.test.ts`,
     ],
     { cwd: root, env: { ...process.env, TSDRAFT_RECORD: out }, maxBuffer: 1 << 28 },
   ).catch((error) => {
