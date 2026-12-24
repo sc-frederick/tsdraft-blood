@@ -27,6 +27,11 @@ priv struct SceneCurves {
     samples: u64 = 0
     /// What the last insert has yet to pay, where the dashes of a kept polyline did not fit.
     owed: u64 = 0
+    // The curves dashed before, and those of them an insert stretched, with what working on
+    // them again has cost.
+    seen: std.Set<str> = std.Set.new()
+    uneven: std.Set<str> = std.Set.new()
+    again: u64 = 0
 }
 
 priv fn scene_spline_key(at: ScenePlace, index: u64) -> str {
@@ -45,6 +50,34 @@ priv fn scene_visit_cost(mut cache: SceneCurves, e: std.json.DocNode, kind: str,
     let cost = 1+e.raw_bytes().len()/128
     if cache.costs.len() < 8192 { cache.costs.insert(move key,cost) }
     cost
+}
+
+// The spans of a spline, near enough, which working it out afresh costs.
+priv fn scene_spline_spans(e: std.json.DocNode) -> u64 { cad_count(e,"fitPoints")+cad_count(e,"controlPoints") }
+
+// Whether a matrix only turns, mirrors and scales alike, which keeps the lengths of a block.
+priv fn scene_alike(m: CadMatrix, grow: f64) -> bool {
+    let eps = 1e-12*grow
+    ((m.a-m.d).abs() <= eps && (m.b+m.c).abs() <= eps) || ((m.a+m.d).abs() <= eps && (m.b-m.c).abs() <= eps)
+}
+
+// A curve where `m` puts it, with the length to each point in the block's units. Its dashes
+// run along these points, as toSVG cuts them, and need no matrix.
+priv fn scene_place_flat(points: [GeoPoint], m: CadMatrix, grow: f64) -> SceneFlat {
+    let flat = SceneFlat {}
+    flat.points.reserve(points.len())
+    flat.lengths.reserve(points.len())
+    let length = 0.0
+    for pt in points {
+        let put = cad_map(m,pt)
+        if !flat.points.is_empty() {
+            let d = scene_minus(put,flat.points[flat.points.len()-1])
+            length += js_hypot(d.x,d.y)/grow
+        }
+        flat.points.push(put)
+        flat.lengths.push(length)
+    }
+    flat
 }
 
 priv fn scene_sample_spline(e: std.json.DocNode, m: CadMatrix, l: SceneLook) -> SceneFlat fails { DrawingError } {
@@ -67,39 +100,60 @@ priv fn scene_sample_spline(e: std.json.DocNode, m: CadMatrix, l: SceneLook) -> 
     flat
 }
 
-priv fn scene_cached_dashes(mut out: std.bytes.Bytes, mut shx: SceneShapes, mut cache: SceneCurves, key: str, root: std.json.DocNode, e: std.json.DocNode, s: Scene,
+priv fn scene_cached_dashes(mut out: std.bytes.Bytes, mut cache: SceneCurves, key: str, e: std.json.DocNode, s: Scene,
     m: CadMatrix, l: SceneLook, pen: ScenePen, mark: SceneTag, factor: f64) -> bool fails { DrawingError } {
     let .Some(pattern) = s.patterns.get_view(pen.line) else { return false }
+    let first = cache.seen.insert(key.clone())
+    if s.marked.contains(pen.line) {
+        if !first { cache.again += scene_spline_spans(e) }
+        return false
+    }
     let grow = (m.a*m.d-m.b*m.c).abs().sqrt()
-    // Rotation, uniform scaling and reflection preserve the block-space
-    // arc lengths. Skew and anisotropic scaling require a fresh measure.
-    let eps = 1e-12*grow
-    let even = !s.marked.contains(pen.line) && (((m.a-m.d).abs() <= eps && (m.b+m.c).abs() <= eps) ||
-        ((m.a+m.d).abs() <= eps && (m.b-m.c).abs() <= eps))
+    if !(grow > 0.0) || !grow.is_finite() { return false }
     let dash = scene_dashes(pattern.view_of(),l.dash*factor/grow,false)
     if dash.total <= 0.0 { return false }
-    if !cache.flats.contains(key) {
-        // Limit retained samples to about 48 MiB. A miss still takes the
-        // normal drawing path when a picture has many unrelated curves.
-        if cache.samples >= 2097152 { return false }
-        let flat = scene_sample_spline(e,m,l)?
-        if cache.samples + flat.points.len() > 2097152 { return false }
-        cache.samples += flat.points.len()
-        cache.flats.insert(key.clone(),move flat)
+    if cache.flats.contains(key) { return scene_flat_dashes(mut out,mut cache,key,.None,e,m,l,pen,mark,dash,grow)? }
+    // What a read file may hold and no drawing does draws nothing.
+    if s.reading && !scene_curve_drawn(e,"spline") { return false }
+    let flat = scene_sample_spline(e,m,l)?
+    // Most curves are drawn once, so the samples stay from the second time, to about 192 MiB.
+    // Past that a curve is worked out each time, and pays for it.
+    if !first {
+        if cache.samples+flat.points.len() <= 8388608 {
+            cache.samples += flat.points.len()
+            cache.flats.insert(key.clone(),move flat)
+            return scene_flat_dashes(mut out,mut cache,key,.None,e,m,l,pen,mark,dash,grow)?
+        }
+        cache.again += scene_spline_spans(e)
     }
-    let .Some(flat) = cache.flats.get_view(key) else { return false }
-    if flat.points.len() < 2 { return false }
-    if !even {
-        // Each such insert measures every sample.
-        cache.owed = flat.points.len()/32
-        let look = l.clone()
-        look.dash *= factor
-        let .Some(marks) = scene_dashed(mut shx,root,e,"spline",s,m,look,pen,mark,flat.points.view_of(),[])? else { return false }
-        out.push_str(marks)
-        return true
-    }
+    scene_flat_dashes(mut out,mut cache,key,.Some(move flat),e,m,l,pen,mark,dash,grow)?
+}
+
+// Draw the dashes along the samples given, or along those kept.
+priv fn scene_flat_dashes(mut out: std.bytes.Bytes, mut cache: SceneCurves, key: str, given: Option<SceneFlat>, e: std.json.DocNode,
+    m: CadMatrix, l: SceneLook, pen: ScenePen, mark: SceneTag, dash: SceneDashes, grow: f64) -> bool fails { DrawingError } {
+    // Rotation, uniform scaling and reflection preserve the block-space
+    // arc lengths. Skew and anisotropic scaling measure the samples afresh.
+    let similar = scene_alike(m,grow)
     let path = std.bytes.Bytes.new()
-    scene_course(mut path,dash,flat.points.view_of(),flat.lengths.view_of(),cad_bool(e,"closed"),true,m,l)?
+    let count: u64 = 0
+    {
+        let kept = cache.flats.get_view(key)
+        let points: [GeoPoint] = if given is .Some(flat) { flat.points.view_of() } else if kept is .Some(flat) { flat.points.view_of() } else { [] }
+        let lengths: [f64] = if given is .Some(flat) { flat.lengths.view_of() } else if kept is .Some(flat) { flat.lengths.view_of() } else { [] }
+        count = points.len()
+        if count < 2 { return false }
+        let closed = cad_bool(e,"closed")
+        if similar { scene_course(mut path,dash,points,lengths,closed,true,m,l)? }
+        else {
+            let put = scene_place_flat(points,m,grow)
+            let still = ScenePlace {}
+            scene_course(mut path,dash,put.points.view_of(),put.lengths.view_of(),closed,true,still.matrix,l)?
+        }
+    }
+    // The first uneven placement is free, as toSVG has it. Each later one pays, so that many
+    // inserts of a long curve that draws little are refused and not worked out for minutes.
+    if !similar && !cache.uneven.insert(key.clone()) { cache.again += count/8 }
     if path.is_empty() { return false }
     out.push_bytes(b"<path d=\"")
     out.push_bytes(path)
@@ -113,8 +167,8 @@ priv fn scene_cached_dashes(mut out: std.bytes.Bytes, mut shx: SceneShapes, mut 
 
 // Draw a spline of a block from what is known of it. Where that is not
 // enough, the caller draws it afresh.
-priv fn scene_placed_spline(mut out: std.bytes.Bytes, mut shx: SceneShapes, mut cache: SceneCurves, root: std.json.DocNode,
-    e: std.json.DocNode, index: u64, s: Scene, layer_root: std.json.DocNode, inherited: Scene, at: ScenePlace, l: SceneLook, pen: ScenePen, mark: SceneTag,
+priv fn scene_placed_spline(mut out: std.bytes.Bytes, mut cache: SceneCurves, e: std.json.DocNode, index: u64, s: Scene,
+    inherited: Scene, at: ScenePlace, l: SceneLook, pen: ScenePen, mark: SceneTag,
     mut box: GeoBox) -> bool fails { DrawingError } {
     let key = scene_spline_key(at,index)
     if cache.boxes.get_cloned(key) is .Some(b) { scene_merge(mut box,b) }
@@ -130,8 +184,8 @@ priv fn scene_placed_spline(mut out: std.bytes.Bytes, mut shx: SceneShapes, mut 
     if l.measure { return true }
     let scale = if s.reading { cad_num(e,"linetypeScale",1.0) } else { 1.0 }
     let factor = if scale > 0.0 { scale } else { 1.0 }
-    if pen.inherited { return scene_cached_dashes(mut out,mut shx,mut cache,key,layer_root,e,inherited,at.matrix,l,pen,mark,factor)? }
-    scene_cached_dashes(mut out,mut shx,mut cache,key,root,e,s,at.matrix,l,pen,mark,factor)?
+    if pen.inherited { return scene_cached_dashes(mut out,mut cache,key,e,inherited,at.matrix,l,pen,mark,factor)? }
+    scene_cached_dashes(mut out,mut cache,key,e,s,at.matrix,l,pen,mark,factor)?
 }
 
 // Draw the dashes of a long straight polyline of a block from its sides, read once. Many inserts of a
@@ -187,6 +241,35 @@ test "spline visit charges include repeated placements and distinguish xrefs and
     assert scene_visit_cost(mut cache,short,"spline",ScenePlace { source: 2, owner: "B" },0) == 1
     assert scene_visit_cost(mut cache,long,"spline",at,0) == cost
     assert cache.costs.len() == 4
+}
+
+priv fn scene_dotted_spline(points: u64, inserts: u64, scale: str) -> str {
+    let fit = ""
+    for i in 0..points { fit.push("${if i > 0 { "," } else { "" }}[${i*100},${i%2*100}]") }
+    let copies = ""
+    for i in 0..inserts { copies.push("${if i > 0 { "," } else { "" }}{\"kind\":\"insert\",\"layer\":\"0\",\"block\":\"B\",\"at\":[0,${i*300}],\"scale\":$scale,\"rotation\":$i}") }
+    "{\"format\":0,\"units\":\"in\",\"dxf\":\"R2018\",\"layers\":[{\"name\":\"0\",\"color\":7}],\"linetypes\":[{\"name\":\"DOTS\",\"description\":\"\",\"pattern\":[0,-10000]}],\"blocks\":[{\"name\":\"B\",\"entities\":[{\"kind\":\"spline\",\"layer\":\"0\",\"linetype\":\"DOTS\",\"fitPoints\":[$fit]}]}],\"entities\":[$copies]}"
+}
+
+test "an uneven insert places every sample of a dashed curve, and only the first is free" {
+    let doc = decode_model(scene_dotted_spline(2000,300,"[2,1]"))?
+    let why = ""
+    let _ = model_svg(doc) catch { DrawingError { message, .. } => { why = message; "" } }
+    // 64,001 samples cost 8,000 again, so 250 inserts after the first reach 2,000,000.
+    assert why.contains("it stopped at insert #251 of model space")
+    let even = decode_model(scene_dotted_spline(2000,300,"[2,2]"))?
+    assert !model_svg(even)?.is_empty()
+}
+
+test "dashes of a curve an insert stretches run along the curve as it is placed" {
+    // What toSVG of tsdraft 0.9.1 writes.
+    let doc = decode_model("""
+        {"format":0,"units":"in","dxf":"R2018","layers":[{"name":"0","color":7}],"linetypes":[{"name":"D","description":"","pattern":[30,-10]}],
+         "blocks":[{"name":"B","entities":[{"kind":"spline","layer":"0","linetype":"D","fitPoints":[[0,0],[40,90],[70,-50]]}]}],
+         "entities":[{"kind":"insert","layer":"0","block":"B","at":[1,2],"scale":[3,1],"rotation":20}]}
+        """)?
+    let picture = model_svg(doc)?
+    assert picture.contains("L 189.88973 60.921868 L 194.140917 55.382394 L 197.390361 51.093121 M 203.392654 43.094876 L 206.913201 38.364317")
 }
 
 // The hashes are of the pictures TypeScript's toSVG draws.

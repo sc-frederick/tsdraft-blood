@@ -95,10 +95,9 @@ JavaScript has. No builder call differs in the other 6, by case in
 | --- | --- | --- |
 | `images/05`, `pdf/03`, `pdf/04`, `pdf/05`, `pdf/12`, `pdf-links/09` | The words of `toPDF` and `svgToPDF` for a picture that was changed by hand. Both refuse it. TypeScript says what is wrong with the element, and Blood shows where the element starts | drawing-tests |
 
-15 of the 37 tests in `bounded` fail too: 05, 06, 09, 12, 13, 14, 16, 17, 18, 19, 22, 26, 27, 31 and 37. They are
+14 of the 37 tests in `bounded` fail too: 05, 06, 09, 12, 13, 14, 16, 17, 18, 19, 22, 26, 27 and 31. They are
 drawing-tests' as well, and hold how much work `extents`, `lint`, `inspectText` and `toSVG` do on drawings
-with cycles, unknown names or millions of repeats. `bounded/31` runs for more than 5 minutes in a debug build, and a picture in
-`bounded/37` takes 7.8 seconds in a release build, where TypeScript's limit is 3.
+with cycles, unknown names or millions of repeats. `bounded/31` runs for more than 5 minutes in a debug build.
 
 These differ by design, and the replay allows for them:
 
