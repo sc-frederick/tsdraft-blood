@@ -62,6 +62,8 @@ function compiler(include, portable) {
   return ["docker", "run", "--rm", "--user", user, ...mounts, "-w", here, image, "gcc"];
 }
 
+// Blood frees a thread's memory when the thread ends, which is after Node closes an addon that only
+// a worker used. With nodelete the code is still there.
 const linking =
   process.platform === "darwin"
     ? [
@@ -70,7 +72,13 @@ const linking =
         "-Wl,-exported_symbol,_napi_register_module_v1",
         "-Wl,-exported_symbol,_node_api_module_get_api_version_v1",
       ]
-    : ["-shared", "-Wl,--exclude-libs,ALL,-z,noexecstack,-z,now,-s", "-lm", "-pthread", "-ldl"];
+    : [
+        "-shared",
+        "-Wl,--exclude-libs,ALL,-z,noexecstack,-z,now,-z,nodelete,-s",
+        "-lm",
+        "-pthread",
+        "-ldl",
+      ];
 
 export function buildAddon({ portable = false } = {}) {
   if (!platforms[platform]) {
