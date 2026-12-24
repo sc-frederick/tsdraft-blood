@@ -92,7 +92,9 @@ node legacy-dwg-plans.mjs
 ```
 
 The first one stops at a function that does something new. Add a rule for it
-there and in [object-read-fields.blood](object-read-fields.blood).
+there and in [object-read-fields.blood](object-read-fields.blood). Read the new
+rules in the diff too. The script tries the numbers written in a function, but
+can't see one held in a named constant.
 
 To count here instead, build Wasm and run `pnpm build:lib`, then run
 `node blood/fallbacks.mjs`, followed by `node blood/fallbacks.mjs lower`.

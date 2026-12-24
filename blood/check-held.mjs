@@ -9,16 +9,13 @@ import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import * as ts from "../src/index.ts";
 import { fileOutsideText } from "../src/dimensions.ts";
-import { attachTextFont, readTextFont } from "../src/text-font.ts";
+import { withFace } from "../src/text-font.ts";
 import { drawingBytes, inOneRun, origins } from "./dwg-snapshot.mjs";
 import { holding } from "./held.mjs";
+import { measuredStyle } from "./measured-style.mjs";
 import { nativeEngine } from "./native.mjs";
 import { svgEngine } from "./svg-engine.mjs";
 import { wasmEngine } from "./wasm.mjs";
-
-const font = readFileSync(
-  new URL("../cli/assets/fonts/JetBrainsMono-Regular.ttf", import.meta.url),
-);
 
 function reference() {
   const d = ts.createDrawing({ units: "in" });
@@ -153,9 +150,9 @@ const changes = [
   [
     "a font kept beside a style",
     (d) =>
-      attachTextFont(
+      withFace(
         d.textStyles.find((s) => s.name === "Notes"),
-        readTextFont("JetBrainsMono-Regular.ttf", font),
+        measuredStyle,
       ),
   ],
   ["the DXF version", (d) => (d.dxf = "R12")],

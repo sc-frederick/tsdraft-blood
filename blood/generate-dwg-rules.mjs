@@ -67,6 +67,22 @@ const def = {
 
 const roles = { when, count, def };
 
+/** More values to try, for a condition that turns on one `many` and `few` lack: each number in the
+ * callback's own source and its neighbours, with fractions where every field it reads is a real. */
+function likely(fn, names, layout) {
+  const numbers = String(fn).match(/(?<![\w$.])(0x[\da-f]+|\d[\d_]*(\.\d+)?(e[+-]?\d+)?)/gi) ?? [];
+  const near = numbers.map((text) => Number(text.replaceAll("_", ""))).flatMap((n) => [n, -n]);
+
+  const real = names.every((name) =>
+    ["BD", "RD", "DD"].includes(layout.findLast((field) => field.name === name)?.type),
+  );
+
+  const steps = real ? [-1, -0.25, 0, 0.25, 1] : [-1, 0, 1];
+  const values = near.flatMap((n) => steps.map((step) => n + step));
+
+  return real ? [0.5, -0.5, ...values] : values.filter(Number.isInteger);
+}
+
 /** A value of the kind that `field` of a layout reads, which its rule sees as the number `v`. */
 function valued(field, v, inner) {
   if (Array.isArray(field.type))
@@ -151,11 +167,12 @@ export function infer(fn, role, layout) {
   const names = [...read];
   assert.ok(names.length < 4 && !around.size, `the ${role} reads ${names} and ${[...around]}`);
   const seen = [];
+  const values = [...(names.length === 1 ? many : few), ...likely(fn, names, layout)];
 
-  for (const values of grid(names, names.length === 1 ? many : few, layout)) {
-    const answer = ask(values);
+  for (const record of grid(names, [...new Set(values)], layout)) {
+    const answer = ask(record);
 
-    if (answer !== undefined && !Number.isNaN(answer)) seen.push([values, answer]);
+    if (answer !== undefined && !Number.isNaN(answer)) seen.push([record, answer]);
   }
 
   // A condition that no value here meets, or that all do, would pass for one that never changes.

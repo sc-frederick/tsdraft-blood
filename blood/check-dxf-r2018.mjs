@@ -6,7 +6,7 @@ import site from "../examples/site-plan.ts";
 import { createDrawing } from "../src/drawing.ts";
 import { toDXF } from "../src/dxf.ts";
 import { DrawingError } from "../src/lint.ts";
-import { toDXFR2018 } from "./dxf-r2018.mjs";
+import { createAdapters } from "./engine.mjs";
 
 const square = [
   [0, 0],
@@ -234,29 +234,6 @@ const advanced = [
   },
 ];
 
-/** Require one complete file and one Blood record per source entity. */
-function packed(drawing) {
-  const stop = new Error("packed");
-  let seen;
-  assert.throws(
-    () =>
-      toDXFR2018(drawing, {}, (symbol, input) => {
-        assert.equal(symbol, "tsdraft_dxf_r2018");
-        seen = new DataView(input.buffer, input.byteOffset, input.length);
-
-        throw stop;
-      }),
-    (error) => error === stop,
-  );
-
-  const lists = [drawing, ...(drawing.blocks ?? []), ...(drawing.layouts ?? [])];
-  assert.equal(seen.getUint32(4, true), 0);
-  assert.equal(
-    seen.getUint32(8 + 8 * seen.getUint32(0, true), true),
-    lists.reduce((n, list) => n + list.entities.length, 0),
-  );
-}
-
 function annotations() {
   const d = createDrawing();
   d.dimensionStyle({
@@ -341,10 +318,24 @@ function annotations() {
   return d.build();
 }
 
-export function checkDXFR2018(engine) {
-  function check(drawing, options) {
+export function checkDXFR2018(call) {
+  let written = 0;
+
+  const engine = createAdapters((...args) => {
+    const reply = call(...args);
+
+    // Four bytes say how much room a file needs.
+    if (args[0] === "tsdraft_output" && reply?.length > 4) written++;
+
+    return reply;
+  });
+
+  /** Blood must write the whole file itself, but for one `left` to TypeScript. */
+  function check(drawing, options, left = false) {
+    const before = written;
     const actual = engine.toDXF(drawing, options);
     const expected = toDXF(drawing, options);
+    assert.equal(written - before, left ? 0 : 1);
 
     if (actual === expected) return;
     // A whole file is too long for a readable difference.
@@ -385,16 +376,20 @@ export function checkDXFR2018(engine) {
   };
 
   delete plain.blocks;
-  packed(plain);
-  packed(sample);
   check(plain);
   check(sample);
   check(sample, { version: "R2018" });
 
   // Each kind alone and interleaved with more complex entities.
   for (const entity of common) check({ ...sample, entities: [entity] });
-  check({ ...sample, entities: common.flatMap((e, i) => [e, advanced[i % advanced.length]]) });
-  packed({ ...sample, entities: advanced });
+
+  // Blood leaves a list of points that two splines share, so each has its own.
+  const copy = (entity) => JSON.parse(JSON.stringify(entity));
+
+  check({
+    ...sample,
+    entities: common.flatMap((e, i) => [e, copy(advanced[i % advanced.length])]),
+  });
   check({ ...sample, entities: advanced });
 
   const empty = createDrawing().build();
@@ -416,7 +411,10 @@ export function checkDXFR2018(engine) {
     ...sample,
     layouts: sheets.layouts.map((layout, i) => ({
       ...layout,
-      entities: [...common, ...advanced].map((e) => (e.id ? { ...e, id: e.id + i } : e)),
+      entities: [...common, ...advanced].map((e) => ({
+        ...copy(e),
+        ...(e.id && { id: e.id + i }),
+      })),
     })),
   });
 
@@ -458,7 +456,7 @@ export function checkDXFR2018(engine) {
 
   check({ ...empty, entities: ids });
 
-  // The longest groups must fit the space the adapter asks for.
+  // The longest groups must fit the space Blood sets aside.
   const longest = [-1.234567890123456e98, -9.999999999999998e98];
 
   for (const entity of common) {
@@ -483,7 +481,6 @@ export function checkDXFR2018(engine) {
     pvc: shower.pvc,
     bonded: shower.makeShower(true),
   })) {
-    packed(drawing);
     check(drawing);
     console.log("Matched R2018 DXF for " + name);
   }
@@ -493,13 +490,6 @@ export function checkDXFR2018(engine) {
   engine.toDXF(sheets);
   assert.equal(before, toDXF(sample));
 
-  assert.throws(
-    () =>
-      toDXFR2018(sample, {}, () => {
-        throw new RangeError("refused");
-      }),
-    RangeError,
-  );
   reject(null);
   reject(undefined);
   reject({ ...empty, dxf: "R13" });
@@ -522,7 +512,8 @@ export function checkDXFR2018(engine) {
           valid = false;
         }
 
-        if (valid) check(broken);
+        // JSON can't carry a field that is there and undefined.
+        if (valid) check(broken, {}, value === undefined);
         else reject(broken);
       }
     }
@@ -533,4 +524,9 @@ export function checkDXFR2018(engine) {
   const capped = { ...empty, entities: Array(520).fill(long) };
   assert.throws(() => toDXF(capped), DrawingError);
   reject(capped);
+}
+
+if (import.meta.main) {
+  const { nativeEngine } = await import("./native.mjs");
+  nativeEngine(checkDXFR2018);
 }

@@ -2,14 +2,31 @@ import assert from "node:assert/strict";
 import { createDrawing, toSVG, toPDF } from "../src/index.ts";
 import sitePlan from "../examples/site-plan.ts";
 import permitSet, { xrefs } from "../examples/plan-set/set.ts";
-import { toSVG as render } from "./render.mjs";
-import { modelViews } from "./views.mjs";
+import { createAdapters } from "./engine.mjs";
 
-export function checkRender(engine) {
-  assert.notEqual(engine.toSVG, toSVG);
+export function checkRender(call) {
+  let drawn = 0;
 
+  const engine = createAdapters((...args) => {
+    const reply = call(...args);
+
+    // Four bytes say how much room an answer needs.
+    if (args[0] === "tsdraft_output" && reply?.length > 4) drawn++;
+
+    return reply;
+  });
+
+  /** Blood must draw the whole picture itself. */
   function check(label, drawing, options) {
+    const before = drawn;
     assert.equal(engine.toSVG(drawing, options), toSVG(drawing, options), label);
+    assert.equal(drawn, before + 1, "Blood must draw " + label);
+  }
+
+  function plot(label, sheets) {
+    const before = drawn;
+    assert.deepEqual(engine.toPDF(sheets), toPDF(sheets), label);
+    assert.equal(drawn, before + 1, "Blood must plot " + label);
   }
 
   const d = createDrawing({ units: "in" });
@@ -63,42 +80,6 @@ export function checkRender(engine) {
   for (let i = 0; i < 600; i++) lines.line([i, -i], [i + 1, Math.sin(i)]);
   const many = lines.build();
   check("multiple batches", many);
-  let calls = 0;
-
-  const fallback = render(many, undefined, (symbol, bytes, capacity, optional) => {
-    assert.equal(symbol, "tsdraft_render");
-    assert.ok(bytes.length > 0 && capacity > 0 && optional);
-    calls++;
-
-    return undefined;
-  });
-
-  assert.equal(fallback, toSVG(many));
-  assert.ok(calls > 1 && calls < 10);
-
-  function refused() {
-    throw new RangeError("Blood refused the batch");
-  }
-
-  assert.equal(render(drawing, { layout: "A" }, refused), toSVG(drawing, { layout: "A" }));
-
-  // The renderer may retain geometry only for adjacent sheets in one plot.
-  // Declining an index must restart the sheet using the drawing's own walk.
-  let requests = 0;
-
-  const decline = (name) => {
-    if (name === "tsdraft_views") requests++;
-
-    return undefined;
-  };
-
-  const views = modelViews(decline);
-  const args = { layout: "A" };
-  assert.equal(
-    render(drawing, args, decline, undefined, views(drawing, args)),
-    toSVG(drawing, args),
-  );
-  assert.equal(requests, 1);
 
   const source = createDrawing({ units: "in" });
   source.xref("Base", "base.dwg");
@@ -122,7 +103,7 @@ export function checkRender(engine) {
     { drawing: sheet, layout: "Left", xrefs: near },
   ];
 
-  assert.deepEqual(engine.toPDF(sheets), toPDF(sheets));
+  plot("sheets with files of their own", sheets);
 
   for (const size of [0.25, { percent: 6 }]) {
     const trial = createDrawing({ pointStyle: { figure: "cross", circle: true, size } });
@@ -143,9 +124,9 @@ export function checkRender(engine) {
     }
 
     const model = trial.build();
-    assert.deepEqual(engine.toPDF(model), toPDF(model));
+    plot("turned views", model);
     model.entities[0].from[0] = 0;
-    assert.deepEqual(engine.toPDF(model), toPDF(model));
+    plot("turned views of a changed line", model);
   }
 
   const points = Array.from({ length: 4096 }, (_, i) => [i + 0.0078125, i / 3]);
@@ -159,8 +140,10 @@ export function checkRender(engine) {
     [3, 4],
   ];
 
+  // JSON can't carry an empty slot, so TypeScript draws this one.
   sparse[5] = [6, 7];
-  check("first empty slot", { ...many, entities: [{ ...path, points: sparse }] });
+  const empty = { ...many, entities: [{ ...path, points: sparse }] };
+  assert.equal(engine.toSVG(empty), toSVG(empty));
 
   for (const [label, set, refs] of [
     ["site plan", sitePlan, undefined],
@@ -172,4 +155,9 @@ export function checkRender(engine) {
       check(label + " layout " + name, set, { layout: name, xrefs: refs });
     }
   }
+}
+
+if (import.meta.main) {
+  const { nativeEngine } = await import("./native.mjs");
+  nativeEngine(checkRender);
 }

@@ -32,7 +32,6 @@ const helpers = new Set([
   "edit/model.ts:statementCall",
   "engine.ts:using",
   "papers.ts:paperInfo",
-  "paragraphs.ts:withLayoutBackend",
   "raster.ts:base64",
   "raster.ts:base64Length",
   "read/dwg/document.ts:isEntityType",

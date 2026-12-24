@@ -1,9 +1,27 @@
 // Generate from the same widths, substitutions and face selection as PDF output.
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
-import { pdfFontData } from "../src/pdf.ts";
+import { registerHooks } from "node:module";
 
-const { faces, fonts, high, substitutes } = pdfFontData();
+// src/pdf.ts keeps its tables to itself, and stays as upstream has it. Let them out here.
+registerHooks({
+  load(url, context, nextLoad) {
+    const loaded = nextLoad(url, context);
+
+    return url.endsWith("/src/pdf.ts")
+      ? {
+          ...loaded,
+          source: `${loaded.source}\nexport { FACES, FACE_OF_FONT, PLOTTED_AS, WIN_ANSI_HIGH, faceWidths };`,
+        }
+      : loaded;
+  },
+});
+
+const pdf = await import("../src/pdf.ts");
+const faces = Object.values(pdf.FACES).map((face) => ({ ...face, widths: pdf.faceWidths(face) }));
+const fonts = [...pdf.FACE_OF_FONT].map(([name, face]) => [name, face.name]);
+const high = [...pdf.WIN_ANSI_HIGH];
+const substitutes = [...pdf.PLOTTED_AS];
 
 assert.equal(faces.length, 6);
 
