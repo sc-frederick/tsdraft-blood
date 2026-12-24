@@ -172,9 +172,13 @@ function difference(expected, actual) {
     if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return `${path}: prototype`;
     const keys = Object.keys(a);
 
-    // Messages list counts in the order of their keys.
-    if (keys.join("\0") !== Object.keys(b).join("\0"))
+    if (keys.length !== Object.keys(b).length || !keys.every((key) => Object.hasOwn(b, key)))
       return `${path}: want keys ${keys}, got ${Object.keys(b)}`;
+
+    // A dictionary's keys come from the file, such as the kinds a space counts. Messages list
+    // them in their order.
+    if (!Object.getPrototypeOf(a) && keys.join("\0") !== Object.keys(b).join("\0"))
+      return `${path}: want keys in the order ${keys}, got ${Object.keys(b)}`;
 
     for (const key of keys) {
       const found = visit(a[key], b[key], `${path}.${Array.isArray(a) ? "#" : key}`);
