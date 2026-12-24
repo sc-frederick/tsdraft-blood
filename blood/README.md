@@ -67,13 +67,13 @@ and sheet. Use `catalog` for more [entity examples](examples/author/catalog.bloo
 cd blood
 blood build tsdraft.author.main --dev -o dist/author
 dist/author > dist/plate.json
-dist/tsdraft-blood shape dist/plate.json
-dist/tsdraft-blood check dist/plate.json
-dist/tsdraft-blood lint dist/plate.json
-dist/tsdraft-blood write dist/plate.json > dist/plate.dxf
-dist/tsdraft-blood svg dist/plate.json > dist/plate.svg
-dist/tsdraft-blood plot --compress dist/plate.json > dist/plate.pdf
-dist/author catalog | dist/tsdraft-blood shape -
+dist/tsdraft shape dist/plate.json
+dist/tsdraft check dist/plate.json
+dist/tsdraft lint dist/plate.json
+dist/tsdraft write dist/plate.json > dist/plate.dxf
+dist/tsdraft svg dist/plate.json > dist/plate.svg
+dist/tsdraft plot --compress dist/plate.json > dist/plate.pdf
+dist/author catalog | dist/tsdraft shape -
 ```
 
 `shape` checks the fields and types of R12 and R2018 drawing JSON. It skips
@@ -111,7 +111,7 @@ root. Its model and external border are both authored in Blood. These commands
 use only local files after the build.
 
 ```sh
-cli=blood/dist/tsdraft-blood
+cli=blood/dist/tsdraft
 author=blood/dist/author
 "$author" permit > blood/dist/permit.json
 "$author" permit-xrefs > blood/dist/refs.json
@@ -428,7 +428,7 @@ drawing computation. Stop with Ctrl+C.
 
 ### Use a saved drawing from MCP
 
-Run `blood/dist/tsdraft-blood mcp` over stdio with the drawing project as its
+Run `blood/dist/tsdraft mcp` over stdio with the drawing project as its
 working directory. Keep `dist/skills/draw` next to the executable for the draw
 skill and its reference documents. The following are example arguments to the
 `render` and `shows` tools, respectively.
@@ -465,7 +465,7 @@ files and environment. Registration trusts the current code at each path,
 including changes and imports, for the life of the server.
 
 ```sh
-blood/dist/tsdraft-blood mcp --module plan.ts --edit-module revision.mjs --check
+blood/dist/tsdraft mcp --module plan.ts --edit-module revision.mjs --check
 ```
 
 Each `render` request must give both `file` and the registered `input` kind.
@@ -485,7 +485,7 @@ These calls need the same module host and optional render tools as the CLI.
 
 ### Register a trusted reader with MCP
 
-Start the server with `tsdraft-blood mcp --reader ./my-reader` to read DWG
+Start the server with `tsdraft mcp --reader ./my-reader` to read DWG
 files and DWG references with that package. The server resolves the package
 once, relative to its working directory. Both `shows` and `render` use it
 automatically. A client can include `"reader": "./my-reader"` to require
@@ -495,7 +495,7 @@ editor and a new output path.
 
 ### Run trusted client programs with MCP
 
-**Only start `tsdraft-blood mcp --execute` for fully trusted clients.**
+**Only start `tsdraft mcp --execute` for fully trusted clients.**
 This flag lets any connected client run arbitrary JavaScript with your OS
 permissions, including access to files outside the project, the network and
 environment variables. The project path checks on the drawing helpers cannot
@@ -520,7 +520,7 @@ PNGs. The combined messages must fit the 64 MiB transport limit.
 
 ### Manage feedback
 
-Feedback is off by default. Run `tsdraft-blood feedback mode` to check
+Feedback is off by default. Run `tsdraft feedback mode` to check
 the setting shared with the npm command. You can use `feedback mode on`
 or `feedback mode off` to change it and `feedback list --json` to see
 reports saved locally. `TSDRAFT_FEEDBACK=on` or `off` overrides the
@@ -540,7 +540,7 @@ drawing in the same JSON format that `createDrawing({ dxf: "R12" }).build()`
 produces.
 
 ```sh
-cli=./blood/dist/tsdraft-blood
+cli=./blood/dist/tsdraft
 "$cli" example > plate.dxf
 "$cli" preview plate.dxf > plate.svg
 cat > line.json <<'JSON'
@@ -575,7 +575,7 @@ sheet directly to a single PDF writer. It checks the drawing before rendering
 and writes nothing to stdout if even the last page fails.
 
 ```sh
-cli=blood/dist/tsdraft-blood
+cli=blood/dist/tsdraft
 "$cli" svg --layout A1 --xrefs refs.json drawing.json > first.svg
 "$cli" plot --xrefs refs.json --title "Permit set" --compress drawing.json > set.pdf
 "$cli" plot --layout A2 --layout A1 drawing.json > selected.pdf
@@ -602,8 +602,8 @@ name, paper size and orientation recorded in each SVG. It builds the
 page tree, bookmarks, layer groups and standard font dictionaries in Blood.
 
 ```sh
-blood/dist/tsdraft-blood pdf first.svg second.svg > set.pdf
-blood/dist/tsdraft-blood pdf --compress --title "Permit set" first.svg second.svg > small.pdf
+blood/dist/tsdraft pdf first.svg second.svg > set.pdf
+blood/dist/tsdraft pdf --compress --title "Permit set" first.svg second.svg > small.pdf
 ```
 
 For a single picture on stdin use `pdf -`. The command accepts up to 4,096
@@ -630,7 +630,7 @@ and browser entry point and traces calls to the selected engine. Use
 
 - `tsdraft-0.9.1-blood.tgz` uses Wasm in Node.
 - `tsdraft-0.9.1-blood.native.tgz` includes Wasm, a Node-API addon and
-  the standalone `tsdraft-blood` command for the builder's Linux architecture.
+  the standalone `tsdraft` command for the builder's Linux architecture.
   The [build](build-addon.mjs) supports
   x64 and arm64 and needs a C compiler and Node headers. Set `NODE_INCLUDE_DIR`
   to the directory containing `node_api.h` if the build cannot find it.
@@ -648,13 +648,13 @@ the compiled engine explicitly. Both archives include the required
 binaries.
 
 The native archive installs two commands. Use `tsdraft` to execute TypeScript
-projects and `tsdraft-blood` on a compatible Linux host to work with saved
+projects and `tsdraft` on a compatible Linux host to work with saved
 drawings or CAD files without Node. For example, run these after installation.
 
 ```sh
-./node_modules/.bin/tsdraft-blood docs d.line
-./node_modules/.bin/tsdraft-blood render plan.json --pdf --compress
-./node_modules/.bin/tsdraft-blood dev plan.dwg --port 0
+./node_modules/.bin/tsdraft docs d.line
+./node_modules/.bin/tsdraft render plan.json --pdf --compress
+./node_modules/.bin/tsdraft dev plan.dwg --port 0
 ```
 
 The executable finds its preview page, font, docs and MCP skill relative to
