@@ -18,6 +18,9 @@ tsdraft dev examples/site-plan/site-plan.blood
 | [Recessed shower](#recessed-shower) | `shower/shower.blood` | Three sheets of details |
 | [Copperleaf](#copperleaf-bungalow) | `copperleaf/copperleaf.blood` | 29 sheets of one house, with its site |
 
+[`checks/copperleaf.blood`](checks/copperleaf.blood) shows how to check a finished set. It draws Copperleaf,
+reads the DXF back and measures it.
+
 ## Outdoor kitchen
 
 <picture>

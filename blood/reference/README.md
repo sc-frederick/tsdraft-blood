@@ -113,3 +113,15 @@ wrong chunk. Use `input` for data a test reads. The folder must stay under 50 MB
 To see a full output kept as hashes, run the capture line on the `blood` branch, where the
 TypeScript stays. `examples/copperleaf` and `examples/copperleaf-titled` have no capture file here: their
 TypeScript is deleted, and a full run leaves them alone.
+
+`examples/copperleaf-changed` is that set with the kitchen island and the primary bed moved, drawn by the
+TypeScript at commit `c4cd68fa`. In `examples/copperleaf` there, set `island` under `assumptions` in both
+`services/basis.json` and `services/results.json` to `x` 20.75, `y` 24.5, `w` 8.75 and `h` 3.625, and the
+`y` of the primary bed in `ref/Copperleaf/bedrooms.mts` from 28.875 to 28.625. The test compares with the
+`.sum`. The whole drawing JSON is kept as its difference from the unchanged one:
+
+```
+cd blood/reference/data/examples
+zstd -d copperleaf/drawing.json.zst -o /tmp/drawing.json
+zstd -d --long=27 --patch-from=/tmp/drawing.json copperleaf-changed/drawing.json.patch -o /tmp/changed.json
+```
