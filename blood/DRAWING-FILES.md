@@ -1,21 +1,28 @@
 # Drawing files
 
 A drawing is a `.blood` file with one public function. The command compiles it,
-runs it and draws the result.
+runs it and draws the result. Its helpers can be in other files:
+
+```blood
+// lib/border.blood
+pub fn border(mut d: DrawingBuilder) {
+    d.on("BORDER") { d => d.rect((-1.0, -1.0), 10.0, 6.0) }
+}
+```
 
 ```blood
 // A plate with four holes.
 // include lib/border.blood
 
 pub fn drawing() -> DrawingBuilder fails { DrawingError } {
-    let d = DrawingBuilder.new()?
-    d.layer("STEEL", LayerOptions { color: .Some(3) })?
-    d.use_layer("STEEL")?
-    d.rect(xy(0.0, 0.0), 8.0, 4.0)?
-    border(mut d)?
+    let d = create_drawing()
+    d.on("STEEL", color: 3) { d => d.rect((0.0, 0.0), 8.0, 4.0) }
+    border(mut d)
     d
 }
 ```
+
+[BUILDER-STYLE.md](BUILDER-STYLE.md) says how the drawing calls are written.
 
 ```sh
 tsdraft render plate.blood          # pictures and a JSON report in out/
@@ -23,16 +30,18 @@ tsdraft render plate.blood --pdf --dxf plate.dxf --dwg plate.dwg
 tsdraft dev plate.blood             # live preview in a browser
 ```
 
-**A drawing file is a program and runs with your rights.** Naming one on the
-command line runs it. Only render files you trust. A name inside a drawing, a
-CAD file or an MCP request never runs anything.
+**A drawing file is a program, and naming one runs it.** The compiler refuses one that
+asks for files, the network, other processes, the environment or C code, so it can only draw,
+edit and print. That is a check on the source and not a sandbox around the process: a
+fault in the compiler or its libraries would run with your rights. A name inside a
+drawing, a CAD file or an MCP request never runs anything.
 
 ## Rules
 
 - Write no `package.blood` and no `namespace`. Every file is in the namespace
-  `tsdraft`, so `xy()`, `DrawingBuilder` and functions from your other files need no
+  `tsdraft`, so `create_drawing()`, `DrawingBuilder` and functions from your other files need no
   prefix. tsdraft's public names are taken. Its private ones don't clash with yours.
-  With a `namespace` line of your own, write `tsdraft.xy()`.
+  With a `namespace` line of your own, write `tsdraft.create_drawing()`.
 - The command checks and draws the builder you return. Don't call `build()`.
 - Compiling skips a file nobody names. List the others in comments at the start of a line.
   Paths start from the file with the comment, and included files can include more.
@@ -47,13 +56,13 @@ CAD file or an MCP request never runs anything.
   their own, tests, hidden files and `out/` are left out.
 - Text the drawing prints with `dbg(...)` goes in the report's `log`.
 
-A file can also export these. Leave out the ones you don't need.
+A file can also export these, each beside `drawing()`:
 
-```blood
-pub fn xrefs() -> ModelReferences fails { DrawingError }   // refs.draw("GRID", grid()?)?
-pub fn standard() -> ModelStandard fails { DrawingError }
-pub fn intent() -> Intent
-```
+| Function | Gives |
+| --- | --- |
+| `pub fn xrefs() -> ModelReferences fails { DrawingError }` | The drawings behind its xrefs, each added with `refs.draw("GRID", grid())?` |
+| `pub fn standard() -> ModelStandard fails { DrawingError }` | The standard to check it against |
+| `pub fn intent() -> Intent` | What the plan has to hold to |
 
 ## Edit files
 

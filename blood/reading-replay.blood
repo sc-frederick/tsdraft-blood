@@ -1,0 +1,280 @@
+// Replay what the TypeScript 0.9.1 tests of reading and editing asked, and
+// compare every answer. Each case is a file of lines under
+// reference/data/reading: its name, then values by hash and calls in order.
+// reference/capture/reading.mjs writes them.
+namespace tsdraft
+
+priv struct RrCase {
+    name: str
+    text: str
+    /// Where each saved value starts and ends in the text.
+    values: Map<str,(u64,u64)> = Map.new()
+    calls: Vec<(u64,u64)> = []
+}
+
+priv fn rr_open(path: str) -> RrCase needs { std.sys.Fs } fails { DrawingError } {
+    let text = reference.text("reading/$path.jsonl") catch { reference.Failure.Missing { why } => fail drawing_error(why) }
+    let c = RrCase { name:"", text:move text }
+    let at = 0u64
+    while at < c.text.len() {
+        let end = c.text.find_from("\n",at) ?? c.text.len()
+        let line: view str = c.text[at..end]
+        if line.starts_with("{\"id\":\"") { c.values.insert(line[7..31].clone(),(at,end)) }
+        else if line.starts_with("{\"name\":") {
+            let head = std.json.Doc.parse(line) ?? fail drawing_error("Damaged case")
+            c.name = cad_str(head.root(),"name")
+        } else if end > at { c.calls.push((at,end)) }
+        at = end+1
+    }
+    c
+}
+
+priv fn rr_doc(text: str) -> std.json.Doc from { text } fails { DrawingError } {
+    std.json.Doc.parse(text) ?? fail drawing_error("Damaged recorded value")
+}
+
+priv fn rr_kept(c: RrCase, n: std.json.DocNode, key: str) -> Option<(u64,u64)> {
+    if !n.is_object() { return .None }
+    let id = n.get(key) ?? return .None
+    c.values.get_cloned(id.as_str() ?? "")
+}
+
+/// JSON of an argument or a result, with a value kept apart put back.
+priv fn rr_json(c: RrCase, n: std.json.DocNode) -> str fails { DrawingError } {
+    if rr_kept(c,n,"\x24json") is .Some(at) {
+        let line: view str = c.text[at.0..at.1]
+        // {"id":"24 digits","json":...}
+        return line[40..line.len()-1].clone()
+    }
+    if rr_kept(c,n,"\x24text") is .Some(_) { return std.json.encode(std.text.from_utf8(rr_bytes(c,n)?) ?? "") }
+    let raw = standard_raw(n)
+    if raw.contains("\"\x24") { rr_plain(c,n)? } else { raw }
+}
+
+// What an argument holds in place of a set, bytes or a kept value: the list, base64 or JSON.
+priv fn rr_plain(c: RrCase, n: std.json.DocNode) -> str fails { DrawingError } {
+    for key in ["\x24set","\x24base64"] {
+        if n.is_object() { if n.get(key) is .Some(v) { return rr_plain(c,v)? } }
+    }
+    for key in ["\x24json","\x24text"] { if rr_kept(c,n,key) is .Some(_) { return rr_json(c,n)? } }
+    let parts: Vec<str> = []
+    if n.is_array() {
+        let it = n.elems()
+        while it.next(n) is .Some(e) { parts.push(rr_plain(c,e)?) }
+        return dx_array(parts)
+    }
+    if !n.is_object() { return standard_raw(n) }
+    let o = DxJson {}
+    let it = n.fields()
+    while it.next(n) is .Some(f) { if rr_given(f.value) { o.put(f.key_str(),rr_plain(c,f.value)?) } }
+    o.json()
+}
+
+priv fn rr_bytes(c: RrCase, n: std.json.DocNode) -> Vec<u8> fails { DrawingError } {
+    if n.as_str() is .Some(text) { return std.bytes.of_str(text) }
+    if n.get("\x24chunks").is_some() { return rr_bytes(c,cad_field(n,"\x24of"))? }
+    for key in ["\x24utf8","\x24text","\x24bytes"] {
+        let at = rr_kept(c,n,key) ?? continue
+        let doc = rr_doc(c.text[at.0..at.1])?
+        if key != "\x24bytes" { return std.bytes.of_str(cad_str(doc.root(),"text")) }
+        return std.enc.base64_decode_vec(std.bytes.of_str(cad_str(doc.root(),"bytes")),.Standard) ?? fail drawing_error("Damaged recorded bytes")
+    }
+    fail drawing_error("Expected recorded bytes")
+}
+
+// Null, a number, a promise or a list that holds a string is no bytes. A Blood caller cannot pass it.
+priv fn rr_is_bytes(n: std.json.DocNode) -> bool {
+    if n.is_str() { return true }
+    if !n.is_object() { return false }
+    for key in ["\x24utf8","\x24text","\x24bytes","\x24chunks"] { if n.get(key).is_some() { return true } }
+    false
+}
+
+priv fn rr_given(n: std.json.DocNode) -> bool { !n.is_object() || n.get("\x24undefined").is_none() }
+
+/// The object fields of an argument, or no fields when it was left out.
+priv fn rr_options(c: RrCase, args: std.json.DocNode, i: u64) -> str fails { DrawingError } {
+    let n = args.at(i) ?? return "{}"
+    if !rr_given(n) { return "{}" }
+    rr_json(c,n)?
+}
+
+priv fn rr_arg(args: std.json.DocNode, i: u64) -> std.json.DocNode from { args } fails { DrawingError } {
+    args.at(i) ?? fail drawing_error("Missing argument $i")
+}
+
+/// What a call gave: bytes, or JSON.
+priv enum RrValue { Json(str), Bytes(Vec<u8>), Untyped, Unknown }
+
+priv fn rr_read(c: RrCase, args: std.json.DocNode, dwg: bool) -> str fails { DrawingError } {
+    let input = rr_arg(args,0)?
+    let options = rr_options(c,args,1)?
+    let settings = read_settings(options)?
+    // Text arrives decoded, whatever code page the file states.
+    let decoded = input.is_str() || input.get("\x24text").is_some()
+    let bytes = rr_bytes(c,input)?
+    if decoded && !dwg { return dx_import_part(bytes,read_options(settings.root(),false)?,true)? }
+    read_file_with(bytes,settings,dwg)?
+}
+
+/// `editor.read(bytes, only, blocks, fieldText)`
+priv fn rr_editor_read(c: RrCase, args: std.json.DocNode, dwg: bool) -> str fails { DrawingError } {
+    let o = DxJson {}
+    o.flag("geometry",true)
+    for (key,i) in [("only",1u64),("blocks",2),("fieldText",3)] {
+        let n = args.at(i) ?? continue
+        if rr_given(n) { o.put(key,rr_json(c,n)?) }
+    }
+    let json = o.json()
+    let settings = read_settings(json)?
+    read_file_with(rr_bytes(c,rr_arg(args,0)?)?,settings,dwg)?
+}
+
+priv fn rr_edit(c: RrCase, args: std.json.DocNode, dwg: bool) -> Vec<u8> fails { DrawingError } {
+    let source = rr_bytes(c,rr_arg(args,0)?)?
+    let plan = rr_json(c,rr_arg(args,1)?)?
+    let read = rr_json(c,rr_arg(args,2)?)?
+    let edit = edit_document(plan)?
+    let held = read_document(read)?
+    edit_file(source,edit,held,dwg)?
+}
+
+priv fn rr_question(c: RrCase, args: std.json.DocNode, kind: str, names: [str]) -> str fails { DrawingError } {
+    let json = rr_json(c,rr_arg(args,0)?)?
+    let read = read_document(json)?
+    let o = DxJson {}
+    o.text("kind",kind)
+    let i = 1u64
+    for name in names { o.put(name,rr_json(c,rr_arg(args,i)?)?); i += 1 }
+    let more = rr_options(c,args,i)?
+    let extra = rr_doc(more)?
+    let it = extra.root().fields()
+    while it.next(extra.root()) is .Some(f) { o.put(f.key_str(),standard_raw(f.value)) }
+    let request = o.json()
+    read_question(read,read_document(request)?)?
+}
+
+priv fn rr_call(c: RrCase, name: str, args: std.json.DocNode) -> RrValue fails { DrawingError } {
+    match name {
+        "readDXF" | "readDXFNow" | "readDWG" => {
+            if args.at(0) is .Some(n) { if !rr_is_bytes(n) { return .Untyped } }
+            .Json(rr_read(c,args,name == "readDWG")?)
+        }
+        "dxfEditor.read" => .Json(rr_editor_read(c,args,false)?),
+        "dwgEditor.read" => .Json(rr_editor_read(c,args,true)?),
+        "checkDrawingRead" => {
+            let json = rr_json(c,rr_arg(args,0)?)?
+            .Json(std.json.encode(check_drawing_read(read_document(json)?)))
+        }
+        "checkEdit" => {
+            let json = rr_json(c,rr_arg(args,0)?)?
+            .Json(std.json.encode(check_edit(rr_doc(json)?)))
+        }
+        "lintEdit" => {
+            let plan = rr_json(c,rr_arg(args,0)?)?
+            let json = rr_json(c,rr_arg(args,1)?)?
+            let options = rr_options(c,args,2)?
+            .Json(le_lint_options(rr_doc(plan)?,read_document(json)?,le_options(std.bytes.of_str(options))?)?)
+        }
+        "editDXF" | "dxfEditor.edit" => .Bytes(rr_edit(c,args,false)?),
+        "editDWG" | "dwgEditor.edit" => .Bytes(rr_edit(c,args,true)?),
+        "checkEditedCopy" => {
+            let dwg = cad_str(rr_arg(args,0)?,"\x24editor") == "dwg"
+            let json = rr_json(c,rr_arg(args,2)?)?
+            let plan = rr_json(c,rr_arg(args,3)?)?
+            let source = rr_bytes(c,rr_arg(args,1)?)?
+            let copy = rr_bytes(c,rr_arg(args,4)?)?
+            if dwg { return .Unknown }
+            .Json(check_edited_dxf(source,read_document(json)?,edit_document(plan)?,copy)?)
+        }
+        "dxfStructure" | "dxfEditor.structure" => .Json(dxf_structure(rr_bytes(c,rr_arg(args,0)?)?)?),
+        "sheetShows" => .Json(rr_question(c,args,"sheet",["layout"])?),
+        "spaceShows" => .Json(rr_question(c,args,"space",[])?),
+        "nearPoint" => .Json(rr_question(c,args,"near",["at"])?),
+        "xrefAreas" => .Json(rr_question(c,args,"areas",["layout","xref"])?),
+        "satEdges" => .Json(sat_edges(std.text.from_utf8(rr_bytes(c,rr_arg(args,0)?)?) ?? "")?),
+        "sabEdges" => .Json(sab_edges(rr_bytes(c,rr_arg(args,0)?)?)?),
+        "decipherSat" => .Json(std.json.encode(decipher_sat(std.text.from_utf8(rr_bytes(c,rr_arg(args,0)?)?) ?? ""))),
+        "inspectReadText" => {
+            let json = rr_json(c,rr_arg(args,0)?)?
+            let options = rr_options(c,args,1)?
+            .Json(inspect_read_text(read_document(json)?,rr_doc(options)?)?)
+        }
+        "toDXF" => {
+            let json = rr_json(c,rr_arg(args,0)?)?
+            let options = rr_options(c,args,1)?
+            let version = cad_str(rr_doc(options)?.root(),"version")
+            .Json(std.json.encode(drawing_dxf_text(json,version)?))
+        }
+        "toDWG" => .Bytes(DrawingModel.from_json(rr_json(c,rr_arg(args,0)?)?)?.to_dwg()?),
+        "lintDWG" => {
+            let json = rr_json(c,rr_arg(args,0)?)?
+            .Json(lint_json(lint_dwg(decode_model(json) ?? fail drawing_error("Invalid drawing JSON"))?))
+        }
+        _ => .Unknown
+    }
+}
+
+/// The ways a case's answers differ from the recorded ones, and the calls compared.
+/// `odd` takes each file that differs, with the number of its call.
+pub fn rr_replay(path: str, mut wrong: Vec<str>, mut unknown: Vec<str>, mut odd: Vec<(u64,Vec<u8>)>) -> u64 needs { std.sys.Fs } fails { DrawingError } {
+    let c = rr_open(path)?
+    let done = 0u64
+    let index = 0u64
+    for at in c.calls {
+        index += 1
+        let line = rr_doc(c.text[at.0..at.1])?
+        let n = line.root()
+        let name = cad_str(n,"fn")
+        let place = "$path call $index $name"
+        let got = try rr_call(c,name,cad_field(n,"args"))
+        let refusal = n.get("error")
+        match got {
+            .Ok(.Unknown) => { unknown.push(name.clone()); continue }
+            .Ok(.Untyped) => { unknown.push("$name of a value no Blood program can pass"); continue }
+            .Err(e) => {
+                done += 1
+                if refusal is .Some(want) {
+                    let message = cad_str(want,"message")
+                    if message != e.message { wrong.push("$place refused otherwise\n  want: $message\n  got:  ${e.message}") }
+                } else { wrong.push("$place was refused: ${e.message}") }
+            }
+            .Ok(.Json(json)) => {
+                done += 1
+                if refusal is .Some(want) { wrong.push("$place gave a value, wanted: ${cad_str(want,"message")}"); continue }
+                let want = n.get("value") ?? fail drawing_error("Damaged recorded call")
+                let text = if rr_given(want) { rr_json(c,want)? } else { "null" }
+                if reference.json_difference(text,json) is .Some(why) { wrong.push("$place $why") }
+            }
+            .Ok(.Bytes(bytes)) => {
+                done += 1
+                if refusal is .Some(want) { wrong.push("$place gave a file, wanted: ${cad_str(want,"message")}"); continue }
+                let want = rr_bytes(c,n.get("value") ?? fail drawing_error("Damaged recorded call"))?
+                if reference.difference(want,bytes) is .Some(why) { wrong.push("$place $why"); odd.push((index,move bytes)) }
+            }
+        }
+    }
+    done
+}
+
+/// Write a drawing's JSON as DXF, in the version asked for or its own.
+priv fn drawing_dxf_text(json: str, version: str) -> str fails { DrawingError } {
+    drawing_dxf(decode_model(json) ?? fail drawing_error("Invalid drawing JSON"),version)?
+}
+
+/// Apply a plan to a source, with the read the caller holds of it.
+priv fn edit_file(source: [u8], edit: std.json.Doc, read: std.json.Doc, dwg: bool) -> Vec<u8> fails { DrawingError } {
+    let root = read.root()
+    if cad_str(root,"sha256") != cad_str(edit.root(),"sha256") { fail drawing_error("other") }
+    edit_validate(edit)?
+    edit_checked_file(source,edit,dwg)?.into_vec()
+}
+
+/// What a reader makes of a file, or its refusal as {"error":...}.
+pub fn rr_answer(file: [u8], options: str, dwg: bool) -> str {
+    let read = try {
+        let settings = read_settings(options)?
+        read_file_with(file,settings,dwg)?
+    } catch { DrawingError { message } => "{\"error\":${std.json.encode(message)}}" }
+    read
+}

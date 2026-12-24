@@ -1,0 +1,142 @@
+// Try a packed archive the way a new user would: unpack it in an empty folder
+// and draw, plot, read, edit and look things up with nothing else of tsdraft's.
+// From blood/, with blood and clang on PATH:
+//   blood run tsdraft.pack.check.main -- dist/tsdraft-0.9.1-linux-x64.tar.gz
+namespace tsdraft.pack.check
+
+priv const DRAWING: str = """
+    // A plate with a hole, on one sheet.
+    // include lib/hole.blood
+
+    pub fn drawing() -> DrawingBuilder fails { DrawingError } {
+        let d = create_drawing()
+        d.on("STEEL", color: 3) { d => d.rect((0.0, 0.0), 8.0, 4.0) }
+        hole(mut d, (2.0, 2.0))
+        d.layout("M-01", paper: "ANSI A") { d, sheet =>
+            d.text((0.5, 0.5), "MOUNTING PLATE", height: 0.2)
+            d.viewport((0.5, 1.25), 10.0, 6.75, center: (4.0, 2.0), ratio: 1.0)
+        }
+        d
+    }
+    """
+
+priv const HOLE: str = """
+    pub fn hole(mut d: DrawingBuilder, at: (f64, f64)) {
+        d.on("STEEL") { d => d.circle(at, 0.5) }
+    }
+    """
+
+priv const WRONG: str = """
+    pub fn drawing() -> DrawingBuilder fails { DrawingError } {
+        let d = create_drawing()
+        d.layer("STEEL", color: 3)
+        d.circle((0.0, 0.0), "wide")
+        d
+    }
+    """
+
+priv struct Place {
+    root: str
+    program: str
+    work: str
+    path: str
+    failed: u64 = 0
+    ms: u64 = 0
+}
+
+priv fn Place.run(mut p: Place, args: [str], input: str = "") -> (str,u64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    // The input file is empty unless a step has some.
+    std.sys.write_text(std.path.join(p.root,"input"),input)?
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c","in=\"$$1\"; shift; exec \"$$@\" <\"$$in\"","sh",std.path.join(p.root,"input"),p.program.clone()]
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.cwd = p.work.clone()
+    cmd.env = .Some(["PATH=${p.path}","HOME=${p.root}/home","TSDRAFT_SYSTEM_FONTS=0","TSDRAFT_FEEDBACK=off"])
+    cmd.timeout_ns = 300000000000
+    let start = std.sys.Clock.now()
+    let out = std.sys.run_bytes(cmd,67108864)?
+    p.ms = (std.sys.Clock.now()-start)/1000000
+    let code = if out.status is .Code { code } { code.to_u64() } else { 255 }
+    let text = "${std.text.from_utf8_lossy(out.stdout)}${std.text.from_utf8_lossy(out.stderr)}"
+    (move text,code)
+}
+
+priv fn Place.say(mut p: Place, name: str, good: bool, detail: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if good {
+        let took = if p.ms > 0 { " (${p.ms} ms)" } else { "" }
+        std.sys.Stdio.write_out("ok      $name$took\n")?
+        p.ms = 0
+        return
+    }
+    p.failed += 1
+    let shown = if detail.len() > 600 { detail[0..detail.floor_char_boundary(600)].clone() } else { detail.clone() }
+    std.sys.Stdio.write_out("FAILED  $name\n$shown\n")?
+}
+
+priv fn Place.starts(p: Place, name: str, mark: [u8]) -> bool needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(std.path.join(p.work,name)) ?? return false
+    data.len() > 200 && std.bytes.eq(data[0..mark.len()],mark)
+}
+
+priv fn steps(mut p: Place) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let (version,_) = p.run(["--version"])?
+    p.say("prints its version",version.trim() == tsdraft.TSDRAFT_VERSION,version)?
+
+    std.sys.write_text(std.path.join(p.work,"plate.blood"),DRAWING)?
+    std.sys.write_text(std.path.join(p.work,"lib/hole.blood"),HOLE)?
+    let (report,code) = p.run(["render","plate.blood","--pngs","2","--pdf","--dxf","plate.dxf","--dwg","plate.dwg"])?
+    p.say("draws a Blood file",code == 0 && report.contains("\"ok\":true"),report)?
+    for (name,mark) in [("out/plate.svg","<svg "),("out/plate.layout-M-01.svg","<svg "),("out/plate.pdf","%PDF-"),("plate.dwg","AC1032")] {
+        p.say("writes $name",p.starts(name,mark),"")?
+    }
+    p.say("writes out/plate.png",p.starts("out/plate.png",[137u8,80,78,71,13,10,26,10]),"")?
+    let dxf = std.sys.Fs.read(std.path.join(p.work,"plate.dxf")) ?? []
+    p.say("writes plate.dxf",dxf.len() > 1000 && std.text.from_utf8_lossy(dxf).contains("AC1032"),"")?
+
+    std.sys.write_text(std.path.join(p.work,"wrong.blood"),WRONG)?
+    let (wrong,bad) = p.run(["render","wrong.blood"])?
+    p.say("names the line of a mistake",bad != 0 && wrong.contains("wrong.blood\",\"line\":4"),wrong)?
+
+    for name in ["plate.dxf","plate.dwg"] {
+        let (shown,_) = p.run(["shows",name.clone()])?
+        p.say("reads $name",shown.contains("STEEL") && shown.contains("circle"),shown)?
+    }
+
+    let source = std.sys.Fs.read(std.path.join(p.work,"plate.dwg")) ?? []
+    let sum = std.enc.hex_str_in(std.crypto.sha256(source),.Lower)
+    std.sys.write_text(std.path.join(p.work,"revise.blood"),
+        "pub fn source() -> EditSource {\n    EditSource { file: \"plate.dwg\", sha256: \"$sum\", name: \"rev-1\" }\n}\n\npub fn edit(mut e: EditBuilder, read: ReadDrawing) fails { DrawingError } {\n    let d = e.addition_drawing()?\n    d.text((1.0, 1.0), \"REV 1\", height: 0.25)\n    e.additions(d)?\n}\n")?
+    let (edited,_) = p.run(["render","revise.blood"])?
+    p.say("draws an edit of the DWG",edited.contains("\"ok\":true"),edited)?
+
+    let (guide,_) = p.run(["docs","guide"])?
+    p.say("prints the guide",guide.len() > 1000,guide)?
+    let asked = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"check\",\"version\":\"1\"}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n"
+    let (mcp,_) = p.run(["mcp"],asked)?
+    p.say("lists its MCP tools",mcp.contains("\"name\":\"render\""),mcp)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 { std.sys.Stdio.eprintln("Expected an archive from tsdraft.pack.main"); return 2 }
+        try {
+            let dir = std.r#test.TempDir.with_prefix("tsdraft-install")?
+            let given = std.r#test.TempDir.path(dir).clone()
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let root = std.sys.Fs.resolve(given)?
+            for name in ["app","project/lib","home"] { std.sys.Fs.make_dir_all(std.path.join(root,name))? }
+            let unpack = std.sys.command("/usr/bin/env")
+            unpack.args = ["tar","-xzf",std.sys.Fs.resolve(args[0])?,"-C",std.path.join(root,"app")]
+            let done = std.sys.run_bytes(unpack,65536)?
+            let found = std.sys.Fs.list(std.path.join(root,"app"))?
+            if found.len() != 1 { std.sys.Stdio.eprintln("Cannot unpack: ${std.text.from_utf8_lossy(done.stderr)}"); return 1 }
+            let place = Place {
+                program: "$root/app/${found[0].name}/bin/tsdraft", work: std.path.join(root,"project"),
+                path: std.sys.Env.var("PATH") ?? "/usr/bin:/bin", root: move root
+            }
+            steps(mut place)?
+            if place.failed == 0 { 0u8 } else { std.sys.Stdio.eprintln("${place.failed} failed"); 1u8 }
+        } catch { std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: ${kind.message()}"); 1u8 } }
+    }
+}

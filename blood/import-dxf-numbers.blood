@@ -1,54 +1,116 @@
+// The numbers of a DXF's groups, as JavaScript's `Number` reads their text.
 namespace tsdraft
 
-// A finite DXF double can overflow during conversion to drawing coordinates.
-// Count the entire entity as malformed before formatting any derived values.
-priv fn dx_past_doubles(r: DxRecord) -> bool {
-    match r.kind {
-        "VIEWPORT" => r.n(45) > 0.0 && !(r.n(41)/r.n(45)).is_finite()
-        "DIMENSION" => (r.bits() & 15) == 3 &&
-            (!(r.n(10)+r.n(15)).is_finite() || !(r.n(20)+r.n(25)).is_finite())
-        "MULTILEADER" => r.n(296) == 1.0 && !(r.n(46)*180.0/std.f64.PI).is_finite()
-        "HATCH" => {
-            if r.n(450) != 0.0 && (!(r.n(460)*(180.0/std.f64.PI)).is_finite() ||
-                (r.n(452) == 1.0 && !r.n(462).to_f32().to_f64().is_finite())) { return true }
-            let path = false
-            let arc = false
-            let x: f64 = 0.0
-            let y: f64 = 0.0
-            let radius: f64 = 0.0
-            for p in r.groups {
-                if p.code == 75 { break }
-                if p.code == 92 { path = ((std.num.parse_i64(p.value.trim()) ?? 0) & 2) == 0; arc = false }
-                if p.code == 72 { arc = path && dx_num(p.value) == 2.0; x = 0.0; y = 0.0; radius = 0.0 }
-                if !arc { continue }
-                if p.code == 10 { x = dx_num(p.value) }
-                if p.code == 20 { y = dx_num(p.value) }
-                if p.code == 40 { radius = dx_num(p.value) }
-                if p.code == 50 && (x.abs() >= 1e100 || y.abs() >= 1e100 || radius.abs() >= 1e100) {
-                    let angle = dx_num(p.value)
-                    if angle.abs() > 1e6 { return false }
-                    let t = angle*std.f64.PI/180.0
-                    if !(x+radius*js_cos(t)).is_finite() || !(y+radius*js_sin(t)).is_finite() { return true }
-                }
-            }
-            false
-        }
-        "IMAGE" | "WIPEOUT" => {
-            let x0 = r.n(10)
-            let y0 = r.n(20)
-            let ux = r.n(11)
-            let uy = r.n(21)
-            let vx = r.n(12)
-            let vy = r.n(22)
-            let height = if r.kind == "IMAGE" { r.n(23) } else { 1.0 }
-            for i in 1..r.groups.len() {
-                if r.groups[i-1].code != 14 || r.groups[i].code != 24 { continue }
-                let x = dx_num(r.groups[i-1].value)+0.5
-                let y = height-dx_num(r.groups[i].value)-0.5
-                if !(x0+x*ux+y*vx).is_finite() || !(y0+x*uy+y*vy).is_finite() { return true }
-            }
-            false
-        }
-        _ => false
+priv fn dx_radix(text: str, base: u32) -> Option<f64> {
+    if text.is_empty() { return .None }
+    let n = 0.0
+    for i in 0..text.len() {
+        let digit = std.enc.hex_nibble(text.byte(i)) ?? return .None
+        if digit.to_u32() >= base { return .None }
+        n = n*base.to_f64()+digit.to_f64()
     }
+    .Some(n)
+}
+
+/// The number a text reads as: 0 for a blank one, and none for text that is no number.
+priv fn dx_js(value: str) -> Option<f64> {
+    let text = value.trim_view()
+    if text.is_empty() { return .Some(0.0) }
+    if text.len() > 2 && text.byte(0) == '0' {
+        match text.byte(1) {
+            'x' | 'X' => return dx_radix(text[2..text.len()],16)
+            'o' | 'O' => return dx_radix(text[2..text.len()],8)
+            'b' | 'B' => return dx_radix(text[2..text.len()],2)
+            _ => {}
+        }
+    }
+    let plain = true
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(c >= '0' && c <= '9') && c != '.' && c != '-' && c != '+' && c != 'e' && c != 'E' { plain = false; break }
+    }
+    if plain { return try std.num.parse_f64(text) }
+    if text == "Infinity" || text == "+Infinity" { return .Some(std.f64.INFINITY) }
+    if text == "-Infinity" { return .Some(-std.f64.INFINITY) }
+    // White space past ASCII's is trimmed too.
+    let bare = def_trim(text)
+    if bare.len() < text.len() { return dx_js(bare) }
+    .None
+}
+
+/// A group's number where it holds a finite one.
+priv fn dx_optional_number(value: str) -> Option<f64> {
+    let n = dx_js(value) ?? return .None
+    if !n.is_finite() || (n == 0.0 && !def_nonblank(value)) { return .None }
+    .Some(n)
+}
+
+priv fn dx_num(value: str, fallback: f64 = 0.0) -> f64 { dx_optional_number(value) ?? fallback }
+
+/// A finite number as JavaScript's bitwise operators take it.
+priv fn dx_int32(n: f64) -> i64 {
+    let whole = n.trunc()
+    let low = whole-(whole/4294967296.0).floor()*4294967296.0
+    if low >= 2147483648.0 { (low-4294967296.0).to_i64() } else { low.to_i64() }
+}
+
+/// Whether plain digits, a sign and a point spell the number, which is then finite.
+priv fn dx_plain_number(value: str) -> bool {
+    if value.len() > 64 { return false }
+    let digits = false
+    let point = false
+    let ended = false
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c >= '0' && c <= '9' { if ended { return false }; digits = true }
+        else if c == ' ' { if digits { ended = true } else if point { return false } }
+        else if c == '.' { if point || ended { return false }; point = true }
+        else if c == '-' {
+            if digits || point { return false }
+            if i+1 < value.len() && (value.byte(i+1) == ' ' || value.byte(i+1) == '-') { return false }
+        } else { return false }
+    }
+    digits
+}
+
+/// Whether a double of the record does not read as a finite number.
+priv fn dx_broken(r: DxRecord) -> bool {
+    for p in r.groups {
+        if !dx_double(p.code) || dx_plain_number(p.value) { continue }
+        if dx_optional_number(p.value).is_none() && def_nonblank(p.value) { return true }
+    }
+    false
+}
+
+// Append ordinary decimal coordinates in place. The exponent ranges
+// where JSON and the compact formatter differ still use model_number.
+// A number past the doubles is written as a mark no JSON holds.
+priv fn dx_push_number(mut out: str, x: f64) {
+    if x == 0.0 || (x.abs() >= 0.0001 && x.abs() < 1e16) {
+        std.text.push_f64_shortest_compact(mut out,x)
+    } else if x.is_finite() { out.push(model_number(x)) }
+    else { out.push("\x01") }
+}
+
+priv fn dx_past_doubles(json: str) -> bool { json.contains("\x01") }
+
+priv fn dx_xy(x: f64, y: f64) -> str {
+    let out = "["
+    dx_push_number(mut out,x)
+    out.push(",")
+    dx_push_number(mut out,y)
+    out.push("]")
+    out
+}
+
+test "DXF numbers read as JavaScript reads them" {
+    for (text,want) in [("5.",5.0f64),(".5",0.5),("+5",5.0),(" 1e5 ",100000.0),("0x10",16.0),("0b11",3.0),("",0.0),
+        ("00012",12.0),("+.5e-3",0.0005),("\u{a0}7\u{a0}",7.0),("1e-400",0.0)] {
+        assert (dx_js(text) ?? -1.0) == want
+    }
+    for text in ["1_000","1e","-0x10","inf","nan","--1","1 2","-",".","1d3","NaN","0x","1,5"] { assert dx_js(text).is_none() }
+    assert !(dx_js("1e400") ?? 0.0).is_finite() && dx_optional_number("1e400").is_none()
+    assert dx_optional_number("  ").is_none() && dx_optional_number("0").is_some()
+    assert dx_int32(4294967295.0) == -1 && dx_int32(-1.5) == -1 && dx_int32(3221225472.0) == -1073741824
+    assert dx_plain_number(" -12.50 ") && !dx_plain_number("1.2.3") && !dx_plain_number("- 5") && !dx_plain_number("5 5")
 }
