@@ -6,7 +6,7 @@ says what the new output is and how that was checked, never just that Blood give
 
 ## Accepted differences from TypeScript 0.9.1
 
-269 runs. The [scoreboard](SCOREBOARD.md) counts these apart from the runs that match.
+263 runs. The [scoreboard](SCOREBOARD.md) counts these apart from the runs that match.
 
 The command follows npm's options, exit code 64 and hint for bad usage, PNGs by default, `pngSize` and `coverage`. It adds what npm does not have: what changed since the last render, with a picture of it, and compressed PDFs. The 23 PDFs saved whole hold the same streams once inflated:
 
@@ -39,25 +39,48 @@ A module is now a Blood file, so `--check` and the refusal of a JSON or DWG file
 
 - `render-typescript` 0 1 2 3 4
 
-The command reads at most 16 MiB of a file and says so. readDWG has no such limit:
+The command reads at most 64 MiB of a file and says so. readDWG has no such limit:
 
 - `import-dwg` 314
 
-A key given twice in the edit's JSON is refused. JSON.parse keeps the last:
+A render that fails gives its report on standard output with exit code 1, as npm's does (`cli/src/state.ts`),
+where Blood gave a line on standard error. npm took no JSON drawing, so the report itself is Blood's. As
+in npm, a drawing with no sheet is drawn with the reason in `pdfError`, and an `--over` file that can't
+be read is a warning:
 
-- `rewrite-scope` 18
+- `cli-given` 13 14
+- `project-xrefs` 26
+- `render-command` 6 7 8 17 19
+- `render-edit` 21
+- `render-program` 5
+- `render-project` 3
+- `render-review` 7 9
 
-The command reads the file itself, so it says that the edit could not be made and then gives readDWG's text:
+A missing file is named with the system's reason. npm's `write` took no JSON:
 
-- `rewrite-dwg` 18
-- `rewrite-scope` 96 97 98 100
+- `command` 73
+
+A link to a file inside the project is read, as `cli/src/xref-file.ts` reads any link. One that leads
+out of the project is still not:
+
+- `job-xrefs` 14
+
+Runs that were in the first list and changed again, each looked at:
+
+- The picture of a change has headings and a box around each change. `render-edit` 0 to 3, 7 to 11, 15 to
+  18 and 20, `edit-module` 0 to 2, `dev-command` 2 and 3.
+- An image, a PDF page or an xref is found in the drawing's folder without `--project-dir`, as
+  `cli/src/xref-file.ts` and `docs/images.md` say. `render-edit` 17, `cli-media-ready` 1, `project-xrefs`
+  22 24 27, `render-project` 2.
+- `--dwg` and `--dxf` remove the older file when the drawing has errors, as `cli/src/render.ts` does with
+  a DXF. `render-review` 11 12.
 
 ## Changes that match TypeScript
 
 The saved output was Blood's own words or order. These still match, so they are not differences.
 
 The refusal is TypeScript's text now. It was asked for each: `defineStandard` for `standard`, `toDWG` for
-the two `attributes` files, and the source of the library for the others:
+the two `attributes` files, and the source of the library for the others, such as `src/edit/revision.ts`:
 
 - `callouts` 12 21
 - `cli-shows` 15 31 32 33
@@ -67,9 +90,13 @@ the two `attributes` files, and the source of the library for the others:
 - `job-xrefs` 9
 - `many-attributes` 15 17
 - `plot` 6
-- `reader-sdk` 46 93 171
+- `reader-sdk` 42 46 89 93 115 116 117 133 134 135 151 152 153 171
 - `standard` 14 19 21 22 24 26 27 28 29 30 31 32 33 38 39 40 41 42 43 62 64 65 66 67 68 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101
 - `write-dwg` 39
+
+A write over its own source is refused in the words of `cli/src/write.ts`:
+
+- `command-write` 1 2 31 32
 
 The report has its keys in another order. The values are the ones saved before, compared as JSON:
 
