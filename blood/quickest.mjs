@@ -8,8 +8,11 @@ import { drawingBytes, drawingLimit } from "./dwg-snapshot.mjs";
 import { isProxy } from "./proxy.mjs";
 import * as tsdraft from "../src/index.ts";
 
-/** The time TypeScript takes to draw an entity, in that of a line. Others count as one. */
-const weights = { insert: 2, dimension: 2.5, leader: 8, cell: 4 };
+/**
+ * The time TypeScript takes to draw an entity, in that of a line. Others count as one. A hatch's
+ * pattern can draw a few lines or many thousands, so it counts for many.
+ */
+const weights = { insert: 2, dimension: 2.5, leader: 8, cell: 4, pattern: 1000 };
 
 /** The lines that TypeScript draws while Blood loads, and while Blood packs one. */
 const load = 30_000;
@@ -47,7 +50,9 @@ function count(list) {
     const kind = valueOf(entity, "kind");
 
     if (kind === "insert") found.work += weights.insert - 1;
-    else if (kind === "leader") {
+    else if (kind === "hatch") {
+      if (valueOf(entity, "pattern") !== undefined) found.work += weights.pattern;
+    } else if (kind === "leader") {
       found.laidOut++;
       found.work += weights.leader - 1;
     } else if (kind === "table") {

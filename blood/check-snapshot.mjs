@@ -148,6 +148,8 @@ const cases = [
   ["a table", plain([table]), [bloods, bloods, bloods]],
   ["dimensions", plain(dimensions), [bloods, bloods, ours]],
   ["leaders", plain(some(1000, { kind: "leader" })), [bloods, bloods, bloods]],
+  ["patterned hatches", plain(some(40, { kind: "hatch", pattern: {} })), [ours, bloods, bloods]],
+  ["solid hatches", plain(some(3000, { kind: "hatch" })), [ours, ours, ours]],
   ["one long polyline", plain([polyline(points, 1)], 9), [ours, ours, ours]],
   ["an xref in many viewports", { ...plain([], 9), xrefs: [{}] }, [ours, bloods, bloods]],
 ];

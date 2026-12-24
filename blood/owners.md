@@ -176,15 +176,25 @@ Wasm, measured 2026-12-24:
 `inOneRun` takes 105 ms in Blood and 31 in TypeScript, and stays in Blood because the steps above it
 share its snapshot of the drawing.
 
-Blood packs the drawing's JSON for these steps, which takes longer than TypeScript's checks of plain
-lines and texts. It wins that back where viewports draw the model many times, 25 times in the permit
-set. So TypeScript does `lint`, `toDXF` and the command's checks and pictures for these drawings. See
-[quickest.mjs](quickest.mjs):
+Blood packs the drawing's JSON for these steps, which takes longer than TypeScript takes to check
+plain lines and texts. [quickest.mjs](quickest.mjs) decides for each job, from a count of the
+drawing's entities. Milliseconds in a new process for 10,000 entities, on Wasm, measured 2026-12-24.
+Each side is Blood, then TypeScript. A table's entities are its rows, of 5 cells each:
 
-- One with fewer than about 400 entities, counting the model again in each viewport. Loading Blood
-  takes longer than all of the steps together.
-- One that its viewports draw no more than 8 times over.
-- One whose JSON is over 16 MB, about 240,000 lines, which Blood declines after packing it.
+@@TABLE@@
+
+- `lint` and `toDXF` are Blood's for a drawing with text to lay out: at least 400 dimensions, leaders
+  and thirds of table cells, plus one for every 50 entities. Viewports change nothing.
+- Pictures and summaries are Blood's for those drawings, and for one whose pictures take TypeScript
+  longer than Blood takes to load and pack it. Each viewport draws the model again. An insert counts
+  as 2 lines, a dimension as 2.5, a table's cell as 4 and a leader as 8. A hatch's pattern counts as
+  1,000, since it can draw a few lines or many thousands. Loading Blood takes as long
+  as 30,000 lines, and packing an entity as long as 2.
+- The checks of texts and dimensions go with the pictures, except where more than one in 10 entities
+  is a dimension.
+- What an xref holds isn't known here. A drawing with one is Blood's from 9 viewports.
+- A drawing whose JSON is over 16 MB, about 240,000 lines, is TypeScript's. Blood declines it after
+  packing it.
 
 ## TypeScript, small answers
 
