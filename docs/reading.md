@@ -1,16 +1,17 @@
 # Reading drawing files
 
-Read a drawing locally in Node or a browser with [`readDWG`](#dwg) or [`readDXF`](#dxf). Choose
-how much to load based on the question you need to answer.
+Read a DXF or DWG with the command, or with `read` in [an edit file](editing.md). Choose how much to
+load based on the question you need to answer.
 
-| Task                                               | What to request                                                      |
+| Task                                               | What to use                                                          |
 | -------------------------------------------------- | -------------------------------------------------------------------- |
-| List layers, block definitions, layouts and counts | Use the default [file inventory](#the-read-model).                   |
-| Find labels, coordinates or handles                | Pass `{ geometry: true }` and inspect [entities](#entities).         |
-| See which objects appear on a sheet                | Read geometry, then call [`sheetShows`](#what-a-sheet-shows).        |
-| Make an SVG or check a plot                        | Read geometry and [render the picture](#the-picture-of-a-read-file). |
+| See what a file looks like                         | [`tsdraft render plan.dwg`](#the-picture-of-a-read-file)             |
+| See which objects appear on a sheet                | [`tsdraft shows plan.dwg --sheet A-101`](#what-a-sheet-shows)        |
+| List layers, block definitions, layouts and counts | `tsdraft read-dwg plan.dwg`, the [file inventory](#the-read-model)   |
+| Find labels, coordinates or handles                | `tsdraft read-dwg --geometry plan.dwg` and its [entities](#entities) |
+| Work with the entities in code                     | [`read` in an edit file](#read-in-blood)                             |
 
-These readers leave the original file unchanged. To make changes, see
+None of these change the original file. To make changes, see
 [Editing a firm's drawing](editing.md).
 
 ## DWG
@@ -19,8 +20,8 @@ Use the built-in reader to preview a file or inspect a sheet. Replace `plan.dwg`
 with your filename and layout name.
 
 ```sh
-npx tsdraft render plan.dwg
-npx tsdraft shows plan.dwg --sheet A-101
+tsdraft render plan.dwg
+tsdraft shows plan.dwg --sheet A-101
 ```
 
 `render` reports where it saved the preview. `shows` lists the objects visible on that sheet.
@@ -28,33 +29,39 @@ npx tsdraft shows plan.dwg --sheet A-101
 Neither command changes the DWG. To save a change to it, write an edit file and run
 `tsdraft write`, as [Editing a firm's drawing](editing.md) says.
 
-### Read a DWG in TypeScript
+### Read in Blood
 
-`readDWG(input, options)` accepts a `Uint8Array` or an async iterable of byte chunks. It collects
-up to 1 GB of streamed bytes to follow offsets in the file.
+The `read` of an edit file has the drawing's geometry. This one draws a circle around each door tag
+that is on the wrong layer. **Replace the SHA-256 with the one `sha256sum plan.dwg` prints.**
 
-The example prints the entities on the first layout and writes `sheet.svg`. If there is no layout,
-it writes nothing.
+```blood
+pub fn source() -> EditSource {
+    EditSource { file: "plan.dwg", sha256: "9c1f…", name: "door-tags" }
+}
 
-```ts
-import { readFileSync, writeFileSync } from "node:fs";
-import { readDWG, readPicture, sheetShows } from "tsdraft";
-
-const read = await readDWG(readFileSync("plan.dwg"), { geometry: true });
-const layout = read.layouts[0]?.name;
-if (layout !== undefined) {
-  console.log(sheetShows(read, layout)?.entities);
-  writeFileSync("sheet.svg", readPicture(read, { layout }).svg);
+pub fn edit(mut e: EditBuilder, read: ReadDrawing) fails { DrawingError } {
+    let batch = e.model()?
+    for tag in read.query(EntityQuery { kind: .Some("insert"), layer: .Some("0") })? {
+        let .Insert(place) = tag.geometry else { continue }
+        if place.block != "DOOR-TAG" { continue }
+        batch.drawing.on("A-DOOR-IDEN") { d => d.circle((place.at.x, place.at.y), 1.5) }
+    }
+    e.append(batch)?
 }
 ```
 
-The CLI and local MCP server include the reader. Substitute a layout name from your file for
-`A-101`.
+| Call                              | What it gives                                                                                       |
+| --------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `read.query(EntityQuery { ... })` | Entities of `.Model`, `.Layout(name)` or `.Block(name)` in file order, by `layer`, `kind`, `handle` |
+| `read.near(point, options)`       | What is visible near a point, nearest first                                                         |
+| `read.shown(options)`             | What is visible in model space, on a layout or through its viewports                                |
+| `read.schedule(where)`            | A schedule drawn as lines and labels, as [rows and cells](editing.md#read-the-original-grid)        |
+| `read.layers()`, `read.blocks()`  | The layer and block tables                                                                          |
+| `read.layouts()`, `read.xrefs()`  | Sheets with their viewports, and attached files                                                     |
+| `read.json()`                     | The whole read as JSON, with every field below                                                      |
 
-```sh
-npx tsdraft shows plan.dwg --sheet A-101
-npx tsdraft render plan.dwg
-```
+Each `ReadEntity` has a `handle`, `kind`, `layer`, `pen` and `geometry`. The geometry is
+`.Line(a, b)`, `.Text(label)`, `.Insert(place)`, `.Dimension(d)` and so on, one for each kind below.
 
 ### Check DWG compatibility
 
@@ -69,42 +76,34 @@ Use the format stored in the file, even if a newer program saved it.
 | 2013    | `AC1027` |
 | 2018    | `AC1032` |
 
-- **File fails to open.** The promise rejects with `ReadError`.
-- **Record missing.** Check `read.unread` for unsupported and malformed records. Before 2007, the
+- **File fails to open.** The command says why in one line.
+- **Record missing.** Check `unread` for unsupported and malformed records. Before 2007, the
   reader uses Windows-1252 and counts non-ASCII text in other code pages under `unread.malformed`.
 - **Need a saved DWG edit.** Use an edit file and `tsdraft write`, as
   [Editing a firm's drawing](editing.md) says.
 
 ## DXF
 
-`readDXF(input, options)` accepts any version of ASCII DXF and returns a `DrawingRead`. Pass a
-string, `Uint8Array` (including a Node `Buffer` from `fs.readFileSync`) or
-`AsyncIterable<Uint8Array>`.
+The same commands take any version of ASCII DXF. This prints each sheet's viewport ratios.
 
-For a large file, `fs.createReadStream` lets the reader process bytes as they arrive. The first call
-below gets layout names and viewport ratios. The second also keeps model text and positions.
+```sh
+tsdraft read-dxf plan.dxf | jq -c '.layouts[] | [.name, [.viewports[].ratio]]'
+```
 
-```ts
-import { createReadStream } from "node:fs";
-import { readDXF } from "tsdraft";
+And these are the texts in model space, with their positions.
 
-const read = await readDXF(createReadStream("plan.dxf"));
-read.layouts.map((l) => [l.name, l.viewports.map((v) => v.ratio)]);
-
-// With `geometry`, what model space and each layout draws as well.
-const drawn = await readDXF(createReadStream("plan.dxf"), { geometry: true });
-drawn.model.entities?.filter((e) => e.kind === "text").map((t) => [t.at, t.value]);
+```sh
+tsdraft read-dxf --geometry plan.dxf | jq -c '.model.entities[] | select(.kind == "text") | [.at, .value]'
 ```
 
 ## Text
 
 Check `fileFormat` (`dxf` or `dwg`) and `encoding` before diagnosing text problems.
 
-| Input to `readDXF`               | Decoding                                                                       |
-| -------------------------------- | ------------------------------------------------------------------------------ |
-| R2007 (`AC1021`) and later bytes | UTF-8                                                                          |
-| Earlier bytes                    | Code page in `$DWGCODEPAGE`, for example `ANSI_1252`                           |
-| String                           | Already decoded. The header cannot change it. `sha256` covers its UTF-8 bytes. |
+| DXF version                | Decoding                                             |
+| -------------------------- | ---------------------------------------------------- |
+| R2007 (`AC1021`) and later | UTF-8                                                |
+| Earlier                    | Code page in `$DWGCODEPAGE`, for example `ANSI_1252` |
 
 ### Escape sequences
 
@@ -112,8 +111,7 @@ A caret and a space give one caret. A caret before a letter gives a control char
 becomes a line feed.
 
 - `\U+XXXX` gives a Unicode character except for `\U+0000`.
-- `\M+NXXXX` gives a two-byte character from one of five East Asian code pages when the platform's
-  `TextDecoder` supports it.
+- `\M+NXXXX` gives a two-byte character from one of five East Asian code pages.
 
 Decoding proceeds left to right. Each pass skips what it just produced.
 
@@ -132,14 +130,14 @@ drawn.
 
 ## The read model
 
-`DrawingRead` records what the file states, including original handles and unsupported records. It
-has no direct writer. Its `READ_FORMAT` is 1 and fields can change across releases.
+`tsdraft read-dxf` and `tsdraft read-dwg` print one JSON object of what the file states, including
+original handles and unsupported records. Its `format` is 1 and fields can change across releases.
 
 ### File identity and handles
 
 - `sha256`, `bytes` and `version` identify the file.
 - `header` includes `$INSUNITS`, `$MEASUREMENT`, `$LTSCALE`, `$PSLTSCALE`, `$MSLTSCALE`,
-  `$DIMSCALE` and current styles. Use `pointStyleOf` for `$PDMODE` and `$PDSIZE`.
+  `$DIMSCALE`, current styles, `$PDMODE` and `$PDSIZE`.
 - `opensAt` gives the initial `layout` (absent for the model tab), view center, height and width.
 
 **Handle matching.** The reader treats `A`, `0a` and `00A` as one handle and keeps the first record.
@@ -155,8 +153,8 @@ Later duplicates count as `malformed` for these records.
 Entries with the same name stay in file order. `layers` includes layer state. `textStyles` and
 `dimensionStyles` include annotative flags.
 
-`linetypes` includes `marks` as in `Linetype`. Text uses its `style` name and `height` multiplied
-by the style's fixed height. A shape uses its `glyph` number and `file`.
+`linetypes` includes the `marks` of [a linetype](format.md). Text uses its `style` name and `height`
+multiplied by the style's fixed height. A shape uses its `glyph` number and `file`.
 
 #### Dimension style fields
 
@@ -174,8 +172,8 @@ additional fields appear when present in the record.
 Resolve block and linetype handles to names when possible. R12 gives block names directly. An
 empty name means closed filled and is omitted.
 
-`lineColor` uses group 62 index semantics (0 ByBlock, 256 ByLayer). For true colors, `readDXF`
-takes the group 176 index. Other readers may omit it.
+`lineColor` uses group 62 index semantics (0 ByBlock, 256 ByLayer). For true colors, a DXF read
+takes the group 176 index.
 
 #### Table styles
 
@@ -200,7 +198,7 @@ content by kind, such as `HATCH` or `LWPOLYLINE in 3D`, including geometry out o
 - **Attribute definitions.** The reader counts definitions in model or paper space under `other`.
 - **Dynamic states.** The insert names the definition for its default state or a `*U` block for
   another state. Entities for other states remain hidden.
-- **Limits.** `BLOCK_ITEMS` allows 400,000 items across blocks. Later items count under
+- **Limits.** A read keeps 400,000 items across blocks. Later items count under
   `past the limit`. Dimension and table pictures (`*D` or `*T` plus a number) require `geometry`.
 
 #### Referenced files
@@ -231,7 +229,7 @@ Look in `otherFields` for other kinds. When `fieldText` is `"not kept"`, check
 
 Check `census` in model space or a layout. Counts by layer and kind, override counts for color,
 linetype and lineweight, and the lineweights used remain complete. Each detail list stops at
-`CENSUS_LIMIT` (200,000) and sets `capped`.
+200,000 and sets `capped`.
 
 | List       | Details                                                               |
 | ---------- | --------------------------------------------------------------------- |
@@ -248,8 +246,7 @@ their own text, including title block labels.
 
 ### Entities
 
-Both spaces and blocks store `ReadEntity` records. Use `kind` to narrow the record before reading
-its fields.
+Both spaces and blocks list their entities. Each has a `kind`, and its other fields depend on it.
 
 #### Lines, polylines and solids
 
@@ -262,9 +259,9 @@ its fields.
 | `solid`, `trace`        | Three or four filled corners, such as an arrowhead or an old thick `TRACE` line                                                           |
 | `text`                  | One line in `value`                                                                                                                       |
 
-**Polyline sides.** As on a `Polyline`, `bulges` gives one value per side when any side curves.
-Read `width` for constant width or `widths` for start and end widths per side. Vertices without
-their own widths inherit the 2D polyline width.
+**Polyline sides.** As on [a polyline](polylines.md), `bulges` gives one value per side when any
+side curves. Read `width` for constant width or `widths` for start and end widths per side. Vertices
+without their own widths inherit the 2D polyline width.
 
 **Polyline storage.** `heavy` indicates separate vertex records. With `linetypeGeneration`, the
 pattern continues past vertices.
@@ -287,7 +284,7 @@ intact.
 - **Rotation.** Use the direction or group 50 in degrees.
 - **Spacing.** `lineSpacing` defaults to 1. `lineSpacingStyle` is `"at-least"` or `"exactly"`.
 - **Columns.** `width` applies to each column. Individual heights cover only columns reached by
-  the text. See [`layoutMtext` and `measureMtext`](paragraphs.md#reading).
+  the text.
 
 #### Dimensions
 
@@ -312,7 +309,7 @@ represents the measurement and is omitted.
 All dimension kinds and legacy leaders can set `overrides`. Unset fields inherit from the style.
 
 1. Read the group-code and value pairs after `DSTYLE` in `ACAD` extended data.
-   `DIMENSION_STYLE_CODES` maps each code to a typed style field.
+   Each known code sets one style field.
 2. Resolve blocks, text styles and linetypes by handle. Omit unresolved names. A null arrowhead
    block yields `""` for closed filled, overriding the style.
 3. Skip unknown codes and repeated attempts to set a field, such as 342 after 5.
@@ -358,8 +355,8 @@ definitions and takes at most 1,000 labels.
 
 #### Multileader colors and style
 
-`readColor` uses the high byte of the 32-bit color. Look for `color` or `trueColor` on a block.
-ByLayer omits both, ByBlock gives `color: 0` and unknown color types are omitted.
+Look for `color` or `trueColor` on a block. ByLayer omits both, ByBlock gives `color: 0` and unknown
+color types are omitted.
 
 `stated` records fields that follow the content even if they do not override the style. Check
 `shaft`, `dogleg`, `shaftColor`, `shaftLinetype` by name, `shaftLineweight`, `textColor` and
@@ -399,8 +396,8 @@ Check `unread` if any of these requirements fail.
 | `olePictures: true`           | Supported static pictures as `bitmap: { width, height, rgb }`. Decode `rgb` from base64 into unpadded RGB rows from top left. Dimensions are pixels. |
 | Both                          | Object information and available bitmaps                                                                                                             |
 
-`sheetShows`, `spaceShows` and `nearPoint` keep the frame information and box. The CLI
-[`shows`](command.md) requests object information. Rendering requests the pictures.
+[`tsdraft shows`](command.md) requests object information. Rendering requests the pictures. For a
+read, give them with [`--options`](#reading-what-a-layout-shows).
 
 **File links.** `source` can name a file on another machine or a file containing a linked range. A
 path alone cannot identify a workbook.
@@ -462,12 +459,12 @@ origin, the offset and dashes scaled, and the offset rotated to the line.
 
 For a `gradient`, check these fields. Group 450 of 0 omits the gradient.
 
-| Field               | How to interpret it                                                                                                                                      |
-| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`              | Original name, including unknown values. Match a `GRADIENT_NAMES` entry such as `LINEAR` to build `Hatch.gradient`. An unmatched name cannot be written. |
-| `angle`, `centered` | Degrees. Group 461 of 0 means centered.                                                                                                                  |
-| `colors`            | First two group 421 values as `0xRRGGBB`. Split each into `[c >> 16, (c >> 8) & 255, c & 255]`.                                                          |
-| `tint`              | Single-precision value for one-color gradients                                                                                                           |
+| Field               | How to interpret it                                                                                       |
+| ------------------- | --------------------------------------------------------------------------------------------------------- |
+| `name`              | Original name, including unknown values. A name that [`hatch`](fills.md) does not know cannot be written. |
+| `angle`, `centered` | Degrees. Group 461 of 0 means centered.                                                                   |
+| `colors`            | First two group 421 values as `0xRRGGBB`. Split each into `[c >> 16, (c >> 8) & 255, c & 255]`.           |
+| `tint`              | Single-precision value for one-color gradients                                                            |
 
 Seen from below, the angle becomes 180° minus the stored angle, as for a pattern line. With
 `centered: false` the shift does not mirror with the angle, so the result may differ from a
@@ -525,8 +522,8 @@ For `mtext` look in `fieldText`. A read shows the last saved values without eval
 
 - `template` uses `%<\_FldIdx n>%` for field n. Each entry in `parts` has `code`, saved `value`
   and `evaluation` options (DXF FIELD group 91). Substitution gives the displayed `value`.
-- `readDXF` includes this unless `ReadOptions.fieldText` is `false`. Other format readers require
-  `true`. If `fieldText` is `"not kept"`, the saved text still draws.
+- A DXF read includes this unless its `fieldText` option is `false`. A DWG read needs `true`. If
+  `fieldText` is `"not kept"`, the saved text still draws.
 - Moving the text preserves `fieldText`. Replacing its value drops the field information. Copying
   text with field information is refused.
 
@@ -556,9 +553,7 @@ apex.
 | `dataUnread`  | Unread modeler data. Files have stored it separately since 2013. |
 | `malformed`   | Modeler text over 1,048,576 characters                           |
 
-Use `satEdges` for text, `sabEdges` for binary and `decipherSat` for the pre-2013 text cipher.
-`edgesInPlan` projects edges with their pens to lines, circles, arcs, ellipses and splines for
-`toSVG` and `toPDF`.
+Pictures and plots draw these edges in plan.
 
 An inclined circle projects to an ellipse and an edge-on circle to a line. The projection skips
 vertical lines that collapse to points and omits curved-face isolines.
@@ -576,13 +571,13 @@ handles by their sort handles, falling back to the entity's own handle. Without 
 
 ByLayer properties are omitted. For an explicit pen, inspect these values.
 
-| Field                       | Value                                                                                                |
-| --------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `color`                     | Index, 0 for ByBlock. For a true color this is the CAD index match.                                  |
-| `trueColor`, `colorBook`    | `0xRRGGBB` and any `book` and `name`                                                                 |
-| `alpha`                     | `"ByBlock"` or opacity 0–255 (255 opaque). Transparency is `Math.round(100 - alpha / 2.55)` percent. |
-| `linetype`, `linetypeScale` | Pattern and scale                                                                                    |
-| `lineweight`                | Hundredths of a millimeter. −2 ByBlock, −3 default.                                                  |
+| Field                       | Value                                                                                             |
+| --------------------------- | ------------------------------------------------------------------------------------------------- |
+| `color`                     | Index, 0 for ByBlock. For a true color this is the CAD index match.                               |
+| `trueColor`, `colorBook`    | `0xRRGGBB` and any `book` and `name`                                                              |
+| `alpha`                     | `"ByBlock"` or opacity 0–255 (255 opaque). Transparency is `100 - alpha / 2.55` percent, rounded. |
+| `linetype`, `linetypeScale` | Pattern and scale                                                                                 |
+| `lineweight`                | Hundredths of a millimeter. −2 ByBlock, −3 default.                                               |
 
 The raw alpha survives even if no whole percentage produces it. Below 25, transparency exceeds
 90%.
@@ -592,7 +587,8 @@ The raw alpha survives even if no whole percentage produces it. Below 25, transp
 When known, `at` gives the left end of the baseline. Use `stored` for the original first point and
 `alignAt` for the justification point.
 
-Check `align` and `valign` as on `Text`, with additional modes `aligned`, `fit` and `middle`.
+Check `align` and `valign` as on [a text](text.md), with additional modes `aligned`, `fit` and
+`middle`.
 
 | `startFrom` | Reliability of `at`                                                                                                                                        |
 | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -600,14 +596,14 @@ Check `align` and `valign` as on `Text`, with additional modes `aligned`, `fit` 
 | `widths`    | Computed from `alignAt` because the file stored the alignment point twice, as tsdraft does.                                                                |
 | `alignment` | The start is unknown. `at` repeats `alignAt`. A [supplied TrueType file](text.md#using-a-truetype-file) can improve the picture without changing the read. |
 
-Calculating from widths requires a `FONTS` face, known characters, no `%%` codes and no outer
-spaces for centered or right-justified text. Middle also needs exact ink heights. A substitute `∅`
-glyph or SHX strokes that move later letters can prevent calculation.
+Calculating from widths requires [a measured font](text.md), known characters, no `%%` codes and no
+outer spaces for centered or right-justified text. Middle also needs exact ink heights. A substitute
+`∅` glyph or SHX strokes that move later letters can prevent calculation.
 
-- **Middle** (`align: "middle"`) centers actual ink. Changing `Dog` to `go` in Arial raises the
+- **Middle** (`align` of `middle`) centers actual ink. Changing `Dog` to `go` in Arial raises the
   baseline.
-- **Middle Center** (`align: "center", valign: "middle"`) keeps the baseline half a capital below
-  the point.
+- **Middle Center** (`align` of `center` and `valign` of `middle`) keeps the baseline half a capital
+  below the point.
 - **Mirroring.** `backward` mirrors along the baseline and `upsideDown` across it. Text seen from
   below reads backward.
 
@@ -624,12 +620,12 @@ right. A paragraph in another plane counts under `other`.
 
 ### What a read keeps
 
-| Limit                                    | When reached                                                                                                                |
-| ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `GEOMETRY_ITEMS` (400,000 across spaces) | Look for `past the limit` in the space's `other`.                                                                           |
-| `BLOCK_ITEMS` (400,000 across blocks)    | Look for the same count in the block.                                                                                       |
-| `CENSUS_LIMIT` (200,000 per category)    | Excess layers, linetypes, text styles, dimension styles, block records, blocks, xrefs, spaces or layouts cause `ReadError`. |
-| Twice `CENSUS_LIMIT` dictionaries        | Remaining dictionaries count under `objects` as `DICTIONARY past the limit`. Repeated dictionaries are never reread.        |
+| Limit                        | When reached                                                                                                            |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| 400,000 items across spaces  | Look for `past the limit` in the space's `other`.                                                                       |
+| 400,000 items across blocks  | Look for the same count in the block.                                                                                   |
+| 200,000 records per category | Excess layers, linetypes, text styles, dimension styles, block records, blocks, xrefs, spaces or layouts fail the read. |
+| 400,000 dictionaries         | Remaining dictionaries count under `objects` as `DICTIONARY past the limit`. Repeated dictionaries are never reread.    |
 
 **Count items, not just entities.** Each entity costs one item. Add one for each point, polyline
 bulge or width pair, attribute, tag and 32 characters of names and text.
@@ -637,40 +633,39 @@ bulge or width pair, attribute, tag and 32 characters of names and text.
 Charge names resolved from handles after the file is read. The order is table style, multileader
 style, note style, block, shaft linetype and labels, then entity override names.
 
-A DXF over 500 MB reaching the geometry limit and every census list can produce about 110 MB of
-JSON. The command accepts 128 MB.
-
 #### Coordinate and naming conventions
 
 - Points and angles use world coordinates, including mirrored arcs and inserts seen from below.
   Check `other` for entities in another plane and `unread.malformed` for nonfinite numbers.
 - Files before R2000 (`AC1015`) have one paper space. The reader exposes it as `Layout1`.
-- Maps keyed by file names have no prototype. A layer named `constructor` is an ordinary key.
 
 ### Reading what a layout shows
 
-If model space exceeds `GEOMETRY_ITEMS`, load just the sheets or regions you need. Pass
-`geometry: true` or `only` has no effect.
+If model space exceeds 400,000 items, load just the sheets or regions you need. Put the options in a
+file. `only` needs `geometry`.
 
-```ts
-const read = await readDXF(file, { geometry: true, only: { layouts: ["S-7"] } });
-read.model.other["outside what was read"]; // what model space holds that S-7 does not show
+```sh
+echo '{"geometry":true,"only":{"layouts":["S-7"]}}' > only.json
+tsdraft read-dxf --options only.json plan.dxf > read.json
+jq '.model.other["outside what was read"]' read.json   # what model space holds that S-7 does not show
 ```
 
-Check `read.model.other["outside what was read"]` (`OUTSIDE_THE_READ`) for the omitted count.
-`read.only` gives the layout names as stored and each area with the lower corner first.
+Check `.model.other["outside what was read"]` for the omitted count. `only` gives the layout names
+as stored and each area with the lower corner first.
 
 | Option         | Geometry retained                                                                                                                               |
 | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
 | `only.layouts` | All paper on the named layouts and model entities whose boxes meet any of their viewport windows. Names follow case-insensitive CAD comparison. |
 | `only.areas`   | Additional model areas defined by two corners each. Useful for xrefs.                                                                           |
 
+In an edit file, `source()` gives the same choice as `layouts: ["S-7"]` and `areas`.
+
 Unnamed layouts keep their census, viewports and inserts without `entities`. The census and block
 definitions are unaffected.
 
 #### Why extra objects can appear
 
-`viewportWindow` takes the viewport rectangle into model coordinates using its center, ratio and
+Each viewport rectangle is taken into model coordinates using its center, ratio and
 twist. Each window grows by 1/50 of its size. The paper's own view adds no window.
 
 The boxes allow for text width and slant and for arrowhead size. The filter keeps objects with
@@ -679,20 +674,17 @@ unknown boxes, such as xref inserts.
 The filter includes inactive viewports and ignores clips and frozen layers. Use [sheet
 queries](#what-a-sheet-shows) for actual visibility.
 
-**DXF memory.** Layouts follow the entity section. With `only`, DXF needs two passes, so streamed
-bytes are held for the second pass.
-
-**If `ReadError` occurs**, check for an unknown layout, `Model`, an empty selection, invalid or
-nonfinite corners or more than `MOST_WINDOWS` (1,024 windows and areas combined).
+**If the read is refused**, check for an unknown layout, `Model`, an empty selection, invalid or
+nonfinite corners or more than 1,024 windows and areas combined.
 
 ### Blocks read apart
 
-For a block late in a large file, such as a missing dimension picture, pass its `ReadBlock.handle`
-in `blocks`. Selected blocks share a second `BLOCK_ITEMS` allowance.
+For a block late in a large file, such as a missing dimension picture, list its handle
+in the `blocks` option. Selected blocks share a second allowance of 400,000 items.
 
-```ts
-const read = await readDXF(file, { geometry: true, blocks: ["11A033C", "11A0346"] });
-read.blocksAsked; // ["11A033C", "11A0346"]
+```sh
+echo '{"geometry":true,"blocks":["11A033C","11A0346"]}' > blocks.json
+tsdraft read-dxf --options blocks.json plan.dxf | jq .blocksAsked   # ["11A033C","11A0346"]
 ```
 
 - The original allowance is still charged in file order, preserving what other blocks keep.
@@ -703,7 +695,7 @@ read.blocksAsked; // ["11A033C", "11A0346"]
 
 #### Diagnose a rejected DXF
 
-`ReadError` can mean an invalid list of handles or more than `MOST_OWN_BLOCKS` (6,000). Also check
+A refused read can mean an invalid list of handles or more than 6,000 of them. Also check
 for binary DXF, non-integer group codes or a file ending between a code and its value.
 
 Records with a kind, layer, block name or tag exceeding the 2,049-character DXF value limit count
@@ -711,17 +703,17 @@ under `unread.malformed`.
 
 ## The picture of a read file
 
-Call `toSVG(read, options)` on a `DrawingRead` loaded with `geometry`. It renders model space by
-default.
+```sh
+tsdraft render A-101.dwg --project-xrefs
+```
 
-Supply `layout` for a plotted sheet with viewport scale, twist and frozen layers. If a plot style
-table is unavailable or unnamed, `acad.ctb` uses each pen's own color.
+`render` draws model space and each layout, with viewport scale, twist and frozen layers. If a plot
+style table is unavailable or unnamed, `acad.ctb` uses each pen's own color.
 
-| Option      | What to pass                                                                                                                                                     |
-| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `xrefs`     | References by case-insensitive name. Host layer states such as `XREF\|LAYER` apply. Invalid reads fail `checkDrawingRead`, draw nothing and appear in the notes. |
-| `pageSizes` | PDF page sizes in inches keyed by path and page, as returned by `pdfPageSize`                                                                                    |
-| `file`      | Filename without folders, such as `A-101.dwg`, for title block fields                                                                                            |
+| To supply                | Use                                                                                                     |
+| ------------------------ | ------------------------------------------------------------------------------------------------------- |
+| Attached drawings        | `--project-xrefs` to find them in the project, or `--xref NAME=FILE` for each. Host layer states apply. |
+| Images, PDF pages, fonts | Files beside the drawing, or `--project-dir DIR`                                                        |
 
 ### Title block fields on a sheet
 
@@ -729,18 +721,18 @@ Layout pictures can substitute literal fields in `MTEXT` from nested xrefs on pa
 through a viewport. They leave fields inside formatting codes alone and insert values as literal
 text.
 
-| Field                                                                               | Display                                                      |
-| ----------------------------------------------------------------------------------- | ------------------------------------------------------------ |
-| `\AcVar Filename \f "%fn2"`                                                         | `file` without its last extension, for evaluation options 63 |
-| `%tc1%fn2`                                                                          | Same, with ASCII letters uppercased                          |
-| `\AcVar ctab`, `\AcDiesel $(getvar,ctab)` or `\AcDiesel $(substr,$(getvar,ctab),1)` | Layout name as stored, for options 63                        |
-| `\AcVar Date` with options 32                                                       | Saved value                                                  |
+| Field                                                                               | Display                                                         |
+| ----------------------------------------------------------------------------------- | --------------------------------------------------------------- |
+| `\AcVar Filename \f "%fn2"`                                                         | File name without its last extension, for evaluation options 63 |
+| `%tc1%fn2`                                                                          | Same, with ASCII letters uppercased                             |
+| `\AcVar ctab`, `\AcDiesel $(getvar,ctab)` or `\AcDiesel $(substr,$(getvar,ctab),1)` | Layout name as stored, for options 63                           |
+| `\AcVar Date` with options 32                                                       | Saved value                                                     |
 
 All other fields keep saved values. This includes the host's own fields and every field in a
 model-space picture. Filenames also fall back if missing, longer than 255 characters, containing a
 slash, backslash or control character, or non-ASCII under `%tc1`.
 
-Check `notes.approximate` for `a field drawn as saved` when the reason applies across layouts.
+Check `notes` in the report for `a field drawn as saved` when the reason applies across layouts.
 Look for `a field drawn as saved past the picture's limit` beyond 4,000,000 characters of field
 work. Pictures of the same read apply the limit consistently.
 
@@ -749,12 +741,12 @@ work. Pictures of the same read apply the limit consistently.
 | Entity                    | How the picture is built                                                                                                   |
 | ------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
 | Dimension or table        | Draw the picture block. An absent block leaves no picture.                                                                 |
-| Multileader               | Stored points, landing and sizes with `leaderPicture` arrows. A missing `landingGap` makes the frame approximate.          |
+| Multileader               | Stored points, landing and sizes with their arrows. A missing `landingGap` makes the frame approximate.                    |
 | Multileader without roots | Place the note and frame or block and labels at the stored point and angle.                                                |
 | Legacy leader             | Use its points and dimension-style arrow size. CAD suppresses an arrow on a first segment shorter than twice that size.    |
 | Insert                    | Draw the block and visible attributes in their stored places, including constants for every insert.                        |
 | Solid or hatch            | Filled outline or stored pattern lines                                                                                     |
-| 3D solid, region or body  | Plan edges from `edgesInPlan`                                                                                              |
+| 3D solid, region or body  | Edges seen in plan                                                                                                         |
 | OLE frame                 | Static bitmap if available. Workbooks and damaged, unsupported or oversized pictures get outlines and approximation notes. |
 
 The picture uses stored entity linetype scales, layer true colors and custom papers.
@@ -763,10 +755,10 @@ The picture uses stored entity linetype scales, layer true colors and custom pap
 
 Labels start at `at`. The renderer fits `fit` and `aligned` text between the two points.
 
-| Unknown font  | Replacement for drawing and measurement    |
-| ------------- | ------------------------------------------ |
-| Style or `\f` | `nearestFont` selects a member of `FONTS`. |
-| `\F`          | The surrounding SHX face or `simplex.shx`  |
+| Unknown font  | Replacement for drawing and measurement   |
+| ------------- | ----------------------------------------- |
+| Style or `\f` | The nearest [measured font](text.md)      |
+| `\F`          | The surrounding SHX face or `simplex.shx` |
 
 An edit can retain a font code exactly as used in file text. A style naming that font alone is
 insufficient. See [Editing a firm's drawing](editing.md).
@@ -779,63 +771,46 @@ insufficient. See [Editing a firm's drawing](editing.md).
 
 ### Inspect missing or approximate output
 
-Call `readPicture(read, options)` for the same `svg` plus `notes`, `pieces` and `defs`.
-
-1. Check `notes` for substitute fonts, omitted kinds from `other` or `unread.entities` and
-   estimates such as mirrored text or a slanted image.
-2. Look in `pieces` for a `PictureRun` per space, including each viewport's model view. A fragment
-   represents a visible top-level entity. `drawOrder` comes first, then remaining file order.
-3. Use each fragment's `index` in `entities`, `handle`, `svg` and definition IDs. Reassemble with
-   `joinPicture(pieces, defs)`.
-
-IDs use viewport and entity handles, or the image file. You can combine unchanged fragments across
-pictures. Equivalent handle spellings still identify the same fragment after an edit.
-
-### Inspect the drawing behind the picture
-
-`pictureDrawing(read, options)` gives the `Drawing`, entity origins and handles, and notes. Supply
-`file` and the exact stored `layout` spelling for the same field substitutions. Without `layout`
-every field uses its saved value.
-
-Use this representation for pictures and text checks. It can carry information such as custom
-paper only `toSVG` understands. **`toDXF` cannot reconstruct the original file from this
-drawing.**
+Check `notes` in the report for substitute fonts, omitted kinds and estimates such as mirrored text
+or a slanted image.
 
 ## What a sheet shows
 
-Load `geometry` to find sheet labels, identify the nearest object to a paper point or locate the
-part of an external file to load.
+`tsdraft shows` finds the labels of a sheet, or the nearest object to a point on the paper.
 
-```ts
-import { nearPoint, sheetShows, xrefAreas } from "tsdraft";
-
-const sheet = await readDXF(createReadStream("A-102.dxf"), { geometry: true });
-const model = await readDXF(createReadStream("FLOOR PLAN.dxf"), { geometry: true });
-const xrefs = { "FLOOR PLAN": model };
-
-// The sheet's paper, and what each viewport that is on shows of model space.
-sheetShows(sheet, "A-102", { xrefs })?.entities.filter((e) => e.text?.startsWith("NOTE"));
-// What is within a quarter inch of a point on the paper, nearest first.
-nearPoint(sheet, [12.5, 8], { sheet: "A-102", within: 0.25, xrefs })?.entities[0]?.handle;
-// The parts of the model the sheet shows, in the model's coordinates.
-xrefAreas(sheet, "A-102", "FLOOR PLAN");
+```sh
+# The sheet's paper, and what each viewport that is on shows of model space.
+tsdraft shows A-102.dxf --sheet A-102 --xref "FLOOR PLAN=FLOOR PLAN.dxf"
+# What is within a quarter inch of a point on the paper, nearest first.
+tsdraft shows A-102.dxf --sheet A-102 --near 12.5,8 --within 0.25
 ```
 
 ### Choose the coordinate system
 
-| Query                                                     | Result                                                                                                              |
-| --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `sheetShows(read, layout, { xrefs })`                     | Paper first, then visible model entities per active viewport. Boxes in paper coordinates.                           |
-| `spaceShows(read, { layout?, xrefs })`                    | Model space or layout paper alone, in its own coordinates                                                           |
-| `nearPoint(read, at, { sheet \| layout, within, xrefs })` | Boxes within the given distance, nearest first. Smaller boxes win ties. The grid index is reused for later queries. |
+| Command or call         | Result                                                                                   |
+| ----------------------- | ---------------------------------------------------------------------------------------- |
+| `--sheet NAME`          | Paper first, then visible model entities per active viewport. Boxes in paper coordinates |
+| `--layout NAME`         | Layout paper alone, in its own coordinates                                               |
+| Neither                 | Model space alone                                                                        |
+| `--near X,Y --within D` | Boxes within the given distance, nearest first. Smaller boxes win ties                   |
 
-The first query above finds labels beginning with `NOTE`. The next returns the nearest handle
-within 0.25 paper units of `[12.5, 8]` if one exists.
+In an edit file, the same questions are calls. `xrefs` is the third parameter of `edit`.
+
+```blood
+let sheet = ShownOptions { layout: .Some("A-102"), sheet: true }
+for hit in read.shown(sheet, xrefs)?.entities {
+    if hit.xrefs.is_empty() && hit.text is .Some(text) && text.starts_with("NOTE") {
+        e.erase([hit.handle.clone()])?
+    }
+}
+let close = NearOptions { layout: .Some("A-102"), sheet: true, within: 0.25 }
+let nearest = read.near(xy(12.5, 8.0), close, xrefs)?
+```
 
 ### Follow inserts and references
 
-Pass each reference by name in `xrefs`, or as `{ read, xrefs }` for nested attachments. The walk
-follows inserts and respects the host's `XREF|LAYER` state.
+Name each reference with `--xref`. The walk follows inserts and respects the host's `XREF|LAYER`
+state.
 
 - Skip off, frozen, viewport-frozen and nonplotting layers.
 - Apply viewport rectangles, `clipBy` outlines and insert `clip` boundaries.
@@ -844,56 +819,16 @@ follows inserts and respects the host's `XREF|LAYER` state.
 
 ### Read just the relevant xref areas
 
-`xrefAreas(read, layout, xref)` returns boxes in the reference's own coordinates. It maps each
-viewport back through top-level model inserts and arrays, then trims to non-inverted insert clips.
-Inactive viewports count because an edit can turn them on.
+`read.xref_areas(name, .Sheet(layout))` returns boxes in the reference's own coordinates. It maps
+each viewport back through top-level model inserts and arrays, then trims to non-inverted insert
+clips. Inactive viewports count because an edit can turn them on.
 
-For a nested attachment, pass those boxes instead of a layout name. The host sheet determines the
-areas even if the intermediate file has no layouts.
-
-```ts
-const plans = xrefAreas(host, "Sheet 1", "PLANS");
-const details = xrefAreas(plansRead, plans, "DETAILS");
-```
+For a nested attachment, pass those boxes as `.Areas(boxes)` instead of a layout name. The host
+sheet determines the areas even if the intermediate file has no layouts.
 
 These boxes cover model inserts only. Read the whole reference if a block or paper also inserts
 it. More than 1,024 boxes collapse to one enclosure.
 
-**Check `capped` before treating a result as complete.** Each walk stops at `QUESTION_LIMITS`
-(100,000 entities and 4,000,000 insert steps). Bounds use the same extents as the picture,
-including `measureText` for labels.
-
-## Readers of other formats
-
-An installed package can supply a reader for another format or override the built-in DWG reader.
-It names the module in its `package.json`.
-
-```json
-{ "tsdraft": { "readers": { ".dwg": "./dist/read.js" } } }
-```
-
-### Implement the reader
-
-Export `readDrawingFile(chunks, name, options)` of type `ReadDrawingFile`. Accept an
-`AsyncIterable<Uint8Array>`, filename without folders and the `ReadOptions` accepted by `readDXF`.
-Return a promise of a `DrawingRead` with the same fields.
-
-To support `only`, call `partFilter` with three inputs.
-
-1. The inventory without geometry.
-2. The requested `only` selection.
-3. Counts of fields the picture can substitute per `MTEXT`, keyed by uppercase handle.
-
-The filter chooses layouts and model entities and allows 255 characters per substituted field when
-deciding whether text can reach an area.
-
-### Verify the result
-
-`checkDrawingRead(value)` returns field paths for problems and an empty list for valid plain data.
-Set `format` to the version your reader implements.
-
-The CLI also accepts legacy format 0. Before validation it renames a mark's `shape` to `glyph` and
-a text style's `shapes` to `glyphFile`. It skips other unsupported formats.
-
-The library imports no external readers. The [CLI](command.md#reading-drawing-files) discovers
-readers and limits the resources available to each read.
+**Check `capped` before treating a result as complete.** Each walk stops at 100,000 entities and
+4,000,000 insert steps. Bounds use the same extents as the picture, including measured widths for
+labels.
