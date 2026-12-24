@@ -219,7 +219,7 @@ the same text. For the example above, the first render says:
 plan.blood: drawn in 2.5 s. First render, nothing to compare with
 model, 100 x 143.3125 ft, 5 entities  out/plan.png
 problems: 1
-  warning zero-length: line #4: the line has no length  plan.blood:17
+  warning zero-length: line #walk: the line has no length  plan.blood:17
 ```
 
 ### 2. Read what changed
@@ -233,7 +233,7 @@ model
   changed   line on A-BLDG #walk to 50,25 was 50,30  plan.blood:17
   picture   out/plan.changed.png
 problems: 0 new, 1 fixed, 0 as before
-  fixed     warning zero-length: line #4: the line has no length  plan.blood:17
+  fixed     warning zero-length: line #walk: the line has no length  plan.blood:17
 ```
 
 **Compare the list with what you meant to do.** An extra line is a side effect: a note
@@ -247,13 +247,13 @@ in the line of your file that drew it.
   entity an `id` to follow it for certain.
 - `new` problems came with this save. Fix them before you go on.
 
-If the first line says `not built`, the line under it is the problem with its place. Fix it and
-render again. Nothing is lost: the next good render compares with the last good one.
+If the first line says `not built`, the lines under it are the problems with their places. Fix them all
+and render again. Nothing is lost: the next good render compares with the last good one.
 
 ### 3. Look at the picture
 
-Open the `picture` under each place, or look at the images that come with the `render` tool. The
-left half is before and the right half after, and only the changed area is drawn. On a first render,
+Open the `picture` under each place, or look at the images that come with the `render` tool. It
+shows the changed area before and after, with an orange box around each change. On a first render,
 open each sheet and then model space.
 
 The text says what the drawing holds. Only the picture shows whether it reads well. Look for text

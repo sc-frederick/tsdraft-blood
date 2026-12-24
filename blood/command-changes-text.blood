@@ -30,12 +30,25 @@ priv fn told_names(names: [str], what: str, most: u64 = 8) -> str {
     if names.len() > most { "$list and ${told_count(names.len()-most,"more $what")}" } else { list }
 }
 
+// The checks number the entities of a list. An author knows one by the id they gave it.
+priv fn told_named(d: std.json.DocNode) -> str {
+    let text = cad_str(d,"message")
+    let id = cad_str(d,"id")
+    let kind = cad_str(d,"kind")
+    if id.is_empty() || kind.is_empty() || !cad_field(d,"entity").is_number() { return move text }
+    let numbered = "$kind #${model_number(cad_num(d,"entity"))}"
+    let at = text.find(numbered) ?? return move text
+    let end = at+numbered.len()
+    if end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { return move text }
+    "${text[0..at]}$kind #$id${text[end..text.len()]}"
+}
+
 priv fn told_problem(d: std.json.DocNode, cwd: str) -> str {
     let where = ""
     if !cad_str(d,"layout").is_empty() { where.push(" on ${cad_str(d,"layout")}") }
     if !cad_str(d,"block").is_empty() { where.push(" in block ${cad_str(d,"block")}") }
     let site = if d.get("call") is .Some(call) && call.is_object() { "  ${brief_at(call,cwd)}" } else { "" }
-    "${cad_str(d,"severity")} ${cad_str(d,"rule",cad_str(d,"code"))}$where: ${told_line(cad_str(d,"message"))}$site"
+    "${cad_str(d,"severity")} ${cad_str(d,"rule",cad_str(d,"code"))}$where: ${told_line(told_named(d))}$site"
 }
 
 priv fn told_nodes(list: std.json.DocNode) -> Vec<str> {
@@ -100,6 +113,12 @@ priv fn told_summary(rows: [ChangeRow], by_layer: bool) -> Vec<(str,str,u64)> {
     move out
 }
 
+// A layer named by a number alone, such as 0, reads as a count.
+priv fn told_layer(name: str) -> str {
+    for c in name.chars() { if c < '0' || c > '9' { return name.clone() } }
+    if name.is_empty() { "" } else { "layer $name" }
+}
+
 priv fn told_place(mut out: str, p: ChangedPlace, mut left: u64, cwd: str) {
     let rows = p.place.rows
     if rows.is_empty() { out.push("${p.place.name}\n  ${p.why}\n") }
@@ -109,7 +128,7 @@ priv fn told_place(mut out: str, p: ChangedPlace, mut left: u64, cwd: str) {
         let rest = 0u64
         for i in 0..summary.len() {
             if i >= TOLD_ROWS { rest += summary[i].2; continue }
-            out.push("  ${summary[i].0}: ${summary[i].1}\n")
+            out.push("  ${told_layer(summary[i].0)}: ${summary[i].1}\n")
         }
         if rest > 0 { out.push("  ${told_count(summary.len()-TOLD_ROWS,"more layer")}: ${told_count(rest,"change")}\n") }
     } else if rows.len() > left {
@@ -119,7 +138,7 @@ priv fn told_place(mut out: str, p: ChangedPlace, mut left: u64, cwd: str) {
         out.push("${p.place.name}\n")
         for i in 0..rows.len() {
             let r = rows[i]
-            let layer = if r.layer.is_empty() { "" } else { " on ${r.layer}" }
+            let layer = if r.layer.is_empty() { "" } else { " on ${told_layer(r.layer)}" }
             let text = if r.text.is_empty() { "" } else { " ${told_line(r.text,240)}" }
             let site = if p.sites[i].is_empty() { "" } else { "  ${p.sites[i]}" }
             out.push("  ${r.change}${"          "[r.change.len()..10]}${r.kind}$layer$text${if r.guess { " (guess)" } else { "" }}$site\n")
@@ -202,12 +221,29 @@ priv fn told_files(mut out: str, outputs: std.json.DocNode, cwd: str) {
     for why in said { out.push("no PNG of some pictures, see their SVG: ${told_line(why)}\n") }
 }
 
-priv fn told_check(mut out: str, check: std.json.DocNode, cwd: str) {
+priv fn told_site(at: std.json.DocNode) -> str {
+    if cad_str(at,"file").is_empty() { "" } else { "${cad_str(at,"file")}:${cad_num(at,"line")}:${cad_num(at,"column")}" }
+}
+
+// `told` are the places of the compile errors already given.
+priv fn told_check(mut out: str, check: std.json.DocNode, cwd: str, told: [str]) {
     let list = cad_field(check,"diagnostics")
     if cad_bool(check,"ok") { out.push("check: no compile errors\n"); return }
     if !cad_str(cad_field(check,"error"),"message").is_empty() { out.push("check: ${told_line(cad_str(cad_field(check,"error"),"message"))}\n") }
-    out.push("check: ${told_count(list.len(),"problem")}\n")
-    told_problems(mut out,told_nodes(list),"",cwd)
+    let more: Vec<str> = []
+    let it = list.elems()
+    while it.next(list) is .Some(d) {
+        let site = told_site(d)
+        if !site.is_empty() && lint_has(told,site) { continue }
+        // The check names a place in the row itself.
+        let row = DxJson {}
+        for key in ["severity","code","message"] { if d.get(key) is .Some(v) { row.put(key,standard_raw(v)) } }
+        if !site.is_empty() { row.put("call",standard_raw(d)) }
+        more.push(row.json())
+    }
+    if more.is_empty() { out.push("check: no others found\n"); return }
+    out.push("check: ${told_count(more.len(),if told.is_empty() { "problem" } else { "other problem" })}\n")
+    told_problems(mut out,more,"",cwd)
 }
 
 priv fn told_log(mut out: str, log: str) {
@@ -228,11 +264,12 @@ priv fn told_failure(mut out: str, r: std.json.DocNode, cwd: str) {
     let count = list.len()+(if named { 0 } else { 1 })
     out.push("not built, ${told_count(count,"problem")}\n")
     if !named {
-        let at = if cad_field(e,"file").is_null() || cad_field(e,"line").is_null() { "" } else { "${brief_at(e,cwd)}  " }
+        let at = if cad_field(e,"file").is_null() || cad_field(e,"line").is_null() { "" } else { "  ${brief_at(e,cwd)}" }
         let code = cad_str(e,"code")
-        out.push("  $at${if code.is_empty() { "" } else { "$code: " }}${told_line(message,1500)}\n")
+        out.push("  error${if code.is_empty() { "" } else { " $code" }}: ${told_line(message,1500)}$at\n")
     }
     told_problems(mut out,list,"",cwd)
+    if cad_bool(e,"cut") { out.push("  There may be more. The search for others took too long\n") }
 }
 
 /// The lines for one render's report, which is the JSON that --json prints.
@@ -244,7 +281,14 @@ priv fn render_told(report: str, changed: Option<Changed>, cwd: str, ms: f64, tr
     let outputs = cad_field(r,"outputs")
     if !cad_bool(r,"ok") {
         told_failure(mut out,r,cwd)
-        if r.get("check") is .Some(check) && check.is_object() { told_check(mut out,check,cwd) }
+        if r.get("check") is .Some(check) && check.is_object() {
+            let told: Vec<str> = [told_site(cad_field(r,"error"))]
+            for raw in told_nodes(cad_field(r,"diagnostics")) {
+                let doc = std.json.Doc.parse(raw) ?? continue
+                told.push(told_site(cad_field(doc.root(),"call")))
+            }
+            told_check(mut out,check,cwd,told)
+        }
         told_files(mut out,outputs,cwd)
         told_log(mut out,cad_str(r,"log"))
         return move out
@@ -261,7 +305,11 @@ priv fn render_told(report: str, changed: Option<Changed>, cwd: str, ms: f64, tr
         for p in c.places { rows += p.place.rows.len() }
         let since = if c.ago is .Some(ago) { "since the last render, ${told_ago(ago)}" } else { "from the drawing it edits" }
         if rows > 0 { out.push(". ${told_count(rows,"change")} $since\n") }
-        else if c.places.is_empty() { out.push(". Nothing changed $since\n") }
+        else if c.places.is_empty() {
+            let paths: Vec<str> = []
+            for path in c.earlier { paths.push(told_path(path,cwd)) }
+            out.push(". Nothing changed $since${if paths.is_empty() { "" } else { ". The change before that is still in ${std.text.join(paths,", ")}" }}\n")
+        }
         else { out.push(". The same data $since, but ${told_count(c.places.len(),"picture")} changed\n") }
         if !c.places.is_empty() { told_changes(mut out,c,cwd) }
     } else if tracked { out.push(". First render, nothing to compare with\n") } else { out.push("\n") }
@@ -290,7 +338,7 @@ priv fn render_told(report: str, changed: Option<Changed>, cwd: str, ms: f64, tr
         out.push("problems: ${list.len()}\n")
         told_problems(mut out,list,"",cwd)
     }
-    if r.get("check") is .Some(check) && check.is_object() { told_check(mut out,check,cwd) }
+    if r.get("check") is .Some(check) && check.is_object() { told_check(mut out,check,cwd,[]) }
     told_files(mut out,outputs,cwd)
     told_log(mut out,cad_str(r,"log"))
     move out

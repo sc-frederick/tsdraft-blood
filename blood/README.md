@@ -315,11 +315,12 @@ The standalone renderer takes explicit reference and asset maps. Pass a JSON
 map with `--xrefs FILE` and a JSON object with `--assets FILE`. A reference may
 wrap the model in `drawing` and supply its own nested `xrefs` and media.
 The renderer checks supplied media before drawing and reports substitutions
-without changing the authored model or CAD exports. By default it opens
-only the files on the command line.
+without changing the authored model or CAD exports.
 
-Pass `--project-dir DIR` to `render` or `dev` to look up local media on a
-POSIX filesystem. Keep the drawing inside this directory. For example,
+`render` and `dev` find the images, PDF pages, shapes and xrefs of a drawing
+by their paths from its folder. Pass `--project-dir DIR` to read none outside
+DIR, as the MCP server does with the folder it started in. Keep the drawing
+inside this directory. For example,
 
 ```sh
 "$cli" render plans/permit.json --project-dir . --pdf --out out
@@ -327,9 +328,9 @@ POSIX filesystem. Keep the drawing inside this directory. For example,
 ```
 
 Images, PDF page sizes, prerendered `file.pdf.page1.png` pages and SHX shapes
-are resolved relative to each drawing. Add `--project-xrefs` to discover
-DXF and DWG attachments under that directory. Paths in a drawing cannot
-select files outside the project. An explicit
+are resolved relative to each drawing. With `--project-dir`, add
+`--project-xrefs` to discover DXF and DWG attachments under that directory. Paths in a drawing cannot
+then select files outside the project. An explicit
 `--assets` entry wins for its image or PDF page. A supplied SHX map replaces
 the whole discovered map so its alias indices stay valid.
 
@@ -349,7 +350,7 @@ For automatic discovery use `--project-dir DIR --project-xrefs` with the
 original DXF or DWG, or with an edit module. The first matching file for
 each reference name wins, starting with direct attachments. Windows path
 separators work on POSIX. An absolute CAD path can supply a basename beside
-its parent drawing. Discovery skips symlinks, cycles and nested overlays.
+its parent drawing. Discovery follows a link only to a file inside the project, and skips cycles and nested overlays.
 Choose one source for CAD references per command.
 
 ### Run a trusted drawing program
