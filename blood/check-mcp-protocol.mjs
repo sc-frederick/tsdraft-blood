@@ -7,7 +7,7 @@ const file = { uri, size: 9012, digest: "example", text: "Я 🏠\n".repeat(1600
 const skill = { uri, frontmatter: { name: "draft" }, resources: [{ uri, size: file.size }] };
 
 const host = {
-  serverInfo: { name: "tsdraft", version: "0.9.1-blood" },
+  serverInfo: { name: "tsdraft", version: "0.9.2-blood" },
   feedback: false,
   instructions: "Make drawings\n" + "a".repeat(9300),
   tools: () => [{ name: "render" }, { name: "execute" }],
