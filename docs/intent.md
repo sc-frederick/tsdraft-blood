@@ -37,8 +37,8 @@ The warning identifies `house` and `side: 0`, the front line. Subtract `provided
    with `rect` or `polyline(points, closed: true)`.
 2. List the IDs in `property` and `footprints`. Matching ignores case. An ID repeated in one
    setback is checked once.
-3. Supply `distance` in the same drawing units as the points. The `units` label does not convert
-   it. Use `.Uniform(10.0)` for all sides or `.PerSide([...])` for one per side in order.
+3. Supply `distance` in the same drawing units as the points. `units` does not convert it.
+   Use `.Uniform(10.0)` for all sides or `.PerSide([...])` for one per side.
 
 ### Match a distance to a side
 

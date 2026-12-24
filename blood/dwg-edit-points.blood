@@ -1,0 +1,238 @@
+// New points of the records a stretch or a vertices statement changes in part,
+// as the read of them says. edit-points.ts is the reference.
+namespace tsdraft
+
+// An entity given new points: its record, its statement, and the entity as the
+// read holds it before and after.
+pub struct DePointed { at: u64, statement: u64, was: str, now: str }
+
+priv fn de_own(p: GeoPoint, face: f64) -> GeoPoint { GeoPoint { x:if face == -1.0 { -p.x } else { p.x },y:p.y } }
+
+priv fn de_pairs(n: std.json.DocNode) -> Vec<GeoPoint> {
+    let out: Vec<GeoPoint> = []
+    let it = n.elems()
+    while it.next(n) is .Some(p) { out.push(cad_pair(p)) }
+    out
+}
+
+// The bulge of each side, 0 where the read gives none, and of a side past the last.
+priv fn de_bulges(e: std.json.DocNode, count: u64, sides: u64, face: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let list = cad_field(e,"bulges")
+    let it = list.elems()
+    for i in 0..count {
+        let b = if it.next(list) is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+        out.push(if i < sides { face*b } else { 0.0 })
+    }
+    out
+}
+
+// A light polyline's points and bulges (20.4.85), of the same count or another.
+priv fn de_run_pointed(mut r: DgValue, e: std.json.DocNode) -> str {
+    let flag = r.bits("flag")
+    let face = if (flag & 1) != 0 { r.face() } else { 1.0 }
+    if face == 0.0 { return "the LWPOLYLINE is not in the plan's plane" }
+    let points = de_pairs(cad_field(e,"points"))
+    let n = points.len()
+    let was = r.n("pointCount")
+    if was == 0.0 { return "the LWPOLYLINE holds no vertices" }
+    if n.to_f64() != was && ((flag & 1024) != 0 || (flag & 32) != 0) {
+        return "the LWPOLYLINE holds widths or ids of each vertex, which another count of vertices would part from them"
+    }
+    let bulges = de_bulges(e,n,if cad_bool(e,"closed") { n } else { n-1 },face)
+    let bulged = (flag & 16) != 0
+    for b in bulges { if b != 0.0 { bulged = true } }
+    let i = r.at_list("points")
+    r.children[i].children = []
+    for k in 0..n {
+        let p = de_own(points[k],face)
+        let v = DgValue {}
+        v.put_n(if k == 0 { "x" } else { "dx" },p.x)
+        v.put_n(if k == 0 { "y" } else { "dy" },p.y)
+        r.children[i].children.push(move v)
+    }
+    r.put_n("pointCount",n.to_f64())
+    if bulged {
+        r.put_n("flag",(flag | 16).to_f64())
+        r.put_n("bulgeCount",n.to_f64())
+        let k = r.at_list("bulges")
+        r.children[k].children = []
+        for b in bulges { r.children[k].children.push(DgValue { x:b }) }
+    }
+    ""
+}
+
+// An arc's center, radius and angles in radians (20.4.18), seen from above.
+priv fn de_arc_pointed(mut r: DgValue, e: std.json.DocNode) -> str {
+    if r.face() != 1.0 { return "the ARC is not seen from above, +Z" }
+    let c = cad_point(e,"center")
+    let i = r.find("center")
+    if i < r.children.len() { r.children[i].x = c.x; r.children[i].y = c.y }
+    r.put_n("radius",cad_num(e,"radius"))
+    r.put_n("startAngle",cad_num(e,"start")*std.f64.PI/180.0)
+    r.put_n("endAngle",cad_num(e,"end")*std.f64.PI/180.0)
+    ""
+}
+
+// A hatch's loops (20.4.75): a polyline path's points, or a path of lines' ends.
+priv fn de_hatch_pointed(mut r: DgValue, e: std.json.DocNode) -> str {
+    if r.face() != 1.0 { return "the HATCH is not seen from above, +Z" }
+    let loops = cad_field(e,"loops")
+    let at = r.at_list("paths")
+    if r.children[at].children.len() != loops.len() { return "the HATCH holds another number of loops than its read" }
+    let it = loops.elems()
+    for path in mut r.children[at].children {
+        let run = it.next(loops) ?? loops
+        let points = de_pairs(cad_field(run,"points"))
+        let n = points.len()
+        let k = path.find("points")
+        if k < path.children.len() {
+            if path.children[k].children.len() != n { return "a polyline loop holds another number of points than its read" }
+            let bulged = path.is("bulged",1.0)
+            let bulges = de_bulges(run,n,n,1.0)
+            for i in 0..n {
+                path.children[k].children[i].put_xy("point",points[i].x,points[i].y)
+                if bulged { path.children[k].children[i].put_n("bulge",bulges[i]) }
+                else if bulges[i] != 0.0 { return "a polyline loop with no bulges would take one" }
+            }
+            continue
+        }
+        let j = path.at_list("edges")
+        if path.children[j].children.len() != n { return "a loop holds another number of sides than its read" }
+        let first = GeoPoint { x:0.0,y:0.0 }
+        let end = first
+        for i in 0..n {
+            let edge = std.mem.replace(mut path.children[j].children[i],DgValue {})
+            if !edge.is("type",1.0) {
+                return "a loop of the HATCH holds an edge that is not a line: move the hatch whole, or erase it and draw it again"
+            }
+            let start = edge.point("start")
+            let stop = edge.point("end")
+            if i == 0 { first = start }
+            if (i > 0 && ((end.x-start.x).abs() > 1e-6 || (end.y-start.y).abs() > 1e-6)) ||
+                (i == n-1 && ((stop.x-first.x).abs() > 1e-6 || (stop.y-first.y).abs() > 1e-6)) {
+                return "a line in a loop of the HATCH does not end at the next line's start: move the hatch whole, or erase it and draw it again"
+            }
+            end = stop
+            let next = points[(i+1)%n]
+            edge.put_xy("start",points[i].x,points[i].y)
+            edge.put_xy("end",next.x,next.y)
+            path.children[j].children[i] = move edge
+        }
+    }
+    ""
+}
+
+// A heavy polyline's vertex records, each of which takes its point.
+priv fn de_heavy_pointed(mut f: DeFile, i: u64, s: u64, r: DgValue, e: std.json.DocNode) -> str fails { DrawingError } {
+    let flat = f.doc.kinds[i] == 15
+    let vertices = f.targets(i,r,"vertices")
+    let face = r.face()
+    let points = de_pairs(cad_field(e,"points"))
+    let sides = if cad_bool(e,"closed") { points.len() } else { points.len()-1 }
+    let bulges = de_bulges(e,points.len(),sides,face)
+    let bulged = false
+    for b in de_bulges(e,points.len(),sides,1.0) { if b != 0.0 { bulged = true } }
+    if (if flat { r.bits("flags") & 6 } else { r.bits("splineFlags") }) != 0 { return "the heavy polyline is fitted, by a curve or a spline" }
+    if !flat && bulged { return "a 3D polyline holds no bulges" }
+    if vertices.len() != points.len() { return "the heavy polyline holds another number of vertex records than it is given points" }
+    for k in 0..vertices.len() {
+        let slot = f.touch(vertices[k],"The stretch",s)?
+        let p = de_own(points[k],face)
+        let at = f.changed[slot].rec.find("point")
+        if at < f.changed[slot].rec.children.len() {
+            f.changed[slot].rec.children[at].x = p.x
+            f.changed[slot].rec.children[at].y = p.y
+        }
+        if flat { f.changed[slot].rec.put_n("bulge",bulges[k]) }
+    }
+    ""
+}
+
+// Gives each record its new points. What depends on one is checked as a
+// move's is, but a dimension that names it, which only its erasure lets go.
+priv fn de_give_points(mut f: DeFile, a: std.json.DocNode, index: LeIndex, read: std.json.DocNode, list: Vec<DePointed>, gone: DeGone) fails { DrawingError } {
+    let given: std.BTreeMap<u64,u64> = std.BTreeMap.new()
+    for p in list {
+        if gone.by.get_cloned(p.at) is .Some(s) { fail de_error("${f.hex(p.at)} is given new points and erased by statement $s",p.statement) }
+        given.insert(p.at,p.statement)
+    }
+    let statements = cad_field(a,"statements")
+    for p in list {
+        let i = p.at
+        let n = p.statement
+        let s = statements.at(n) ?? fail drawing_error("Missing edit statement")
+        let stretch = cad_str(s,"kind") == "stretch"
+        f.check_block(i,n,if stretch { "stretches" } else { "sets the vertices of" })?
+        let slot = f.touch(i,"The stretch",n)?
+        let r = f.changed[slot].rec.clone()
+        let kind = f.kind(i)
+        for t in f.targets(i,r,"reactors") {
+            let k = f.kind(t)
+            if k == "DIMASSOC" {
+                let lets = if f.measured(t) is .Some(d) { gone.has(d) } else { false }
+                if !lets { fail de_error("The ${f.what(i)} is named by an associative dimension, whose measurement would change: erase the dimension, or leave it",n) }
+            } else if k == "HATCH" {
+                if f.why(t)?.is_empty() && f.was(t)?.is("associative",1.0) && given.get_cloned(t) != .Some(n) && !gone.has(t) {
+                    fail de_error("The ${f.what(i)} bounds the associative ${f.what(t)}, which the same statement does not stretch or the edit erase",n)
+                }
+            } else if k.starts_with("ACDBASSOC") {
+                fail de_error("The ${f.what(i)} is held by the $k ${f.hex(t)} of an associative network, which no edit changes",n)
+            }
+        }
+        let doc = read_json(p.now)?
+        let e = doc.root()
+        let shape = cad_str(e,"kind")
+        let why = ""
+        if stretch && (kind == "LINE" || kind == "SOLID" || kind == "TRACE") {
+            if kind != "LINE" && r.face() != 1.0 { why = "the $kind is not seen from above, +Z" }
+            else {
+                let w = ReadBox {}
+                w.points(cad_field(s,"window"))
+                let t = de_shift(cad_point(s,"by"))
+                t.window = .Some(w)
+                why = de_transform(mut r,kind,f.doc.kinds[i].to_u64(),t,.None)?
+            }
+        } else if kind == "LWPOLYLINE" && shape == "polyline" { why = de_run_pointed(mut r,e) }
+        else if kind == "ARC" && shape == "arc" { why = de_arc_pointed(mut r,e) }
+        else if (f.doc.kinds[i] == 15 || f.doc.kinds[i] == 16) && shape == "polyline" { why = de_heavy_pointed(mut f,i,n,r,e)? }
+        else if kind == "HATCH" && shape == "hatch" {
+            if cad_bool(e,"associative") { why = de_bounded(f,i,n,r,p,index,read,given)? }
+            if why.is_empty() { why = de_hatch_pointed(mut r,e) }
+        } else { why = "a $kind is not given new points by this version of tsdraft" }
+        if !why.is_empty() { fail de_error("The stretch of the ${f.what(i)}: $why",n) }
+        f.changed[slot].rec = move r
+    }
+}
+
+// Each loop of an associative hatch is the copy of its one boundary: a
+// polyline the same statement stretches, or one it leaves with the loop.
+priv fn de_bounded(f: DeFile, i: u64, s: u64, r: DgValue, p: DePointed, x: LeIndex, read: std.json.DocNode, given: std.BTreeMap<u64,u64>) -> str fails { DrawingError } {
+    let was = read_json(p.was)?
+    let now = read_json(p.now)?
+    let before = cad_field(was.root(),"loops")
+    let after = cad_field(now.root(),"loops")
+    let refused = "an associative hatch is stretched only with each boundary, a polyline its loop copies, stretched by the same statement"
+    let paths = r.list("paths")
+    for k in 0..paths.len() {
+        let bounds = f.targets(i,paths[k],"boundaries")
+        if bounds.len() != 1 { return refused }
+        let b = bounds[0]
+        let j = x.handles.get_cloned(f.hex(b)) ?? return refused
+        if x.records[j].kind != "entity" { return refused }
+        let old = before.at(k) ?? return refused
+        let text = read_json(pv_source(read,x.records[j])?)?
+        if cad_str(text.root(),"kind") != "polyline" { return refused }
+        if given.get_cloned(b) != .Some(s) {
+            if given.contains(b) { return refused }
+            let run = after.at(k) ?? return refused
+            // The loop as it was, which is closed.
+            let patch = PvPatch {}
+            patch.put("closed","true")
+            let whole = read_json(patch.apply(old))?
+            if !xf_same(run,whole.root())? { return refused }
+        }
+        if !xf_same(old,text.root())? { return refused }
+    }
+    ""
+}

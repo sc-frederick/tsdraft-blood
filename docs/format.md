@@ -1,8 +1,9 @@
 # The Drawing format
 
 A drawing is plain data. Its JSON holds units, layers, linetypes, text styles and entities. The
-builder makes it, and every check and writer works from it. The field names below are those of the
-JSON, which are the builder's options in camel case.
+builder makes it, and every check and writer works from it.
+
+The field names below are those of the JSON, which are the builder's options in camel case.
 
 `tsdraft render plan.blood --drawing-json` saves it as `out/plan.drawing.json`. `tsdraft render`
 draws that file again, and `tsdraft write`, `write-dwg`, `plot`, `svg` and `lint` take it too.
@@ -30,8 +31,9 @@ layouts.
 | `dxf`       | DXF version for output                                      |
 
 The checks identify invalid values by path. The `format` rule covers unsupported versions, unknown
-`kind` values, lists that aren't arrays and missing, unexpected or mistyped fields. For example,
-`entities[3]: unknown field "thickness"`. A drawing with an error isn't written.
+`kind` values, lists that aren't arrays and missing, unexpected or mistyped fields.
+
+For example, `entities[3]: unknown field "thickness"`. A drawing with an error isn't written.
 
 ### Fields omitted at defaults
 
@@ -315,5 +317,7 @@ affected entity.
 ### Trace a failed call
 
 When a drawing call breaks a rule, the build fails with one diagnostic: its `rule`, a message and
-the file and line of the call. That is the first call that was refused. Nothing after it was drawn,
+the file and line of the call.
+
+That is the first call that was refused. Nothing after it was drawn,
 so other problems can follow once it is fixed.

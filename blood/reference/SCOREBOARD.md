@@ -5,11 +5,11 @@ Each track keeps its own row. Cases are test cases ported, failing in Blood, and
 | Track           | Done | Failing | Left        | Notes                                                  |
 | --------------- | ---- | ------- | ----------- | ------------------------------------------------------ |
 | 1 reference     | 0    | 0       | 225 scripts | Harness and capture work. `check-*.mjs` not yet ported |
-| 2 drawing-tests | 549  | 149     | 15          | By case in [DRAWING-TESTS.md](DRAWING-TESTS.md). Left: `intent` (1), the shape sweep (7 shares), `guide` (3), `docs-prose` (2) and `time-limit` (2) |
+| 2 drawing-tests | 554  | 149     | 10          | By case in [DRAWING-TESTS.md](DRAWING-TESTS.md). Left: `intent` (1), the shape sweep (7 shares) and `time-limit` (2) |
 | 3 reading-tests | 0    | 22      | 387         | None is a Blood test yet. 414 recorded cases replay through `dist/replay`: 392 match TypeScript in every call it can replay, 22 do not. Calls to edit, picture and SVG functions are not replayed yet. All 97 `calls` files pass |
 | 4 builder       | 531  | 29      | 101         | Whole tests, of the 661 replayed for drawing-tests, so not to be added to row 2. Failing: a builder call differs, in form alone. Left: only other tracks' calls differ, or can't be replayed yet (33). [BUILDER-GAPS.md](../BUILDER-GAPS.md) says which and whose |
 | 5 command       |      |         |             |                                                        |
-| 6 agents        |      |         |             |                                                        |
+| 6 agents        | 57   | 0       | 0           | Of 60 cases, 3 are in [DROPPED.md](DROPPED.md). Tests: `mcp-tests` 22, `command-feedback-tests` 13, `command-docs-tests` 5, `docs-loop-tests` 2, and 8 live cases in `mcp-live-tests` that CI runs. It also ported track 2's `guide` (3) and `docs-prose` (2) |
 | 7 examples      | 5    | 0       | 1           | Kitchen, site plan, shower (2) and the 15-sheet plan set. Copperleaf is left |
 | 8 tools         | 2    | 0       | 120 scripts | PNG, install test and preview page done. [SCRIPTS.md](SCRIPTS.md) says what the rest wait for |
 

@@ -1,0 +1,244 @@
+// The bytes of an edited DWG of the 2018 format: which files take an edit, and
+// the copy, in which each record the edit does not change keeps its bytes and
+// each section it does not write keeps its stored pages. edit.ts and
+// container.ts are the reference.
+namespace tsdraft
+
+priv fn de_left_out(name: str) -> bool { name == "AcDb:AppInfo" || name == "AcDb:AppInfoHistory" }
+
+priv fn de_rebuilt(name: str) -> bool {
+    match name {
+        "AcDb:AcDbObjects" | "AcDb:Handles" | "AcDb:Header" | "AcDb:Classes" | "AcDb:ObjFreeSpace" => true,
+        _ => false
+    }
+}
+
+// Why no edit takes the file, or an empty text.
+pub fn DeFile.refusal(f: DeFile) -> str {
+    if f.file.version != 32 {
+        return "The file is of the format ${"AC10${f.file.version}"}, and an edit writes only the 2018 format, AC1032"
+    }
+    if !f.file.header_ok { return "The file header's CRC does not match" }
+    if !f.file.page_map_ok || !f.file.section_map_ok { return "A map page's checksum does not match" }
+    if f.doc.map_bad > 0 { return "A part of the object map has a CRC that does not match" }
+    for s in f.file.parts {
+        // Another program gives 2, for a section that may be encrypted, to one that holds plain data.
+        if s.encrypted != 0 && s.encrypted != 2 { return "The section ${s.name} is encrypted" }
+        if !s.problem.is_empty() && (s.encrypted == 0 || de_rebuilt(s.name)) { return "The section ${s.name} cannot be read: ${s.problem}" }
+        if s.pages.len() != s.named { return "The section ${s.name} lacks pages its map names" }
+        if !s.sound { return "A page of the section ${s.name} has a checksum that does not match" }
+    }
+    for flags in f.doc.flags.view_of() {
+        if (flags & DG_REPLACED) != 0 { continue }
+        if (flags & DG_BROKEN) != 0 { return "The object map names records that overlap or do not read" }
+        if (flags & DG_CRC) != 0 { return "A record's CRC does not match" }
+        if (flags & DG_OTHER_HANDLE) != 0 { return "A record holds another handle than its entry's" }
+    }
+    ""
+}
+
+// What an edit changes in the copy.
+pub struct DeChanges {
+    erased: std.BTreeSet<u64> = std.BTreeSet.new()
+    // Each changed record's bytes, by its place in the document.
+    records: std.BTreeMap<u64,Vec<u8>> = std.BTreeMap.new()
+    // New records and their handles, written after those the file holds.
+    added: Vec<(u64,Vec<u8>)> = []
+    sections: std.BTreeMap<str,Vec<u8>> = std.BTreeMap.new()
+}
+
+@derive(Copy)
+priv struct DeEntry { handle: u64, offset: u64 }
+
+// The copy: the records in the order of their offsets, so a gap the file
+// holds between records closes, then the new ones.
+pub fn DeFile.copy_of(f: DeFile, file: [u8], mut changes: DeChanges) -> std.bytes.Bytes fails { DrawingError } {
+    let why = f.refusal()
+    if !why.is_empty() { fail drawing_error(why) }
+    let source = f.doc.objects.view_of()
+    let objects = std.bytes.Bytes.with_capacity(source.len())
+    objects.push_bytes(source[0..4])
+    let entries: Vec<DeEntry> = []
+    for i in 0..f.count() {
+        if (f.doc.flags[i] & DG_REPLACED) != 0 || changes.erased.contains(i) { continue }
+        entries.push(DeEntry { handle:f.doc.handles[i],offset:objects.len() })
+        if changes.records.get_view(i) is .Some(data) { objects.push_bytes(data.view_of()) }
+        else { objects.push_bytes(source[f.doc.offsets[i]..f.doc.offsets[i]+f.doc.lengths[i]]) }
+    }
+    for (h,data) in changes.added {
+        entries.push(DeEntry { handle:h,offset:objects.len() })
+        objects.push_bytes(data)
+    }
+    if objects.len() > 2000000000 { fail drawing_error("The edit could not be made: the records are larger than a copy holds") }
+    entries.sort_by() { a,b => std.Ord.cmp(a.handle,b.handle) }
+    let input = std.bytes.Bytes.with_capacity(entries.len()*12)
+    for e in entries { input.push_u64_le(e.handle); input.push_u32_le(e.offset.to_u32()) }
+    let map: Vec<u8> = Vec.filled(entries.len()*19+4,0)
+    let n = section_handles(input,mut map.view_of_mut())
+    if n == 0 { fail drawing_error("The edit could not be made: two records of the copy take one handle") }
+    changes.sections.insert("AcDb:AcDbObjects",objects.view_of().to_vec())
+    changes.sections.insert("AcDb:Handles",map.view_of()[0..n].to_vec())
+    if f.file.part("AcDb:ObjFreeSpace") is .Some(s) {
+        // The number of objects, which a map of a handle twice states with each entry.
+        if !changes.sections.contains("AcDb:ObjFreeSpace") && s.data.len() >= 16 && std.bytes.load_u64_le(s.data,8) != entries.len() {
+            let data = s.data.clone()
+            container_words(mut data.view_of_mut(),8,[entries.len().to_u32(),0])
+            changes.sections.insert("AcDb:ObjFreeSpace",move data)
+        }
+    }
+    de_layout(file,f.file,changes.sections)?
+}
+
+@derive(Copy)
+priv struct DePlace { part: u64, first: u64, count: u64, size: u64, again: bool }
+
+// The file laid out: the pages in the order the source holds its sections,
+// then the two maps and the headers.
+priv fn de_layout(file: [u8], source: DgFile, again: std.BTreeMap<str,Vec<u8>>) -> std.bytes.Bytes fails { DrawingError } {
+    let places: Vec<DePlace> = []
+    let room: u64 = 65536
+    for i in 0..source.parts.len() {
+        let s = source.parts[i]
+        if de_left_out(s.name) { continue }
+        let place = DePlace { part:i,first:if s.pages.is_empty() { 0 } else { s.pages[0].number },count:s.pages.len(),size:s.size,again:false }
+        room += 96
+        if again.get_view(s.name) is .Some(data) {
+            if s.page == 0 { fail drawing_error("The edit could not be made: the section ${s.name} states pages of no size") }
+            place.again = true
+            place.size = data.len()
+            place.count = (data.len()+s.page-1)/s.page
+            room += place.count*(2*s.page+256)
+        } else { for p in s.pages { room += p.count+96 } }
+        room += place.count*32
+        if room > CONTAINER_LIMIT { fail drawing_error("The edit could not be made: the copy is larger than one may be") }
+        places.push(place)
+    }
+    places.sort_by() { a,b => if a.first == b.first { std.Ord.cmp(a.part,b.part) } else { std.Ord.cmp(a.first,b.first) } }
+
+    let out: Vec<u8> = Vec.filled(room,0)
+    let stored: Vec<u32> = []
+    let offsets: Vec<u64> = []
+    let magic = container_magic()
+    let at = CONTAINER_FIRST_PAGE
+    for k in 0..places.len() {
+        let place = places[k]
+        let s = source.parts[place.part]
+        places[k].first = stored.len()
+        let pointer = container_pointer(s.name)
+        if pointer != 0 && place.count > 0 { container_words(mut out.view_of_mut(),pointer,[(at+32).to_u32()]) }
+        if again.get_view(s.name) is .Some(data) {
+            let packed: Vec<u8> = Vec.filled(s.page*2+64,0)
+            for p in 0..place.count {
+                let start = p*s.page
+                let page: Vec<u8> = Vec.filled(s.page,0)
+                let _ = std.slice.copy_bytes(mut page.view_of_mut(),data.view_of()[start..std.num.min(start+s.page,data.len())])
+                offsets.push(start)
+                if s.packed == 2 {
+                    let n = quick_impl(page,mut packed.view_of_mut()).to_u64()
+                    if n == 0 { fail drawing_error("The edit could not be made: a page of the section ${s.name} does not compress") }
+                    at = rw_dwg_page(mut out.view_of_mut(),at,s.id,start,packed.view_of()[0..n],magic)?
+                    stored.push(n.to_u32())
+                } else {
+                    at = rw_dwg_page(mut out.view_of_mut(),at,s.id,start,page,magic)?
+                    stored.push(s.page.to_u32())
+                }
+            }
+        } else {
+            for p in s.pages {
+                at = rw_dwg_page(mut out.view_of_mut(),at,s.id,p.start,file[p.at..p.at+p.count],magic)?
+                stored.push(p.count.to_u32())
+                offsets.push(p.start)
+            }
+        }
+    }
+    let map = de_section_map(source,mut places,stored,offsets)?
+    let end = container_finish_map(map,stored,at,mut out.view_of_mut()).to_u64()
+    if end == 0 { fail drawing_error("The edit could not be made: the maps of its pages do not encode") }
+    // The header's own fields are the source's: one program refuses a copy with
+    // zeros for the four numbers at 0x34.
+    for i in [11u64,12,17,19,20] { out[i] = file[i] }
+    for i in 0x34..0x44 { out[i] = file[i] }
+    let bytes = std.bytes.Bytes.with_capacity(end)
+    bytes.push_bytes(out.view_of()[0..end])
+    bytes
+}
+
+priv fn de_section_map(source: DgFile, mut places: Vec<DePlace>, stored: [u32], offsets: [u64]) -> Vec<u8> fails { DrawingError } {
+    let map: Vec<u8> = Vec.filled(20+places.len()*96+stored.len()*16,0)
+    let count = places.len().to_u32()
+    container_words(mut map.view_of_mut(),0,[count,2,PAGE_SIZE.to_u32(),0,count])
+    // The section 0 first, then from the highest number down.
+    places.sort_by() { a,b => std.Ord.cmp(source.parts[b.part].id.wrapping_sub(1),source.parts[a.part].id.wrapping_sub(1)) }
+    let at: u64 = 20
+    for p in places {
+        let s = source.parts[p.part]
+        if s.name.len() > 63 { fail drawing_error("The edit could not be made: section name too long: ${s.name}") }
+        container_words(mut map.view_of_mut(),at,[(p.size & 0xffffffff).to_u32(),(p.size >> 32).to_u32(),p.count.to_u32(),s.page.to_u32(),1,
+            if p.again && s.packed != 2 { 1 } else { s.packed },s.id,if p.again { 0 } else { s.encrypted }])
+        let c = at+32
+        for ch in s.name.chars() { map[c] = (ch & 255).to_u8(); c += 1 }
+        at += 96
+        for i in p.first..p.first+p.count {
+            container_words(mut map.view_of_mut(),at,[(i+1).to_u32(),stored[i],(offsets[i] & 0xffffffff).to_u32(),(offsets[i] >> 32).to_u32()])
+            at += 16
+        }
+    }
+    map
+}
+
+// The handle a new record takes, up to the highest a reader keeps.
+priv fn de_new_seed(handle: u64) fails { DrawingError } {
+    if handle >= 1u64 << 54 {
+        fail drawing_error("The edit's new records would take handles from 40000000000000 on, past the highest the reader keeps")
+    }
+}
+
+// The header with the next free handle, and the second header that states it.
+pub fn DeFile.seed_sections(mut f: DeFile, seed: u64, mut changes: DeChanges) fails { DrawingError } {
+    de_new_seed(seed)?
+    let part = f.file.part("AcDb:Header") ?? fail drawing_error("The file's header does not read")
+    let frame = dg_framed(part.data,false,f.file.version,f.file.maintenance) ?? fail drawing_error("The file's header does not read")
+    let plan = f.decoder.layouts.of("header") ?? fail drawing_error("no layout of the header")
+    let sentinel = part.data.view_of()[0..16].to_vec()
+    let payload = part.data.view_of()[frame.start..frame.start+frame.size].to_vec()
+    f.decoder.budget.left += 18
+    let .Some(d) = f.decoder.record(payload,frame.begin,frame.handles,plan)? else { fail drawing_error("The file's header does not read") }
+    let at = d.handle_end
+    let tail: Vec<u64> = []
+    for _ in 0..4 { tail.push(de_bit_short(payload,mut at)) }
+    let found = false
+    for half in mut d.rec.children {
+        if half.has("HANDSEED") { half.put_h("HANDSEED",0.0,seed); found = true }
+    }
+    if !found { fail drawing_error("The file's header does not read") }
+    let values = std.bytes.Bytes.new()
+    de_values(mut values,f.decoder.layouts.plans[plan].fields,d.rec,d.rec)?
+    let made = de_framed(values,0x10000,tail,0,f.crc)?
+    let out: Vec<u8> = Vec.filled(made.len()+42,0)
+    section_wrap(mut out.view_of_mut(),sentinel,made)
+    changes.sections.insert("AcDb:Header",move out)
+    if f.file.part("AcDb:AuxHeader") is .Some(aux) {
+        if aux.data.len() >= 0x59 {
+            let data = aux.data.clone()
+            container_words(mut data.view_of_mut(),0x55,[(seed & 0xffffffff).to_u32()])
+            changes.sections.insert("AcDb:AuxHeader",move data)
+        }
+    }
+}
+
+// A bit short (chapter 2), 0 past the end.
+priv fn de_bit_short(data: [u8], mut at: u64) -> u64 {
+    let code = de_bits(data,mut at,2)
+    if code == 0 { let low = de_bits(data,mut at,8); return low | (de_bits(data,mut at,8) << 8) }
+    if code == 1 { return de_bits(data,mut at,8) }
+    if code == 2 { 0 } else { 256 }
+}
+
+priv fn de_bits(data: [u8], mut at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..n {
+        v = (v << 1) | (if at < data.len()*8 { dg_bit(data,at).to_u64() } else { 0 })
+        at += 1
+    }
+    v
+}

@@ -60,21 +60,24 @@ priv fn LiveServer.reply(mut s: LiveServer,id: u64) -> Option<CadAnswer>
     }
 }
 
-// How many processes of this server's programs or compiler there are.
-priv fn LiveServer.running(s: LiveServer,mark: str = "/program") -> u64 needs { std.sys.Fs } {
+// How many processes of this server's programs or compiler there are. With
+// `own`, only those that are the program itself, and not a linker writing it.
+priv fn LiveServer.running(s: LiveServer,mark: str = "/program",own: bool = false) -> u64 needs { std.sys.Fs } {
     let count = 0u64
     for entry in std.sys.Fs.list("/proc") ?? [] {
         let _ = std.num.parse_u64(entry.name) ?? continue
         let raw = std.sys.Fs.read("/proc/${entry.name}/cmdline") ?? continue
         let words = std.text.from_utf8_slice(raw) ?? continue
+        let first = words[0..words.find("\0") ?? words.len()]
+        if own && !(first.contains(s.cache) && first.contains(mark)) { continue }
         if words.contains(s.cache) && words.contains(mark) && !words.contains("tsdraft_run.main") { count += 1 }
     }
     count
 }
 
-priv fn LiveServer.settles(s: LiveServer,some: bool,mark: str = "/program") -> bool needs { std.sys.Fs,std.sys.Clock } {
+priv fn LiveServer.settles(s: LiveServer,some: bool,mark: str = "/program",own: bool = false) -> bool needs { std.sys.Fs,std.sys.Clock } {
     for _ in 0..1500 {
-        if (s.running(mark) > 0) == some { return true }
+        if (s.running(mark,own) > 0) == some { return true }
         std.sys.Clock.sleep(std.time.millis(20))
     }
     false
@@ -103,12 +106,12 @@ priv fn live_cancel(exe: str,dir: str) -> str needs { std.sys.Fs,std.sys.Process
     let s = live_start(exe,dir,"cancel")?
     defer s.child.abort()
     s.call(1,"execute",live_code(LIVE_LOOP))?
-    if !s.settles(true) { return "The program never ran" }
+    if !s.settles(true,"/program",true) { return "The program never ran" }
     // A ping is answered while the program runs, and "1" is not 1.
     s.child.write_all("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":\"1\"}}\n")?
     s.send(3,"ping","{}")?
     let _ = s.reply(3)? ?? return "The server ended"
-    if s.running() == 0 { return "A cancellation of \"1\" ended 1" }
+    if s.running("/program",true) == 0 { return "A cancellation of \"1\" ended 1" }
     s.child.write_all("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n")?
     s.call(2,"execute",live_code(LIVE_TWO))?
     let next = s.reply(2)? ?? return "The server ended"
@@ -118,7 +121,7 @@ priv fn live_cancel(exe: str,dir: str) -> str needs { std.sys.Fs,std.sys.Process
     // The end of its input still delivers a last line with no newline, and
     // a call that waited. Then the server ends, with nothing left.
     s.call(4,"execute",live_code(LIVE_LOOP))?
-    if !s.settles(true) { return "The second program never ran" }
+    if !s.settles(true,"/program",true) { return "The second program never ran" }
     s.call(5,"execute",live_code(LIVE_TWO))?
     s.child.write_all("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":4}}")?
     s.child.close_stdin()
@@ -134,11 +137,11 @@ priv fn live_render(exe: str,dir: str) -> str needs { std.sys.Fs,std.sys.Process
     std.sys.Fs.write_atomic("${s.dir}/work/loop.blood",LIVE_DRAWING)?
     std.sys.Fs.write_atomic("${s.dir}/work/fine.blood",LIVE_DRAWING.replace("while true { n = n.wrapping_add(1) }","d.on(\"A\") { d => d.line((0.0, 0.0), (1.0, 0.0)) }"))?
     s.call(1,"render","{\"file\":\"loop.blood\",\"timeout\":600000}")?
-    if !s.settles(true,"/built/") { return "The drawing never ran" }
+    if !s.settles(true,"/built/",true) { return "The drawing never ran" }
     s.child.write_all("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n")?
     s.call(2,"render","{\"file\":\"fine.blood\",\"images\":0}")?
-    let next = mcpt_text(s.reply(2)? ?? return "The server ended")?
-    if !next.flag("ok")? { return next.value.encode() }
+    let next = s.reply(2)? ?? return "The server ended"
+    if !next.text("result.content.0.text")?.starts_with("fine.blood: drawn in ") { return next.value.encode() }
     for line in s.lines { if line.num("id")? == 1.0 { return "The cancelled call was answered" } }
     s.child.close_stdin()
     live_ends(mut s,"/built/")?
@@ -148,7 +151,7 @@ priv fn live_killed(exe: str,dir: str) -> str needs { std.sys.Fs,std.sys.Process
     let s = live_start(exe,dir,"killed")?
     defer s.child.abort()
     s.call(1,"execute",live_code(LIVE_LOOP))?
-    if !s.settles(true) { return "The program never ran" }
+    if !s.settles(true,"/program",true) { return "The program never ran" }
     live_signal(s.child.pid(),"TERM")?
     live_ends(mut s)?
 }
@@ -174,7 +177,7 @@ priv fn live_hang_up(exe: str,dir: str) -> str needs { std.sys.Fs,std.sys.Proces
     s.send(1,"ping","{}")?
     let _ = s.reply(1)? ?? return "The server ended before it answered"
     s.call(2,"execute",live_code(LIVE_LOOP))?
-    if !s.settles(true) { return "The program never ran" }
+    if !s.settles(true,"/program",true) { return "The program never ran" }
     s.send(3,"ping","{}")?
     live_ends(mut s)?
 }
@@ -187,7 +190,7 @@ priv fn live_quiet(exe: str,dir: str) -> str needs { std.sys.Fs,std.sys.Process,
     std.sys.Fs.write_atomic("${s.dir}/work/plan.json",d.build()?)?
     s.call(1,"render","{\"file\":\"plan.json\",\"images\":1}")?
     let first = s.reply(1)? ?? return "The server ended"
-    if !mcpt_text(first)?.flag("ok")? { return first.value.encode() }
+    if !first.text("result.content.0.text")?.starts_with("plan.json: drawn in ") { return first.value.encode() }
     s.child.close_stdin()
     let exit = s.child.wait_within(LIVE_WAIT)? ?? return "The server did not end"
     if exit is std.sys.Exit.Code { code:0 } { "" } else { "The server ended with $exit" }
