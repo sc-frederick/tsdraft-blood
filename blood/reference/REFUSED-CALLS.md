@@ -1,12 +1,12 @@
 # Calls the Blood compiler refuses
 
-The TypeScript tests make 616 calls that tsdraft 0.9.1 refuses while it runs, and that Blood can't be given at all. The
+The TypeScript tests make 615 calls that tsdraft 0.9.1 refuses while it runs, and that Blood can't be given at all. The
 replay leaves them out and counts them as `untyped`. It only checks that TypeScript refused each. Nothing
 there compiles them.
 
 614 of them are of the kinds below, each with one call of its kind and what the compiler says of it.
 `refused-calls_tests.blood` compiles every one, and fails when one is taken or the compiler gives another
-reason. The other 2 are at the end. `dist/library-check --notes` lists every call with its test and its kind.
+reason. The other one is at the end. `dist/library-check --notes` lists every call with its test and its kind.
 
 ## A number of another type, 222 calls
 
@@ -194,9 +194,7 @@ e.mirror(["1a"])?
 
 The compiler says `argument_arity_mismatch: expected 4 arguments, got 2`.
 
-## Calls Blood takes
+## The call Blood takes
 
-- `line` with `transparency: -1`, in `rules/15` call 8. TypeScript refuses the number. In Blood -1 is
-  `BY_LAYER`, so the line takes its layer's transparency.
-- `polyline` with `closed: true`, in `polylines/04` call 2. TypeScript refuses it because `closed` is its
-  second argument there. In Blood it is an option, so this is how to write it.
+`polyline` with `closed: true`, in `polylines/04` call 2. TypeScript refuses it because `closed` is its
+second argument there. In Blood it is an option, so this is how to write it.

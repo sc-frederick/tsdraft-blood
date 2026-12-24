@@ -166,7 +166,7 @@ The library's own tests, 174,198 calls in `data/library/`:
 | `pictureDrawing`: an entity's handle and fields that start with `_`, the engine's marks. `sources` has the handles, and is compared | 9 |
 | `pictureDrawing`: `handles`, an object of TypeScript's own that JSON shows as `{}` | 9 |
 | Last digits of `extents.extents` and `polylines.polylineBands`, to 1 part in 10,000,000,000 | 13 |
-| A call TypeScript refused that the Blood compiler refuses too. [REFUSED-CALLS.md](REFUSED-CALLS.md) has each kind | 616 |
+| A call TypeScript refused that the Blood compiler refuses too. [REFUSED-CALLS.md](REFUSED-CALLS.md) has each kind | 615 |
 | A value the recording doesn't hold | 539 |
 | A function inside the TypeScript library | 1,089 |
 | A stop at a small limit the test set. `limits/` compares each again without it | 164 |
