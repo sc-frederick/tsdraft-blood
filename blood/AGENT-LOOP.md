@@ -105,7 +105,7 @@ usually there.
   in its place, and a compiler's helpers finish by themselves. Nobody has tested macOS.
 - `TSDRAFT_SESSION=off` keeps `render` from starting it. Nothing else changes.
 
-From save to answer took 0.04 to 0.7 s once the session had 5 s to compile, and 1 to 3.4 s when `render` was
+From save to answer took 0.04 to 0.7 s once the session had 5 s to compile, and 1.4 to 2.8 s when `render` was
 called at once. The change report of one changed number was 141 tokens for a set of 15 sheets, where the full
 `--json` report was 223,000. [COMPILER-NOTES.md](COMPILER-NOTES.md#from-save-to-answer) has each time.
 

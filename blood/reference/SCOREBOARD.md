@@ -5,7 +5,7 @@ Each track keeps its own row. Cases are test cases ported, failing in Blood, and
 | Track           | Done | Failing | Left        | Notes                                                  |
 | --------------- | ---- | ------- | ----------- | ------------------------------------------------------ |
 | 1 reference     | 225  | 0       | 0           | Scripts. 13 are replaced but not yet deleted. [Below](#the-check-scripts), with the saved runs and calls |
-| 2 drawing-tests | 661  | 21      | 10          | By case in [DRAWING-TESTS.md](DRAWING-TESTS.md). Failing: 15 of `bounded` and 6 of the plotter's words. 21 more are in [DROPPED.md](DROPPED.md#2-drawing-tests). Left: `intent` (1), the shape sweep (7 shares) and `time-limit` (2) |
+| 2 drawing-tests | 662  | 20      | 10          | By case in [DRAWING-TESTS.md](DRAWING-TESTS.md). Failing: 14 of `bounded` and 6 of the plotter's words. 21 more are in [DROPPED.md](DROPPED.md#2-drawing-tests). Left: `intent` (1), the shape sweep (7 shares) and `time-limit` (2) |
 | 3 reading-tests | 410  | 0       | 0           | Of 414, 4 are in [DROPPED.md](DROPPED.md#3-reading-tests). 380 are replayed and 30 have a test by hand, by case in [READING-TESTS.md](READING-TESTS.md) |
 | 4 builder       | 638  | 0       | 0           | Whole tests, of the 661 replayed for drawing-tests outside `bounded`, so not to be added to row 2. Of the other 23, 17 are dropped and 6 fail in the plotter's words, which is track 2's. [BUILDER-GAPS.md](../BUILDER-GAPS.md) names them |
 | 5 command       | 170  | 0       | 0           | Of 276 cases, by case in [COMMAND-TESTS.md](COMMAND-TESTS.md): 109 are saved runs of npm's command, 42 Blood tests and 19 live checks. 106 are in [DROPPED.md](DROPPED.md#5-command) |
@@ -24,9 +24,10 @@ be deleted, and so can `cli-dev-watch-driver.blood`, which only one of them used
 
 | Saved runs of the command and check programs | Runs  |
 | -------------------------------------------- | ----- |
-| Match the saved output                       | 4,942 |
+| Match the saved output                       | 4,946 |
 | Differ from TypeScript, [accepted](CHANGED.md#accepted-differences-from-typescript-091) with a reason | 375 |
-| Fail, listed in [FAILING.md](FAILING.md)     | 6     |
+| Fail, listed in [FAILING.md](FAILING.md)     | 0     |
+| Fail, not listed: `cli-project-media` 15 16, since `7cf4b020` raised the media limit | 2 |
 | All                                          | 5,323 |
 
 ### Calls Blood declined
