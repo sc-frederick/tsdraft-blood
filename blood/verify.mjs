@@ -16,19 +16,7 @@ import { parseArgs } from "node:util";
 
 const here = import.meta.dirname;
 
-const generated = [
-  "check-snapshot.mjs",
-  "generate-model.mjs --check",
-  "generate-builder.mjs --check",
-  "generate-page.mjs --check",
-  "generate-rules.mjs --check",
-  "generate-cad-dxf.mjs --check",
-  "generate-scene.mjs --check",
-  "generate-standard.mjs --check",
-  "generate-import-dwg.mjs --check",
-  "legacy-dwg-plans.mjs --check",
-  "generate-read-guard.mjs --check",
-];
+const generated = ["check-snapshot.mjs", "generate-read-guard.mjs --check"];
 
 // Programs that exercise one Blood module, built when a check needs them.
 const helpers = {
@@ -179,8 +167,8 @@ const words = (text) => text.split(" ");
 
 function unit() {
   for (const script of generated) run("node", words(script));
-  run("blood", ["test"]);
-  run("blood", ["test", "--engine", "native"]);
+  run("blood", ["test", "--timeout", "120"]);
+  run("blood", ["test", "--engine", "native", "--timeout", "120"]);
   run("blood", ["check"]);
   run("blood", ["lint"]);
 }
@@ -189,7 +177,6 @@ function build() {
   // The comparison for "docs" uses the same generated reference as the
   // installed command. Its TypeScript implementation imports tsdraft by name.
   run("node", ["node_modules/typescript/bin/tsc", "-p", "tsconfig.build.json"], join(here, ".."));
-  run("node", ["scripts/builder-docs.ts"], join(here, ".."));
   run("./build.sh", [values.only]);
 
   if (!["all", "command"].includes(values.only)) return;

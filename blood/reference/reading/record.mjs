@@ -26,8 +26,12 @@ const pass = new Set(
     "fieldOf recordAt isString isNumber isObjectOrArray isPlainRecord callOf sha256 canonicalHandle layoutNameKey handleText").split(" "),
 );
 
+// JSON.stringify writes -0 as 0, which gives a DWG other GUIDs.
+const json = (v) =>
+  JSON.stringify(v, (_, x) => (Object.is(x, -0) ? "\0-0" : x))?.replaceAll('"\\u0000-0"', "-0");
+
 function write(line) {
-  if (place) appendFileSync(place, JSON.stringify(line) + "\n");
+  if (place) appendFileSync(place, json(line) + "\n");
 }
 
 function blob(kind, body, value) {
@@ -133,7 +137,7 @@ function pack(v, notes) {
 
   if (editor) return { $editor: editor };
   const value = plain(v, notes);
-  const text = JSON.stringify(value);
+  const text = json(value);
 
   if (text.length <= 600) return value;
 

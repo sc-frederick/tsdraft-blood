@@ -76,6 +76,68 @@ priv fn blood_ended(exit: std.sys.Exit, program: BloodProgram, mut files: Render
     drawing_error(problem.message)
 }
 
+// "/home/a/plan.blood:7" from "drawing/s0.blood:7", or nothing for a line that isn't the user's.
+priv fn blood_place(program: BloodProgram, text: str) -> str {
+    if !text.starts_with("drawing/s") { return "" }
+    let dot = text.find(".blood:") ?? return ""
+    let index = std.num.parse_u64(text[9..dot]) ?? return ""
+    if index >= program.names.len() { return "" }
+    "${program.names[index]}${text[dot+6..text.len()]}"
+}
+
+// After its drawing, a program says which line drew each entity. It is only
+// for messages and the preview, so a drawing never fails for want of it.
+priv fn blood_calls(program: BloodProgram, rest: str) -> str needs { std.sys.Fs } fails { DrawingError } {
+    // Named from the current folder, as a reader of the preview knows them.
+    let here = "${std.sys.Fs.resolve(".") ?? ""}/"
+    let start = rest.find("\x1e") ?? return ""
+    let tail = rest[start+1..rest.len()].clone()
+    let end = tail.find("\n") ?? return ""
+    let places: Vec<str> = []
+    for line in "${rest[0..start]}${tail[end..tail.len()]}".split("\n") {
+        let at = line.rfind(": $HOST_CALL") ?? continue
+        let n = std.num.parse_u64(line[at+2+HOST_CALL.len()..line.len()]) ?? continue
+        if n != places.len()+1 { return "" }
+        let place = blood_place(program,line[0..at].clone())
+        places.push(if place.is_empty() { "null" } else { std.json.encode(if place.starts_with(here) { place[here.len()..place.len()].clone() } else { place.clone() }) })
+    }
+    let table = read_json(tail[0..end].clone())?
+    let out = DxJson {}
+    out.put("entities",blood_called(cad_field(table.root(),"entities"),places))
+    for kind in ["blocks","layouts"] {
+        let rows: Vec<str> = []
+        let list = cad_field(table.root(),kind)
+        let it = list.elems()
+        while it.next(list) is .Some(item) {
+            let row = DxJson {}
+            row.text("name",cad_str(item,"name"))
+            row.put("entities",blood_called(cad_field(item,"entities"),places))
+            row.put("viewports",blood_called(cad_field(item,"viewports"),places))
+            let tags: Vec<str> = []
+            let named = cad_field(item,"attributes")
+            let scan = named.elems()
+            while scan.next(named) is .Some(pair) {
+                let place = blood_called(pair.at(1) ?? continue,places)
+                tags.push("[${std.json.encode((pair.at(0) ?? continue).as_str() ?? "")},${place[1..place.len()-1]}]")
+            }
+            if !tags.is_empty() { row.array("attributes",tags) }
+            rows.push(row.json())
+        }
+        out.array(kind,rows)
+    }
+    out.json()
+}
+
+priv fn blood_called(list: std.json.DocNode, places: [str]) -> str {
+    let out: Vec<str> = []
+    let it = list.elems()
+    while it.next(list) is .Some(n) {
+        let i = n.as_u64() ?? 0
+        out.push(if i == 0 || i > places.len() { "null" } else { places[i-1].clone() })
+    }
+    dx_array(out)
+}
+
 // A record is either a result or one refusal.
 priv fn blood_refusal(record: str, program: BloodProgram, mut files: RenderQueue) fails { DrawingError } {
     files.defaults.log = blood_names(files.defaults.log,program.names)
@@ -83,7 +145,32 @@ priv fn blood_refusal(record: str, program: BloodProgram, mut files: RenderQueue
     let doc = blood_reply(record)?
     let reason = cad_str(doc.root(),"error")
     let problem = BloodProblem { message:reason.clone() }
+    let kept: Vec<str> = []
+    for line in files.defaults.log.split("\n") {
+        if !line.ends_with(": $HOST_SITE") { kept.push(line.clone()); continue }
+        let place = line[0..line.len()-HOST_SITE.len()-2].clone()
+        let colon = place.rfind(":") ?? continue
+        problem.file = place[0..colon].clone()
+        problem.line = std.num.parse_u64(place[colon+1..place.len()]) ?? 0
+    }
+    files.defaults.log = std.text.join(kept,"\n")
     files.defaults.problem = blood_problem_json(problem,"DrawingError")
+    let rule = cad_str(doc.root(),"rule")
+    if !rule.is_empty() {
+        // The builder's refusal is a diagnostic too, with its rule and the call.
+        let row = DxJson {}
+        row.text("rule",rule)
+        row.text("severity","error")
+        row.text("message",reason)
+        if problem.line > 0 {
+            let call = DxJson {}
+            call.text("file",problem.file)
+            call.put("line","${problem.line}")
+            call.put("column","null")
+            row.put("call",call.json())
+        }
+        files.defaults.refused = "[${row.json()}]"
+    }
     fail drawing_error(reason)
 }
 
@@ -105,7 +192,14 @@ priv fn blood_drawing(path: str, req: RenderRequest, budget: u64, mut files: Ren
     child.close_stdin()
     let record = blood_record(mut child,mut files) catch { e => { child.abort(); fail e } }
     if record.is_empty() { fail blood_ended(child.wait()?,program,mut files) }
+    let rest = std.bytes.Bytes.new()
+    try {
+        while mct_read(mut child,mut rest,mut files.mcp,files.deadline)? > 0 {
+            if rest.len() > DRAWING_JSON_LIMIT { fail drawing_error("The drawing's output exceeds 64 MiB") }
+        }
+    } catch { e => { child.abort(); fail e } }
     let _ = child.wait()?
     blood_refusal(record,program,mut files)?
+    files.defaults.calls = blood_calls(program,std.text.from_utf8_lossy(rest.view_of())) ?? ""
     move record
 }

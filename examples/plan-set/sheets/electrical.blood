@@ -1,0 +1,464 @@
+// E-101: the power and lighting plans of both floors over a screened base plan, with the legend,
+// the panel schedule, the load calculation and the notes, all from model/power.blood.
+
+const electrical_origins: [(f64, f64); 2] = [(310000.0, 0.0), (350000.0, 0.0)]
+const electrical_names: [MovedName; 2] = [.{ floor: 1, room: "FOYER", at: (349.0, 140.0) }, .{ floor: 2, room: "BATH 2", at: (110.0, 220.0) }]
+
+/// Low-voltage outlets, by block, floor, place and turn: TV and data, the doorbell and its chime.
+const low_voltage: [(str, u64, (f64, f64), f64); 8] = [
+    ("E-TVDATA", 1, (610.0, 360.0), 90.0), ("E-TVDATA", 1, (610.0, 100.0), 90.0), ("E-TVDATA", 2, (12.0, 105.0), -90.0), ("E-TVDATA", 2, (12.0, 400.0), -90.0),
+    ("E-TVDATA", 2, (612.0, 395.0), 90.0), ("E-TVDATA", 2, (374.0, 400.0), 90.0), ("E-BELL", 1, (372.0, 66.0), 0.0), ("E-CHIME", 1, (349.0, 278.0), 0.0),
+]
+
+fn Sheets.define_low_voltage(mut s: Sheets) {
+    s.symbol("E-TVDATA") { s =>
+        s.shape([(-0.08, 0.0), (0.08, 0.0), (0.0, 0.12)])
+        s.upright(0.0, 0.0, 0.12)
+    }
+    s.symbol("E-BELL") { s => for r in [0.05f64, 0.02] { s.circle((0.0, 0.0), r) } }
+    s.symbol("E-CHIME") { s =>
+        s.rect((-0.08, -0.05), 0.16, 0.1)
+        s.put((0.0, 0.0), "CH", 0.05, align: "center", valign: "middle")
+    }
+}
+
+/// One floor's power and lighting plan.
+fn Sheets.power_plan(mut s: Sheets, v: View, e: Power, level: Level) fails { DrawingError } {
+    let floor = level.number
+    s.at = electrical_origins[floor - 1]
+    s.base_plan(v, level, electrical_names)
+    let here = [x.clone() for x in e.devices if x.floor == floor]
+    // What is already on the plan, for placing the home runs' labels clear of it.
+    let taken = [grow(rect(s.o(x.at).0, s.o(x.at).1, s.o(x.at).0, s.o(x.at).1), v.p(if x.block == "E-FAN" { 0.3 } else { 0.12 })) for x in here]
+    for (_, on, at, _) in low_voltage { if on == floor { let c = s.o(at); taken.push(grow(rect(c.0, c.1, c.0, c.1), v.p(0.12))) } }
+    for r in level.rooms { taken.push(s.text_box(s.o(name_at(v, level, r, electrical_names)), r.name, v.p(h_note), h_note, 0.5)) }
+
+    for x in here {
+        s.on(if x.is_receptacle() || x.block == "E-220" || x.block == "E-PANEL" || x.block == "E-DISC" { "E-POWR" } else { "E-LITE" })
+        s.insert(x.block, x.at, scale: v.p(1.0), turn: x.turn)
+    }
+    s.on("E-ANNO-TEXT")
+    for (block, on, at, turn) in low_voltage { if on == floor { s.insert(block, at, scale: v.p(1.0), turn: turn) } }
+    // Tags beside the symbols: a switch's letter, WP, DW and so on.
+    let small = v.p(h_small)
+    for x in here {
+        if x.tag.is_empty() { continue }
+        if x.is_switch() { s.put((x.at.0 + v.p(0.07), x.at.1 + v.p(0.03)), x.tag, small); continue }
+        let at = if x.turn == 90.0 || x.turn == -90.0 { (x.at.0 + v.p(0.13), x.at.1 - v.p(0.03)) } else { (x.at.0 + v.p(0.12), x.at.1 + v.p(0.06)) }
+        s.put(at, x.tag, small)
+        taken.push(s.text_box(s.o(at), x.tag, small, h_small, 0.0))
+    }
+    // Every light's switch letter, beside the fixture, as an electrician reads a plan.
+    for x in here { if x.is_light() && !x.group.is_empty() { s.put((x.at.0 + v.p(0.1), x.at.1 - v.p(0.16)), x.group, small) } }
+    s.on("E-POWR-CIRC")
+    s.switch_legs(v, here)
+    s.circuit_runs(v, e, here, mut taken)?
+    if floor == 1 { s.first_power(v) } else {
+        s.on("E-POWR")
+        s.rect(ahu2.low(), ahu2.w(), ahu2.h(), linetype: "HIDDEN")
+        s.on("E-ANNO-TEXT")
+        s.line_note(v, (ahu2.x1 + 4.0, ahu2.y0 + 6.0), ["AHU-2 IN ATTIC", "ABOVE (M-101)"])
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wiring. It is worked out in the drawing's own coordinates.
+
+/// An arc from a to b that bows to the left by `bulge` of its chord, but not past `most`. It
+/// stops `trim` short of each end.
+fn Sheets.wire_arc(mut s: Sheets, a: (f64, f64), b: (f64, f64), bulge: f64, trim: f64, most: f64, dashed: bool = false) {
+    let dx = b.0 - a.0
+    let dy = b.1 - a.1
+    let whole = hypot(dx, dy)
+    let c = whole - 2.0 * trim
+    if c <= whole * 0.05 { return }
+    let ux = dx / whole
+    let uy = dy / whole
+    let p = (a.0 + ux * trim, a.1 + uy * trim)
+    let q = (b.0 - ux * trim, b.1 - uy * trim)
+    let sag = std.num.min(bulge * c, most)
+    let r = c * c / 4.0 / (2.0 * sag) + sag / 2.0
+    let center = ((p.0 + q.0) / 2.0 + uy * (r - sag), (p.1 + q.1) / 2.0 - ux * (r - sag))
+    let from = atan2(q.1 - center.1, q.0 - center.0) * 180.0 / std.f64.PI
+    let to = atan2(p.1 - center.1, p.0 - center.0) * 180.0 / std.f64.PI
+    s.d.arc(center, r, from, to, linetype: if dashed { "HIDDEN" } else { "ByLayer" })
+}
+
+/// Takes point `k` out of a list.
+fn take(mut points: Vec<(f64, f64)>, k: u64) -> (f64, f64) { points.remove(k) ?? (0.0, 0.0) }
+/// Takes the point nearest `to` out of a list, the first of equals.
+fn take_nearest(mut points: Vec<(f64, f64)>, to: (f64, f64)) -> (f64, f64) {
+    let best: u64 = 0
+    for k in 1..points.len() { if apart(points[k], to) < apart(points[best], to) { best = k } }
+    take(mut points, best)
+}
+fn apart(a: (f64, f64), b: (f64, f64)) -> f64 { hypot(a.0 - b.0, a.1 - b.1) }
+
+/// Switch legs: dashed, from the first switch to each fixture of its group in turn, and between
+/// the switches of a three-way.
+fn Sheets.switch_legs(mut s: Sheets, v: View, here: [Device]) {
+    let done: Vec<str> = []
+    for first in here {
+        let key = "${first.ckt}/${first.group}"
+        if first.group.is_empty() || done.contains(key) { continue }
+        done.push(key)
+        let group = [x.clone() for x in here if x.group == first.group && x.ckt == first.ckt]
+        let switches = [s.o(x.at) for x in group if x.is_switch()]
+        let fixtures = [s.o(x.at) for x in group if !x.is_switch() && !x.is_receptacle()]
+        if switches.is_empty() { continue }
+        let from = switches[0]
+        while !fixtures.is_empty() {
+            let next = take_nearest(mut fixtures, from)
+            s.wire_arc(from, next, 0.18, v.p(0.1), v.p(0.14), true)
+            from = next
+        }
+        for k in 1..switches.len() { s.wire_arc(switches[0], switches[k], 0.12, v.p(0.1), v.p(0.14), true) }
+    }
+}
+
+/// Splits outlets into groups whose members are within 25 ft of another member: the longest jump
+/// drawn as one run of a circuit.
+fn clusters(move left: Vec<(f64, f64)>) -> Vec<Vec<(f64, f64)>> {
+    let out: Vec<Vec<(f64, f64)>> = []
+    while !left.is_empty() {
+        let group: Vec<(f64, f64)> = [take(mut left, 0)]
+        let k: u64 = 0
+        while k < group.len() {
+            let j = left.len()
+            while j > 0 {
+                j -= 1
+                if apart(group[k], left[j]) <= 300.0 { group.push(take(mut left, j)) }
+            }
+            k += 1
+        }
+        out.push(group)
+    }
+    out
+}
+
+/// Circuits: solid arcs through each circuit's outlets, the shortest tree that joins them, and a
+/// home run toward the panel. A circuit whose outlets lie far apart is drawn as clusters.
+fn Sheets.circuit_runs(mut s: Sheets, v: View, e: Power, here: [Device], mut taken: Vec<Rect>) fails { DrawingError } {
+    let panel = s.o(panel_at)
+    for c in e.circuits {
+        // A switch group joins its circuit at the first switch.
+        let seen: Vec<str> = []
+        let outlets: Vec<(f64, f64)> = []
+        for x in here {
+            if x.ckt != c.info.key { continue }
+            if !x.group.is_empty() {
+                if !x.is_switch() || seen.contains(x.group) { continue }
+                seen.push(x.group.clone())
+            }
+            outlets.push(s.o(x.at))
+        }
+        for cluster in clusters(outlets) {
+            let left = cluster.clone()
+            let root = take_nearest(mut left, panel)
+            let tree: Vec<(f64, f64)> = [root]
+            while !left.is_empty() {
+                let (from, to) = (0u64, 0u64)
+                for i in 0..tree.len() { for j in 0..left.len() { if apart(tree[i], left[j]) < apart(tree[from], left[to]) { from = i; to = j } } }
+                let next = take(mut left, to)
+                s.wire_arc(tree[from], next, 0.15, v.p(0.1), v.p(0.12))
+                tree.push(next)
+            }
+            s.home_run(v, root, panel, c.label, mut taken)?
+        }
+    }
+}
+
+/// The box a text fills, with `left` of its width left of its point.
+fn Sheets.text_box(mut s: Sheets, at: (f64, f64), value: str, h: f64, paper: f64, left: f64) -> Rect {
+    let w = s.length(value, paper) * h / paper
+    let x = at.0 - w * left
+    rect(x, at.1, x + w, at.1 + h)
+}
+fn clear_of(b: Rect, taken: [Rect]) -> bool {
+    for t in taken { if t.x0 < b.x1 && b.x0 < t.x1 && t.y0 < b.y1 && b.y0 < t.y1 { return false } }
+    true
+}
+
+/// Where a home run's label goes, and the tip of its arrow.
+@derive(Copy)
+struct HomeRun { tip: (f64, f64), at: (f64, f64), right: bool, box: Rect }
+
+/// The first of a few places round the tip that is clear of `taken`, trying a longer arrow when
+/// none is.
+fn Sheets.place_home_run(mut s: Sheets, v: View, from: (f64, f64), way: (f64, f64), label: str, taken: [Rect]) -> HomeRun fails { DrawingError } {
+    let h = v.p(h_small)
+    let g = v.p(0.04)
+    let last: Option<HomeRun> = .None
+    for reach in [0.42f64, 0.6, 0.8] {
+        let tip = (from.0 + way.0 * v.p(reach), from.1 + way.1 * v.p(reach))
+        last = .None
+        for (above, second) in [(true, false), (true, true), (false, false), (false, true)] {
+            // Above the tip, the side the arrow points to comes first.
+            let right = if above { second != (way.0 < 0.0) } else { second }
+            let at = (if right { tip.0 - g } else { tip.0 + g }, if above { tip.1 + g } else { tip.1 - g - h })
+            let run = HomeRun { tip, at, right, box: s.text_box(at, label, h, h_small, if right { 1.0 } else { 0.0 }) }
+            if clear_of(run.box, taken) { return run }
+            last = .Some(last ?? run)
+        }
+    }
+    last ?? fail drawing_error("No home run for $label")
+}
+
+/// A home run: a short line from an outlet toward the panel, an arrowhead and the circuit.
+fn Sheets.home_run(mut s: Sheets, v: View, from: (f64, f64), panel: (f64, f64), label: str, mut taken: Vec<Rect>) fails { DrawingError } {
+    let dx = panel.0 - from.0
+    let dy = panel.1 - from.1
+    let long = hypot(dx, dy)
+    if long < v.p(0.3) { return }
+    let way = (dx / long, dy / long)
+    let run = s.place_home_run(v, from, way, label, taken)?
+    let a = (from.0 + way.0 * v.p(0.1), from.1 + way.1 * v.p(0.1))
+    s.d.line(a, run.tip)
+    arrowhead(mut s.d, run.tip, a, v.p(0.08))
+    s.on("E-ANNO-TEXT")
+    s.d.text(run.at, label, height: v.p(h_small), style: "NOTES", align: if run.right { "right" } else { "left" })
+    s.on("E-POWR-CIRC")
+    taken.push(run.box)
+}
+
+fn Sheets.line_note(mut s: Sheets, v: View, at: (f64, f64), lines: [str], align: str = "left") {
+    for k in 0..lines.len() { s.put((at.0, at.1 - k.to_f64() * v.p(h_small * 1.7)), lines[k], v.p(h_small), align: align.clone()) }
+}
+
+/// The first floor's equipment as outlines: heat pumps, air handler and meter, with their notes.
+fn Sheets.first_power(mut s: Sheets, v: View) {
+    // The meter is on the garage's west face, behind the panel.
+    let meter: (f64, f64) = (-7.0, panel_at.1)
+    s.on("E-POWR")
+    for r in [hp1, hp2, ahu1] { s.box(r) }
+    s.circle(meter, v.p(0.09))
+    s.on("E-ANNO-TEXT")
+    s.put(meter, "M", v.p(h_small), align: "center", valign: "middle")
+    s.line_note(v, (630.0, 312.0), ["HP-1, HP-2 ON", "PAD AT D.F.E."])
+    s.line_note(v, (-64.0, 236.0), ["METER/MAIN", "200A, SERVICE", "DISC. (230.85)", "+ SPD (230.67)"])
+    s.line_note(v, (24.0, 222.0), ["PANEL \"$panel_name\"", "${plain(panel_amps)}A, 40 SP."])
+    s.line_note(v, (ahu1.middle().0, ahu1.y0 - 10.0), ["AHU-1 ON STAND"], "right")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Paper space.
+
+fn Sheets.electrical_legend(mut s: Sheets, at: (f64, f64), width: f64) {
+    let y = s.heading(at, width, "ELECTRICAL LEGEND") - 0.22
+    for (words, block) in [("DUPLEX RECEPT., 20A, TR", "E-DUPLEX"), ("GFCI DUPLEX RECEPT., TR (WP: WR, IN-USE COVER)", "E-GFCI"),
+        ("240V RECEPT. / OUTLET, NEMA PER EQUIPMENT", "E-220"), ("SINGLE-POLE SWITCH, LETTER = FIXTURES", "E-SWITCH"), ("THREE-WAY SWITCH", "E-SWITCH3"),
+        ("CEILING LIGHT FIXTURE", "E-CEILING"), ("RECESSED LED DOWNLIGHT, IC RATED", "E-RECESSED"), ("CEILING FAN W/ LIGHT KIT, FAN-RATED BOX", "E-FAN"),
+        ("WALL-MOUNTED LIGHT FIXTURE", "E-WALLLIGHT"), ("SMOKE / CO ALARM, 120V, INTERCONNECTED", "E-SMOKE"), ("EXHAUST FAN, 50 CFM MIN., DUCTED OUT", "E-EXHAUST"),
+        ("PANELBOARD", "E-PANEL"), ("DISCONNECT SWITCH", "E-DISC"), ("TV / DATA OUTLET (CAT 6 + RG6)", "E-TVDATA"), ("DOORBELL BUTTON / CHIME", "E-BELL")] {
+        let c = (at.0 + 0.3, y + 0.035)
+        s.on("E-ANNO-TEXT")
+        match block {
+            "E-GFCI" => s.insert(block, (c.0 - 0.06, c.1)),
+            "E-FAN" => s.insert(block, c, scale: 0.6),
+            "E-WALLLIGHT" => s.insert(block, (c.0, c.1 - 0.04)),
+            "E-TVDATA" => s.insert(block, (c.0, c.1 - 0.06)),
+            "E-BELL" => { s.insert(block, (c.0 - 0.12, c.1)); s.insert("E-CHIME", (c.0 + 0.12, c.1)) }
+            _ => s.insert(block, c),
+        }
+        s.on("G-ANNO-TEXT")
+        s.put((at.0 + 0.7, y), words, h_note, valign: "middle")
+        y -= 0.3
+    }
+    // The line types of the wiring.
+    let wiring = ["BRANCH CIRCUIT, CONCEALED", "SWITCH LEG", "HOME RUN TO PANEL A, CIRCUIT NO."]
+    for k in 0..3 {
+        let a = (at.0 + 0.05, y)
+        let b = (at.0 + 0.55, y)
+        s.on("E-POWR-CIRC")
+        if k < 2 { s.wire_arc(a, b, 0.15, 0.0, 1.0, k == 1) } else {
+            s.line(a, b)
+            s.arrow(b, a, 0.08)
+            s.put((b.0 - 0.4, b.1 + 0.04), "A-1", h_small)
+        }
+        s.on("G-ANNO-TEXT")
+        s.put((at.0 + 0.7, y), wiring[k], h_note, valign: "middle")
+        y -= 0.3
+    }
+}
+
+/// One side of the panel schedule at a breaker position: its number, what it feeds, the breaker,
+/// the wire and the load of the pole, which is also given as a number.
+fn Power.breaker(e: Power, position: u64) -> (Vec<str>, f64) {
+    for c in e.circuits {
+        for pole in 0..c.positions.len() {
+            if c.positions[pole] != position { continue }
+            let i = c.info
+            let va = round_up(c.va / i.poles.to_f64())
+            if pole > 0 { return (["$position", "--", "", "", plain(va)], va) }
+            let breaker = "${plain(i.amps)}/${i.poles}${if i.kind.is_empty() { "" } else { " ${i.kind}" }}"
+            if i.desc == "SPARE" { return (["$position", i.desc.clone(), breaker, "", ""], 0.0f64) }
+            let desc = if c.count > 0 && i.va == 0.0 { "${i.desc} (${c.count})" } else { i.desc.clone() }
+            return (["$position", desc, breaker, wire(i.amps), plain(va)], va)
+        }
+    }
+    (["$position", "SPACE", "", "", ""], 0.0f64)
+}
+
+const panel_columns: [f64; 11] = [0.42, 2.75, 0.72, 0.5, 0.55, 0.36, 0.55, 0.5, 0.72, 2.75, 0.42]
+
+/// The panel schedule: odd circuits on the left, even on the right, in breaker order. Gives the
+/// y under its notes.
+fn Sheets.panel_schedule(mut s: Sheets, at: (f64, f64), e: Power) -> f64 {
+    let rows: Vec<Vec<str>> = []
+    let phases: Vec<f64> = [0.0f64, 0.0]
+    for r in 0..panel_spaces / 2 {
+        let (row, left) = e.breaker(2 * r + 1)
+        let (other, right) = e.breaker(2 * r + 2)
+        phases[r % 2] += left + right
+        row.push(if r % 2 == 0 { "A" } else { "B" })
+        for k in [4u64, 3, 2, 1, 0] { row.push(other[k].clone()) }
+        rows.push(row)
+    }
+    s.on("G-ANNO-TEXT")
+    s.put(at, "PANEL \"$panel_name\" SCHEDULE", h_label, valign: "top")
+    let y = at.1 - (h_label + 0.1)
+    let amps = plain(panel_amps)
+    s.put((at.0, y), "${amps}A, 120/240 V, 1 PH, 3 W, $panel_spaces SPACES, ${amps}A MAIN BKR., 22 KAIC, SURFACE, GARAGE", h_note, valign: "top")
+    y -= h_note + 0.1
+    y = s.schedule((at.0, y), title: "", columns: panel_columns.to_vec(), aligns: "clccrcrccrc",
+        header: ["CKT", "DESCRIPTION", "BKR", "WIRE", "VA", "PH", "VA", "WIRE", "BKR", "DESCRIPTION", "CKT"], rows: rows, row_height: 0.2)
+    for line in ["CONNECTED LOAD: PHASE A ${commas(phases[0])} VA, PHASE B ${commas(phases[1])} VA, TOTAL ${commas(phases[0] + phases[1])} VA",
+        "BKR: AF = COMBINATION AFCI, GF = GFCI, DF = DUAL FUNCTION AFCI/GFCI.", "(N) = NUMBER OF OUTLETS AND FIXTURES ON THE CIRCUIT, AS DRAWN ON THE PLANS."] {
+        y -= 0.2
+        s.put((at.0, y), line, h_note)
+    }
+    y - 0.1
+}
+
+/// The service load calculation, NEC 220.82.
+fn Sheets.load_table(mut s: Sheets, at: (f64, f64), width: f64, e: Power) fails { DrawingError } {
+    let l = e.load()
+    let rows: Vec<Vec<str>> = [
+        ["GENERAL LTG. + RECEPT., 3 VA/SF X ${commas(l.living)} SF", commas(l.lighting)],
+        ["SMALL APPLIANCE, ${plain(l.sabc / 1500.0)} X 1,500 VA", commas(l.sabc)],
+        ["LAUNDRY, ${plain(l.laundry / 1500.0)} X 1,500 VA", commas(l.laundry)],
+    ]
+    for c in e.circuits { if c.info.calc == "appliance" { rows.push(["${c.info.desc}, NAMEPLATE", commas(c.va)]) } }
+    for (words, va) in [("GENERAL LOAD, 220.82(B)", l.general), ("FIRST 10,000 VA AT 100% + REST AT 40%", l.demand),
+        ("HEAT PUMPS + AHU STRIP HEAT AT 100%, 220.82(C)", l.hvac), ("TOTAL DEMAND LOAD", l.total)] { rows.push([words.clone(), commas(va)]) }
+    let amps = fixed(l.amps, 0)
+    rows.push(["SERVICE: ${commas(l.total)} VA / 240 V", "$amps A"])
+    if l.amps > panel_amps { fail drawing_error("The load, $amps A, is more than the ${plain(panel_amps)} A service") }
+    let y = s.schedule(at, title: "SERVICE LOAD CALCULATION (NEC 220.82)", columns: [width - 0.85, 0.85], aligns: "lr", header: ["LOAD", "VA"], rows: rows, row_height: 0.2) - 0.18
+    for line in ["$amps A <= ${plain(panel_amps)} A SERVICE: OK.", "SERVICE CONDUCTORS 2/0 CU OR 4/0 AL (NEC 310.12).", "GEC #4 CU TO CONCRETE-ENCASED ELECTRODE (250.52(A)(3))."] {
+        s.put((at.0, y), line, h_note)
+        y -= 0.19
+    }
+}
+
+/// The lighting fixture schedule: each fixture type, and how many the plans hold.
+fn fixture_rows(e: Power) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = []
+    for (mark, block, words, va, mount) in [
+        ("A", "E-RECESSED", "6\" LED DOWNLIGHT, IC, AIR-TIGHT, 3000K (WET LISTED AT SHOWER/TUB)", "15", "RECESSED"),
+        ("B", "E-CEILING", "LED CEILING FIXTURE / PENDANT, 3000K, OWNER SELECTED", "60", "CEILING / PENDANT"),
+        ("C", "E-FAN", "52\" CEILING FAN W/ LED LIGHT KIT (WET RATED AT LANAI)", "100", "FAN-RATED BOX"),
+        ("D", "E-WALLLIGHT", "LED WALL SCONCE / VANITY / EXTERIOR WET LISTED", "40", "WALL, 72\" A.F.F."),
+        ("E", "E-EXHAUST", "EXHAUST FAN, 50 CFM MIN., DUCTED OUTSIDE, ENERGY STAR", "50", "CEILING"),
+        ("F", "E-SMOKE", "SMOKE / CO ALARM, 120 V, 10-YR BATTERY BACKUP", "5", "CEILING"),
+    ] {
+        let count: u64 = 0
+        for x in e.devices { if x.block == block { count += 1 } }
+        rows.push([mark.clone(), words.clone(), va.clone(), mount.clone(), "$count"])
+    }
+    rows
+}
+
+/// The service one-line diagram, not to scale, from the utility to panel A.
+fn Sheets.one_line(mut s: Sheets, at: (f64, f64), width: f64) {
+    let cx = at.0 + 1.0
+    let _ = s.heading(at, width, "SERVICE ONE-LINE DIAGRAM")
+    s.put((at.0, at.1 - h_label - 0.2), "NOT TO SCALE", h_small, valign: "top")
+    s.on("E-POWR")
+    // The utility's transformer.
+    let y = at.1 - 0.85
+    s.circle((cx, y), 0.16)
+    s.circle((cx, y - 0.22), 0.16)
+    s.beside(cx + 0.35, y, [(0.11f64, "UTILITY PAD-MOUNT TRANSFORMER")])
+    y -= 0.38
+    s.upright(cx, y, y - 0.7)
+    s.beside(cx + 0.35, y, [(0.35f64, "UNDERGROUND LATERAL BY UTILITY")])
+    y -= 0.7
+    // The meter.
+    s.circle((cx, y - 0.2), 0.2)
+    s.put((cx, y - 0.2), "M", h_label, align: "center", valign: "middle")
+    s.beside(cx + 0.35, y, [(0.2f64, "METER, 200 A, ABOVE D.F.E.")])
+    y -= 0.4
+    s.upright(cx, y, y - 0.3)
+    y -= 0.3
+    // The service disconnect: the main breaker in the meter/main, where the neutral and the
+    // grounding meet: the main bonding jumper and the grounding electrode conductor.
+    s.rect((cx - 0.25, y - 0.55), 0.5, 0.55)
+    s.arc((cx + 0.05, y - 0.27), 0.15, 110.0, 250.0)
+    s.beside(cx + 0.4, y, [(0.1f64, "MAIN BKR. 200 A = SERVICE DISCONNECT,"), (0.28f64, "\"EMERGENCY DISCONNECT\" (230.85); SPD (230.67)"), (0.46f64, "MAIN BONDING JUMPER HERE (250.24(B), 250.28)")])
+    // The electrode conductor from the service disconnect to the footing steel.
+    let ground = y - 0.27
+    let gx = cx - 0.7
+    s.line((cx - 0.25, ground), (gx, ground))
+    s.upright(gx, ground, ground - 0.45)
+    for k in [0.0f64, 1.0, 2.0] { s.level(ground - 0.45 - 0.07 * k, gx - 0.12 + 0.04 * k, gx + 0.12 - 0.04 * k) }
+    y -= 0.55
+    s.beside(cx + 0.4, y, [(0.12f64, "#4 CU GEC TO FOOTING STEEL, AT THE SERVICE"), (0.3f64, "(250.24(A), 250.52(A)(3)); BOND METAL WATER"), (0.48f64, "PIPE, IF ANY (250.104)")])
+    // The feeder to panel A: four wires, the fourth the equipment grounding conductor.
+    s.upright(cx, y, y - 1.3)
+    for k in [0.0f64, 1.0, 2.0, 3.0] {
+        let at = y - 0.75 + k * 0.07
+        s.line((cx - 0.07, at - 0.035), (cx + 0.07, at + 0.035))
+    }
+    s.put((cx - 0.1, y - 0.62), "G", h_small, align: "right", valign: "middle")
+    s.beside(cx + 0.4, y, [(0.7f64, "4-WIRE FEEDER: (3) 2/0 CU + #6 CU EGC,"), (0.88f64, "OR (3) 4/0 AL + #4 AL EGC (215.6, 250.122),"), (1.06f64, "IN 2\" PVC SCH. 80")])
+    y -= 1.3
+    // Panel A.
+    s.rect((cx - 0.45, y - 0.6), 0.9, 0.6)
+    s.put((cx, y - 0.3), "\"A\"", h_label, align: "center", valign: "middle")
+    s.beside(cx + 0.6, y, [(0.12f64, "PANEL \"A\", ${plain(panel_amps)} A, $panel_spaces SP., GARAGE"), (0.3f64, "FEEDER PANEL: NEUTRAL ISOLATED, NO MBJ;"), (0.48f64, "EGC BONDED TO ENCLOSURE (250.24(A)(5))")])
+}
+/// Words beside a part of the diagram, each line its own distance under `y`.
+fn Sheets.beside(mut s: Sheets, x: f64, y: f64, lines: [(f64, str)]) {
+    for (down, words) in lines { s.put((x, y - down), words, h_note, valign: "middle") }
+}
+
+fn electrical_notes(dryer: str) -> Vec<str> {
+    [
+        "ALL WORK PER NFPA 70, NATIONAL ELECTRICAL CODE, 2020 EDITION, AS ADOPTED BY THE 2023 FBC, AND THE SERVING UTILITY'S RULES. CONTRACTOR VERIFIES THE SERVICE POINT WITH THE UTILITY.",
+        "SERVICE: 200 A, 120/240 V, 1 PHASE, 3 WIRE, UNDERGROUND. METER/MAIN OUTDOORS ON THE GARAGE WEST WALL; ITS MAIN BREAKER IS THE SERVICE DISCONNECT, MARKED \"EMERGENCY DISCONNECT, SERVICE DISCONNECT\" (NEC 230.85), WITH THE MAIN BONDING JUMPER AND THE GEC THERE (250.24). PANEL A IS A FEEDER PANEL: 4-WIRE FEEDER WITH AN EGC (215.6), NEUTRAL ISOLATED FROM THE ENCLOSURE (250.24(A)(5)). TYPE 1 OR 2 SPD AT THE SERVICE (NEC 230.67).",
+        "AFCI: EVERY 120 V, 15 AND 20 A BRANCH CIRCUIT SUPPLYING OUTLETS OR DEVICES IN KITCHENS, FAMILY AND LIVING ROOMS, DENS, BEDROOMS, CLOSETS, HALLWAYS, LAUNDRY AREAS AND SIMILAR ROOMS IS PROTECTED BY A LISTED COMBINATION-TYPE AFCI AT THE PANEL (NEC 210.12(A)).",
+        "GFCI: EVERY 125 V THROUGH 250 V RECEPTACLE IN BATHROOMS, GARAGES, OUTDOORS, KITCHENS WHERE SERVING COUNTERTOPS, WITHIN 6 FT OF A SINK, AND IN LAUNDRY AREAS, INCLUDING THE 240 V DRYER RECEPTACLE ON A 2-POLE GFCI BREAKER (CKT. $dryer), AND THE DISHWASHER OUTLET, IS GFCI PROTECTED (NEC 210.8(A), 210.8(D)).",
+        "TAMPER-RESISTANT: ALL 15 AND 20 A, 125 AND 250 V NONLOCKING RECEPTACLES ARE LISTED TAMPER-RESISTANT (NEC 406.12). OUTDOOR RECEPTACLES ARE WEATHER-RESISTANT WITH IN-USE COVERS (NEC 406.9(B)).",
+        "RECEPTACLES: NO POINT ALONG A WALL LINE MORE THAN 6 FT FROM A RECEPTACLE (NEC 210.52(A)); NO POINT ALONG A COUNTERTOP MORE THAN 24\" FROM ONE (210.52(C)(1)); ISLAND OUTLETS PER 210.52(C)(2). AT LEAST ONE OUTDOOR RECEPTACLE AT THE FRONT AND THE BACK (210.52(E)).",
+        "BRANCH CIRCUITS: TWO OR MORE 20 A SMALL-APPLIANCE CIRCUITS, ONE 20 A LAUNDRY, ONE 20 A BATHROOM AND ONE 20 A GARAGE CIRCUIT (NEC 210.11(C)). COPPER, TYPE NM-B OR THHN/THWN-2; #14 MIN. ON 15 A, #12 ON 20 A.",
+        "SMOKE AND CO ALARMS: COMBINATION SMOKE/CO ALARMS IN EACH SLEEPING ROOM, OUTSIDE EACH SLEEPING AREA AND ON EACH STORY (FBC-R R314.3, R315.3), 120 V WITH BATTERY BACKUP, INTERCONNECTED SO THAT ALL SOUND WHEN ONE DOES (R314.4, R315.5). LISTED TO UL 217 AND UL 2034.",
+        "HVAC (SEE M-101): DISCONNECT WITHIN SIGHT OF EACH HEAT PUMP AND AIR HANDLER (NEC 440.14), 125 V SERVICE RECEPTACLE WITHIN 25 FT (NEC 210.63). ATTIC: LIGHTS AT THE ACCESS AND AT AHU-2, SWITCHED AT THE ACCESS OPENING, AND A GFCI RECEPTACLE AT AHU-2 (FBC-R M1305.1.3.1, NEC 210.70(A)(3)). BREAKERS PER THE UNIT'S NAMEPLATE MOCP; VERIFY BEFORE ROUGH-IN.",
+        "FLOOD ZONE AE: THE METER, PANEL, CONDENSERS, AIR HANDLERS AND WATER HEATER ARE AT OR ABOVE THE D.F.E. OF 10.00' NAVD (FBC-R R322.1.6). WIRING BELOW THE D.F.E. IN THE GARAGE IS LIMITED TO WHAT THE GARAGE NEEDS AND IS GFCI PROTECTED.",
+        "LIGHTING: ALL PERMANENTLY INSTALLED FIXTURES ARE HIGH-EFFICACY (FBC-EC R404.1). RECESSED FIXTURES IN INSULATED CEILINGS ARE IC-RATED, AIR-TIGHT. FIXTURES OVER TUBS AND SHOWERS ARE LISTED FOR DAMP LOCATIONS. CLOSET FIXTURES PER NEC 410.16.",
+        "MOUNTING HEIGHTS TO CENTER UNLESS NOTED: RECEPTACLES 16\", COUNTER RECEPTACLES 44\", SWITCHES 48\", EXTERIOR WP RECEPTACLES 18\" ABOVE GRADE MIN. CEILING FANS ON LISTED FAN-SUPPORT BOXES (NEC 314.27(C)).",
+    ]
+}
+
+fn Sheets.electrical_sheet(mut s: Sheets, e: Power) fails { DrawingError } {
+    s.define_low_voltage()
+    let v = s.view(64.0)
+    s.power_plan(v, e, first_floor())?
+    s.power_plan(v, e, second_floor())?
+    s.sheet("E-101") { s =>
+        let y = s.two_plans(v, electrical_origins[0], electrical_origins[1], ["FIRST FLOOR POWER AND LIGHTING PLAN", "SECOND FLOOR POWER AND LIGHTING PLAN"])
+        s.electrical_legend((field.x0 + 0.1, y), 4.0)
+        let x = field.x0 + 4.4
+        let under = s.panel_schedule((x, y), e)
+        let _ = s.schedule((x, under - 0.3), title: "LIGHTING FIXTURE SCHEDULE", columns: [0.5f64, 5.6, 0.5, 1.6, 0.5], aligns: "clrlr",
+            header: ["TYPE", "DESCRIPTION", "VA", "MOUNTING", "QTY"], rows: fixture_rows(e), row_height: 0.22)
+        let wide: f64 = 0.0
+        for w in panel_columns { wide += w }
+        let next = x + wide + 0.35
+        s.load_table((next, y), field.x0 + 24.0 + 0.35 - next, e)?
+        // The notes, down the right side, and the one-line diagram under them.
+        let width = field.x1 - beside_plans.0
+        let end = s.column(beside_plans, width, "ELECTRICAL NOTES", electrical_notes(e.circuit("DRYER")?.label))
+        s.one_line((beside_plans.0, end - 0.4), width)
+    }?
+}
