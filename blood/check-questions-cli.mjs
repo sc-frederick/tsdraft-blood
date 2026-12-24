@@ -67,7 +67,7 @@ try {
     true,
   );
   const wide = { sheet: layout, xrefs, within: 100 };
-  assert.ok(nearPoint(read, at, wide).length > 1);
+  assert.ok(nearPoint(read, at, wide).entities.length > 1);
   run({ kind: "near", at, ...wide, most: 1 }, nearPoint(read, at, { ...wide, most: 1 }));
   run({ kind: "areas", layout, xref: "BASE" }, xrefAreas(read, layout, "BASE"));
   run({ kind: "sheet", layout: "missing" }, null);
