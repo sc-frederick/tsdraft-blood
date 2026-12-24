@@ -66,7 +66,7 @@ priv fn scene_arc(mut out: std.bytes.Bytes, m: CadMatrix, l: SceneLook, center: 
             out.push_byte(' ')
             scene_coordinate(mut out,turn)?
             out.push_str(if large { " 1 " } else { " 0 " })
-            out.push_str(if m.a*m.d >= m.b*m.c { "1 " } else { "0 " })
+            out.push_str(if !(m.a*m.d < m.b*m.c) { "1 " } else { "0 " })
             scene_append_pair(mut out,ends[1],b" ")?
             out.push_byte('"')
             return
@@ -95,74 +95,36 @@ priv fn scene_arc(mut out: std.bytes.Bytes, m: CadMatrix, l: SceneLook, center: 
     }
 }
 
-priv fn scene_poly(mut out: std.bytes.Bytes, e: std.json.DocNode, m: CadMatrix, l: SceneLook, mut box: GeoBox, recovered: bool, live: bool, reading: bool = false) fails { DrawingError } {
-    let closed = cad_bool(e, "closed")
+priv fn scene_poly(mut out: std.bytes.Bytes, e: std.json.DocNode, m: CadMatrix, l: SceneLook, mut box: GeoBox) fails { DrawingError } {
+    let closed = cad_truth(e, "closed")
     let list = cad_field(e, "points")
-    // The command preserves an omitted entity as an empty SVG polyline.
-    // Its mark retains the original index and contributes no geometry.
-    if !list.is_array() || (list.len() < 2 && !reading && !(live && list.len() == 0) && !(recovered && std.bytes.eq(e.raw_bytes(),OMIT_EMPTY))) {
-        fail drawing_error("Invalid polyline")
-    }
     let it = list.elems()
-    let bulges = cad_field(e, "bulges")
-    let reader = bulges.elems()
-    let arcs: Vec<f64> = []
-    let curved = false
-    while reader.next(bulges) is .Some(b) {
-        let x = cad_round(b.as_f64() ?? 0.0)
-        if x != 0.0 { curved = true }
-        arcs.push(x)
-    }
-    if !curved {
-        // Straight polylines need no vertex tape, including during the
-        // initial model extent pass that only visits the points.
-        if !l.measure { out.push_str(if closed { "<polygon points=\"" } else { "<polyline points=\"" }) }
-        let first = true
-        while it.next(list) is .Some(p) {
-            let v = cad_pair(p)
-            cad_include(mut box,v)
-            if !l.measure {
-                if !first { out.push_byte(' ') }
-                first = false
-                scene_append_pair(mut out,scene_xy(m,l,v),b",")?
-            }
-        }
-        if !l.measure { out.push_byte('"') }
-        return
-    }
-    let pts: Vec<GeoPoint> = []
-    pts.reserve(list.len())
+    if !l.measure { out.push_str(if closed { "<polygon points=\"" } else { "<polyline points=\"" }) }
+    let first = true
     while it.next(list) is .Some(p) {
         let v = cad_pair(p)
         cad_include(mut box,v)
-        pts.push(v)
-    }
-    if !l.measure { out.push_bytes(b"<path d=\"") }
-    let start = out.len()
-    let scratch = scene_scratch()
-    if reading { let _ = try cad_polyline(mut scratch,e,false,mut box) } else { cad_polyline(mut scratch,e,false,mut box)? }
-    let count = if closed { pts.len() } else { pts.len()-1 }
-    for i in 0..count {
-        let a = cad_rounded(pts[i])
-        let b = cad_rounded(pts[(i+1)%pts.len()])
-        let bulge = arcs.get_cloned(i) ?? 0.0
-        cad_include(mut box, a)
-        cad_include(mut box, b)
-        if l.measure || (a.x == b.x && a.y == b.y) { continue }
-        if out.len() == start { out.push_bytes(b"M "); scene_append_pair(mut out,scene_xy(m,l,a),b" ")? }
-        if bulge == 0.0 { out.push_bytes(b" L "); scene_append_pair(mut out,scene_xy(m,l,b),b" ")?; continue }
-        if scene_bulge(a,b,bulge) is .Some(arc) {
-            out.push_str(scene_edge(arc,m,l,0.0,1.0,0.0,.Some(b))?)
+        if !l.measure {
+            if !first { out.push_byte(' ') }
+            first = false
+            scene_append_pair(mut out,scene_xy(m,l,v),b",")?
         }
     }
     if !l.measure { out.push_byte('"') }
 }
 
+priv fn scene_dim_mask(s: std.json.DocNode) -> (bool, u64) {
+    let .Some(mask) = s.get("textMask") else { return (false, 0) }
+    if mask.as_bool() ?? false { return (true, 0) }
+    let color = if mask.is_object() { scene_mask_color(mask) } else { 0u64 }
+    (color > 0, color)
+}
+
 priv fn scene_dimension(mut out: std.bytes.Bytes, mut shx: SceneShapes, line_root: std.json.DocNode, lines: Scene, root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, at: ScenePlace, index: u64, l: SceneLook,
     pen: ScenePen, mark: SceneTag, mut box: GeoBox) fails { DrawingError } {
     let .Some(i) = p.picture_index.get_cloned("${at.owner}/$index") else {
-        if l.measure { return }
-        fail drawing_error("Missing dimension geometry")
+        if !l.measure { scene_empty(mut out,mark) }
+        return
     }
     let pic = p.pictures[i]
     box = pic.bounds
@@ -174,6 +136,8 @@ priv fn scene_dimension(mut out: std.bytes.Bytes, mut shx: SceneShapes, line_roo
         return
     }
     let s = cursor.next(cad_field(root, "dimensionStyles")) ?? root
+    let wrong = scene_wrong_style(s,e,false)
+    if !wrong.is_empty() { fail drawing_error("The $wrong of the dimension style ${pic.style} has the wrong type") }
     let ext = cad_dim_weight(s, "extensionLineweight")
     let dim = cad_dim_weight(s, "dimensionLineweight")
     if ext < 0.0 { ext = pen.weight }
@@ -182,9 +146,9 @@ priv fn scene_dimension(mut out: std.bytes.Bytes, mut shx: SceneShapes, line_roo
     out.push_bytes(b"<g ")
     scene_put_tag(mut out,mark)
     out.push_bytes(b" data-dimension=\"")
-    for t in pic.geometry.labels {
+    if pic.geometry.labels.get_view(0) is .Some(t) {
         let start: u64 = if t.value.starts_with("\\A1;") { 4 } else { 0 }
-        if t.value.len() > start { scene_put_xml(mut out,t.value[start..t.value.len()]); break }
+        scene_put_xml(mut out,t.value[start..t.value.len()])
     }
     out.push_byte('"')
     let group = SceneGroup { alpha: pen.alpha }
@@ -215,7 +179,7 @@ priv fn scene_dimension(mut out: std.bytes.Bytes, mut shx: SceneShapes, line_roo
     let after = SceneGroup { any: true }
     if apart { scene_dim_arrows(mut solid,mut after,mut shx,line_root,lines,pic.geometry.arrows,thin,dim,m,l,pen)? }
     else { scene_dim_arrows(mut out,mut group,mut shx,line_root,lines,pic.geometry.arrows,thin,dim,m,l,pen)? }
-    let (masked, color) = cad_dim_mask(s)?
+    let (masked, color) = scene_dim_mask(s)
     for t in pic.geometry.labels {
         scene_next(mut group,mut out,l)
         scene_para(mut out,t.layout,t.value,t.middle,t.rotation,t.height,(color,if masked { 1.25 } else { 0.0 }),m,l,pen,scene_tag(b"data-part=\"text\""))?
@@ -268,7 +232,7 @@ priv fn scene_figure(mut out: std.bytes.Bytes, mut shx: SceneShapes, mut kept: S
     if kind == "point" { out.push_str(scene_point(e,m,l,pen,mark,mut box)?); return }
     if kind == "wipeout" { out.push_str(scene_wipeout(root,e,m,l,pen,mark,mut box)?); return }
     if kind == "hatch" { out.push_str(scene_hatch(root,e,s.plan,m,l,pen,mark,gradient,scope,mut definition,mut box)?); return }
-    if kind == "paragraph" { scene_paragraph(mut out,mut kept,scene_layout_key(at,index),e,s.plan,m,l,pen,mark,mut box,at.cells,s.reading)?; return }
+    if kind == "paragraph" { scene_paragraph(mut out,mut kept,scene_layout_key(at,index),e,s.plan,m,l,pen,mark,mut box,at.cells)?; return }
     let factor = if s.reading { cad_num(e,"linetypeScale",1.0) } else { 1.0 }
     if factor > 0.0 && factor != 1.0 {
         let look = l.clone()
@@ -319,39 +283,65 @@ priv fn scene_corner_list(e: std.json.DocNode) -> Vec<GeoPoint> {
     out
 }
 
-// Whether a curve of a read file draws. A spline or an ellipse the rules of a
-// drawing refuse does not, nor does a closed polyline of one point with an arc
-// or a width.
-priv fn scene_curve_drawn(e: std.json.DocNode, kind: str) -> bool {
-    if kind == "polyline" {
-        if cad_count(e,"points") != 1 { return true }
-        return !scene_has_bands(e,true)
-    }
-    if kind != "spline" && kind != "ellipse" { return true }
+// Whether the numbers of a spline or an ellipse are ones a drawing may hold.
+// One the rules of a drawing refuse draws nothing.
+priv fn scene_curve_sound(e: std.json.DocNode, kind: str) -> bool {
     if kind == "ellipse" {
-        for pt in [cad_point(e,"center"),cad_point(e,"majorAxis")] {
-            if !(pt.x.abs() < 1e100 && pt.y.abs() < 1e100) { return false }
-        }
-        if e.get("startParameter").is_some() {
-            let a = cad_num(e,"startParameter")
-            let b = cad_num(e,"endParameter")
-            if !(a >= 0.0 && a < 360.0 && b >= 0.0 && b < 360.0) || cad_round(a)%360.0 == cad_round(b)%360.0 { return false }
-        }
-    } else {
-        for key in ["fitPoints","controlPoints"] {
-            let list = cad_field(e,key)
-            let it = list.elems()
-            while it.next(list) is .Some(v) {
-                let pt = cad_pair(v)
-                if !(pt.x.abs() < 1e100 && pt.y.abs() < 1e100) { return false }
-            }
-        }
+        if !scene_kept(cad_field(e,"center")) || !scene_kept(cad_field(e,"majorAxis")) || !scene_number_field(e.get("ratio")) { return false }
+        if e.get("startParameter").is_none() && e.get("endParameter").is_none() { return true }
+        if !scene_number_field(e.get("startParameter")) || !scene_number_field(e.get("endParameter")) { return false }
+        let a = cad_num(e,"startParameter")
+        let b = cad_num(e,"endParameter")
+        return a >= 0.0 && a < 360.0 && b >= 0.0 && b < 360.0 && cad_round(a)%360.0 != cad_round(b)%360.0
     }
-    let scratch = scene_scratch()
-    let box = cad_empty()
-    if kind == "spline" { cad_spline(mut scratch,e,mut box) catch { DrawingError { .. } => return false } }
-    else { cad_ellipse(mut scratch,e,mut box) catch { DrawingError { .. } => return false } }
+    for key in ["fitPoints","controlPoints"] {
+        let .Some(list) = e.get(key) else { continue }
+        if !list.is_array() { return false }
+        let it = list.elems()
+        while it.next(list) is .Some(v) { if !scene_kept(v) { return false } }
+    }
+    for key in ["startTangent","endTangent"] { if e.get(key) is .Some(v) && !scene_kept(v) { return false } }
+    if e.get("fitPoints").is_some() { return true }
+    for key in ["knots","weights"] {
+        let .Some(list) = e.get(key) else { continue }
+        if !list.is_array() { return false }
+        let it = list.elems()
+        while it.next(list) is .Some(v) { if !scene_number_field(.Some(v)) { return false } }
+    }
+    scene_number_field(e.get("degree"))
+}
+
+// A point of two finite numbers under 1e100.
+priv fn scene_kept(v: std.json.DocNode) -> bool {
+    if !v.is_array() || v.len() != 2 || !scene_number_field(v.at(0)) || !scene_number_field(v.at(1)) { return false }
+    let p = cad_pair(v)
+    p.x.abs() < 1e100 && p.y.abs() < 1e100
+}
+
+// Append the path of a spline or an ellipse. Nothing is drawn of one that has none.
+priv fn scene_bent(mut out: std.bytes.Bytes, e: std.json.DocNode, kind: str, m: CadMatrix, l: SceneLook, dashed: bool,
+    mut flat: Vec<GeoPoint>, mut box: GeoBox) -> bool fails { DrawingError } {
+    if !scene_curve_sound(e,kind) { return false }
+    let start = out.len()
+    let own = cad_empty()
+    let made = try scene_bent_path(mut out,e,kind,m,l,dashed,mut flat,mut own)
+    if made is .Err(error) {
+        // Only a curve that has a path can be one too long to write.
+        let scratch = scene_scratch()
+        let box = cad_empty()
+        let known = if kind == "spline" { try cad_spline(mut scratch,e,mut box) } else { try cad_ellipse(mut scratch,e,mut box) }
+        if known.is_ok() { fail error }
+        out.truncate(start)
+        return false
+    }
+    scene_merge(mut box,own)
     true
+}
+
+priv fn scene_bent_path(mut out: std.bytes.Bytes, e: std.json.DocNode, kind: str, m: CadMatrix, l: SceneLook, dashed: bool,
+    mut flat: Vec<GeoPoint>, mut box: GeoBox) fails { DrawingError } {
+    if kind == "spline" { out.push_str(scene_spline(e,m,l,dashed,mut flat,mut box)?) }
+    else { scene_ellipse(mut out,e,m,l,dashed,mut flat,mut box)? }
 }
 
 priv fn scene_curve(mut out: std.bytes.Bytes, mut shx: SceneShapes, root: std.json.DocNode, e: std.json.DocNode, f: SceneFields, kind: str, s: Scene, m: CadMatrix,
@@ -359,11 +349,6 @@ priv fn scene_curve(mut out: std.bytes.Bytes, mut shx: SceneShapes, root: std.js
     let flat: Vec<GeoPoint> = []
     let start = out.len()
     let dashed = s.patterns.contains(pen.line)
-    if s.reading && !scene_curve_drawn(e,kind) {
-        if kind == "polyline" { for pt in scene_corner_list(e) { cad_include(mut box,pt) } }
-        if !l.measure { scene_empty(mut out,mark) }
-        return
-    }
     if kind == "line" {
         let a = scene_field_pair(f.from)
         let b = scene_field_pair(f.to)
@@ -372,22 +357,32 @@ priv fn scene_curve(mut out: std.bytes.Bytes, mut shx: SceneShapes, root: std.js
         if l.measure { return }
         scene_put_ends(mut out,scene_xy(m,l,a),scene_xy(m,l,b))?
     } else if kind == "polyline" {
-        if scene_has_bands(e,dashed) {
+        if scene_has_bands(e) {
+            if !s.reading && !l.measure && mark.index.is_some() && !scene_wrong_dashed(e,kind).is_empty() {
+                fail drawing_error("The points of the polyline have the wrong type")
+            }
             out.push_str(scene_poly_picture(mut shx, root,e,s,m,l,pen,mark,mut box)?)
             return
         }
-        scene_poly(mut out,e,m,l,mut box,s.recovered,s.live_svg,s.reading)?
+        scene_poly(mut out,e,m,l,mut box)?
     } else if kind == "arc" || kind == "circle" {
         let center = cad_point(e, "center")
-        let r = cad_num(e,"radius")
+        let r = cad_need(e,"radius")
         cad_include(mut box, GeoPoint { x: center.x-r, y: center.y-r })
         cad_include(mut box, GeoPoint { x: center.x+r, y: center.y+r })
         if l.measure { return }
-        scene_arc(mut out,m,l,center,r,cad_num(e,"startAngle"),cad_num(e,"endAngle"),kind == "circle")?
-    } else if kind == "spline" { out.push_str(scene_spline(e,m,l,dashed,mut flat,mut box)?) }
-    else if kind == "ellipse" { scene_ellipse(mut out,e,m,l,dashed,mut flat,mut box)? }
-    else { fail drawing_error("Unsupported SVG entity $kind") }
+        scene_arc(mut out,m,l,center,r,cad_need(e,"startAngle"),cad_need(e,"endAngle"),kind == "circle")?
+    } else if kind == "spline" || kind == "ellipse" {
+        if !scene_bent(mut out,e,kind,m,l,dashed,mut flat,mut box)? {
+            if !l.measure { scene_empty(mut out,mark) }
+            return
+        }
+    } else { fail drawing_error("Unsupported SVG entity $kind") }
     if l.measure { return }
+    if !s.reading && mark.index.is_some() {
+        let wrong = scene_wrong_curve(e,f,kind,dashed)
+        if !wrong.is_empty() { fail drawing_error("The $wrong of the $kind has the wrong type") }
+    }
     scene_put_pen(mut out,l,pen)?
     if dashed {
         // The solid picture stands wherever no dash fits.
@@ -411,13 +406,11 @@ priv fn scene_compose(m: CadMatrix, n: CadMatrix) -> CadMatrix {
         x: origin.x, y: origin.y }
 }
 
-priv fn scene_corners(m: CadMatrix, box: GeoBox, mut into: GeoBox, loose: bool = false) fails { DrawingError } {
+priv fn scene_corners(m: CadMatrix, box: GeoBox, mut into: GeoBox) {
     if box.low.x > box.high.x { return }
     for x in [box.low.x, box.high.x] {
         for y in [box.low.y, box.high.y] {
-            let p = cad_map(m, GeoPoint { x, y })
-            if !loose && (!p.x.is_finite() || !p.y.is_finite()) { fail drawing_error("SVG insert transform overflow") }
-            cad_include(mut into,p)
+            cad_include(mut into,cad_map(m,GeoPoint { x, y }))
         }
     }
 }

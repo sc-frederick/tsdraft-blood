@@ -143,92 +143,195 @@ priv fn scene_family(mut path: std.bytes.Bytes, m: CadMatrix, l: SceneLook, side
     }
 }
 
-// Whether the lines of a read hatch's pattern draw: none does of a pattern
-// that gives a number too large, or over a million lines.
-priv fn scene_pattern_drawn(e: std.json.DocNode, lines: std.json.DocNode) -> bool {
+// A hatch's pattern as it is drawn, its numbers as written. A field the rules
+// refuse is taken as its default.
+priv struct SceneChosen {
+    priv user: bool
+    priv crossed: bool = false
+    priv angle: f64
+    priv scale: f64
+    priv origin: GeoPoint
+    priv source: std.json.DocElems
+}
+
+priv fn scene_finite_number(n: std.json.DocNode, key: str, fallback: f64) -> f64 {
+    let v = (n.get(key) ?? return fallback).as_f64() ?? return fallback
+    if v.is_finite() { v } else { fallback }
+}
+
+// The same, rounded as a file holds it.
+priv fn scene_finite_field(n: std.json.DocNode, key: str, fallback: f64) -> f64 { cad_round(scene_finite_number(n,key,fallback)) }
+
+// Nothing for a solid hatch, for a pattern the drawing lacks and for one whose
+// lines cannot be placed, all of which fill.
+priv fn scene_chosen(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan) -> Option<SceneChosen> {
+    let given = e.get("pattern") ?? return .None
+    if !given.is_object() { return .None }
+    let origin = GeoPoint { x: 0.0,y: 0.0 }
+    let at = cad_field(given,"origin")
+    if at.is_array() && at.len() == 2 { origin = GeoPoint { x: scene_side_number(at.at(0)),y: scene_side_number(at.at(1)) } }
+    let angle = scene_finite_field(given,"angle",0.0)
+    let list = cad_field(root,"patterns")
+    if (given.get("spacing") ?? given).as_f64().is_some() {
+        let scale = scene_finite_field(given,"spacing",0.0)
+        if scale <= 0.0 { return .None }
+        return .Some(SceneChosen { user: true,crossed: cad_bool(given,"crossed"),angle,scale,origin,source: list.elems() })
+    }
+    let source = p.patterns.get_cloned(author_key((given.get("name") ?? return .None).as_str() ?? return .None)) ?? return .None
+    let scale = scene_finite_field(given,"scale",1.0)
+    let cursor = source
+    if scale <= 0.0 || !scene_pattern_whole(cad_field(cursor.next(list) ?? root,"lines")) { return .None }
+    .Some(SceneChosen { user: false,angle,scale,origin,source })
+}
+
+// Whether each line of a pattern is an object of finite numbers.
+priv fn scene_pattern_whole(lines: std.json.DocNode) -> bool {
+    if !lines.is_array() || lines.len() > 32767 { return false }
+    let it = lines.elems()
+    while it.next(lines) is .Some(line) {
+        if !line.is_object() || !scene_number_field(line.get("angle")) { return false }
+        for key in ["base","offset"] {
+            let pair = cad_field(line,key)
+            if !pair.is_array() || !scene_number_field(pair.at(0)) || !scene_number_field(pair.at(1)) { return false }
+        }
+        if line.get("dashes") is .Some(dashes) {
+            if !dashes.is_array() || dashes.len() > 32767 { return false }
+            let runs = dashes.elems()
+            while runs.next(dashes) is .Some(dash) { if !scene_number_field(.Some(dash)) { return false } }
+        }
+    }
+    true
+}
+
+priv fn scene_number_field(v: Option<std.json.DocNode>) -> bool {
+    let .Some(n) = v else { return false }
+    (n.as_f64() ?? return false).is_finite()
+}
+
+// The box a pattern's lines cross, from the loops' numbers as given, each side
+// grown by the height of its arc. Nothing for a loop with a point or a bulge
+// that is no finite number.
+priv fn scene_loops_box(loops: std.json.DocNode) -> Option<GeoBox> {
     let box = cad_empty()
-    let loops = cad_field(e,"loops")
     let scan = loops.elems()
     while scan.next(loops) is .Some(ring) {
-        let points = scene_corner_list(ring)
+        if !ring.is_object() { continue }
+        let list = cad_field(ring,"points")
+        let points: Vec<GeoPoint> = []
+        let it = list.elems()
+        while it.next(list) is .Some(v) {
+            if !v.is_array() || !scene_number_field(v.at(0)) || !scene_number_field(v.at(1)) { return .None }
+            points.push(cad_pair(v))
+        }
         let bulges = cad_field(ring,"bulges")
         let arcs = bulges.elems()
         for i in 0..points.len() {
             let a = points[i]
             let b = points[(i+1)%points.len()]
-            let bend = if arcs.next(bulges) is .Some(v) { (v.as_f64() ?? 0.0).abs() } else { 0.0 }
-            let grow = bend*js_hypot(b.x-a.x,b.y-a.y)/2.0
+            let bend = 0.0
+            if bulges.is_array() && arcs.next(bulges) is .Some(v) {
+                if !scene_number_field(.Some(v)) { return .None }
+                bend = (v.as_f64() ?? 0.0).abs()
+            }
+            let grow = if bend == 0.0 { 0.0 } else { bend*js_hypot(b.x-a.x,b.y-a.y)/2.0 }
             for pt in [a,b] {
                 cad_include(mut box,GeoPoint { x: pt.x-grow,y: pt.y-grow })
                 cad_include(mut box,GeoPoint { x: pt.x+grow,y: pt.y+grow })
             }
         }
     }
-    if !(box.low.x <= box.high.x && box.low.y <= box.high.y) { return false }
-    let reach: f64 = 0.0
-    let count: f64 = 0.0
+    if box.low.x <= box.high.x && box.low.y <= box.high.y { .Some(box) } else { .None }
+}
+
+// Whether a pattern's lines draw inside the loops: none does of a pattern
+// that gives a number too large, or over a million lines.
+priv fn scene_pattern_drawn(box: GeoBox, c: SceneChosen, lines: std.json.DocNode) -> bool {
+    let away = c.origin.x.abs().max(c.origin.y.abs())
+    let reach = away
+    let count = 0.0
+    if c.user {
+        reach = reach.max(c.angle.abs()+90.0).max(c.scale)
+        count = scene_lines_across(box,c.angle,c.scale)
+        if c.crossed { count += scene_lines_across(box,c.angle+90.0,c.scale) }
+        return scene_reach_kept(reach) && count <= 1000000.0
+    }
+    let angles: f64 = 0.0
+    let bases: f64 = 0.0
+    let most: f64 = 0.0
     let each = lines.elems()
     while each.next(lines) is .Some(line) {
         let angle = cad_num(line,"angle")
         let base = cad_point(line,"base")
         let offset = cad_point(line,"offset")
-        reach = reach.max(angle.abs()).max(base.x.abs()+base.y.abs()).max(offset.x.abs()+offset.y.abs())
+        angles = angles.max(angle.abs())
+        bases = bases.max(base.x.abs()+base.y.abs())
+        most = most.max(offset.x.abs()+offset.y.abs())
         let dashes = cad_field(line,"dashes")
         let runs = dashes.elems()
-        while runs.next(dashes) is .Some(dash) { reach = reach.max((dash.as_f64() ?? 0.0).abs()) }
-        let d = cad_direction(angle)
-        let across = (box.high.x-box.low.x)*d.y.abs()+(box.high.y-box.low.y)*d.x.abs()
-        count += (across/offset.y.abs()).floor()+1.0
+        while runs.next(dashes) is .Some(dash) { most = most.max((dash.as_f64() ?? 0.0).abs()) }
+        count += scene_lines_across(box,angle+c.angle,offset.y*c.scale)
     }
-    reach < 1e100 && count <= 1000000.0
+    reach = (angles+c.angle.abs()).max(bases*c.scale+away).max(most*c.scale)
+    scene_reach_kept(reach) && count <= 1000000.0
+}
+
+// Written with 15 digits, a number just under 1e100 would print as 1e+100.
+priv fn scene_reach_kept(reach: f64) -> bool { reach.is_finite() && (std.num.parse_f64(std.text.fmt_f64_sci(reach,14)) ?? reach) < 1e100 }
+
+priv fn scene_lines_across(box: GeoBox, angle: f64, apart: f64) -> f64 {
+    let d = cad_direction(angle)
+    (((box.high.x-box.low.x)*d.y.abs()+(box.high.y-box.low.y)*d.x.abs())/apart.abs()).floor()+1.0
+}
+
+// A loop's corners as written. A value that is no number counts as 0.
+priv fn scene_loop_corners(ring: std.json.DocNode) -> Vec<GeoPoint> {
+    let list = cad_field(ring,"points")
+    let out: Vec<GeoPoint> = []
+    let it = list.elems()
+    while it.next(list) is .Some(v) { out.push(GeoPoint { x: scene_side_number(v.at(0)),y: scene_side_number(v.at(1)) }) }
+    out
 }
 
 priv fn scene_hatch(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m: CadMatrix, l: SceneLook,
     pen: ScenePen, tag: SceneTag, gradient: u64, scope: str, mut definition: str, mut box: GeoBox) -> str fails { DrawingError } {
-    let shade = SceneShade {}
-    let shaded = e.get("gradient").is_some()
-    if shaded && l.measure {
-        let scratch = scene_scratch()
-        cad_gradient(mut scratch,cad_field(e,"gradient"))?
+    let loops = cad_field(e,"loops")
+    if l.measure {
+        let rings = loops.elems()
+        while rings.next(loops) is .Some(ring) { scene_loop_box(ring,mut box) }
+        return ""
     }
-    if shaded && !l.measure {
-        shade.angle = scene_fifteen(cad_round(cad_num(cad_field(e,"gradient"),"angle"))*std.f64.PI/180.0)
+    let mark = scene_tag_str(tag)
+    let chosen = scene_chosen(root,e,p)
+    let patterned = chosen.is_some()
+    let shaded = !patterned && e.get("gradient").is_some()
+    let shade = SceneShade {}
+    if shaded {
+        let g = cad_field(e,"gradient")
+        if !scene_gradient_whole(g) { return "<g $mark/>" }
+        shade.angle = scene_fifteen(scene_finite_field(g,"angle",0.0)*std.f64.PI/180.0)
         let quarter = std.f64.PI/2.0
         shade.reduced = shade.angle-quarter*(shade.angle/quarter+0.5).floor()
         shade.dir = cad_vector(shade.reduced)
     }
-    let loops = cad_field(e,"loops")
     let reader = loops.elems()
     let path = std.bytes.Bytes.new()
     let sides: Vec<(GeoPoint,GeoPoint,Option<SceneArc>)> = []
-    let patterned = e.get("pattern").is_some()
     while reader.next(loops) is .Some(ring) {
-        let list = cad_field(ring,"points")
-        let points = list.elems()
-        let all: Vec<GeoPoint> = []
-        while points.next(list) is .Some(a) {
-            let pt = cad_pair(a)
-            cad_include(mut box,pt)
-            let v = cad_rounded(pt)
-            all.push(v)
-        }
-        if p.reading && all.is_empty() { continue }
-        if all.len() < 2 && !p.reading { fail drawing_error("Invalid hatch loop") }
-        if all.len() > 1 && ring.get("bulges").is_some() {
-            let scratch = scene_scratch()
-            cad_polyline(mut scratch,ring,true,mut box)?
-        }
-        if l.measure { continue }
+        if !ring.is_object() { continue }
+        scene_loop_box(ring,mut box)
+        let all = scene_loop_corners(ring)
+        if all.is_empty() { continue }
         if !patterned {
             path.push_str(if path.is_empty() { "M " } else { " M " })
             scene_append_pair(mut path,scene_xy(m,l,all[0]),b" ")?
         }
         let arcs = cad_field(ring,"bulges")
         let bends = arcs.elems()
+        let bent = arcs.is_array() && arcs.len() == all.len()
         for i in 0..all.len() {
             let a = all[i]
             let b = all[(i+1)%all.len()]
-            let bulge = if bends.next(arcs) is .Some(bend) { cad_round(bend.as_f64() ?? 0.0) } else { 0.0 }
+            let bulge = if bent { scene_side_number(bends.next(arcs)) } else { 0.0 }
             let curve = scene_bulge(a,b,bulge)
             if patterned || shaded {
                 scene_shade_point(mut shade,a)
@@ -240,44 +343,59 @@ priv fn scene_hatch(root: std.json.DocNode, e: std.json.DocNode, p: CadPlan, m: 
         }
         if !patterned { path.push_bytes(b" Z") }
     }
-    if l.measure { return "" }
-    let mark = scene_tag_str(tag)
-    if shaded {
-        let id = "tsdraft-gradient-$scope$gradient"
-        definition = scene_gradient(cad_field(e,"gradient"),shade,id,m,l)?
-        if definition.is_empty() { return "<g $mark/>" }
-        return "<path d=\"${scene_str(move path)}\" fill=\"url(#$id)\" fill-rule=\"evenodd\" stroke=\"none\" $mark data-hatch=\"\" data-gradient=\"\"/>"
+    let .Some(c) = chosen else {
+        if path.is_empty() { return "<g $mark/>" }
+        if shaded {
+            let id = "tsdraft-gradient-$scope$gradient"
+            definition = scene_gradient(cad_field(e,"gradient"),shade,id,m,l)?
+            if definition.is_empty() { return "<g $mark/>" }
+            return "<path d=\"${scene_str(move path)}\" fill=\"url(#$id)\" fill-rule=\"evenodd\" stroke=\"none\" $mark data-hatch=\"\" data-gradient=\"\"/>"
+        }
+        return "<path d=\"${scene_str(move path)}\" fill=\"${pen.color}\" fill-rule=\"evenodd\" stroke=\"none\" $mark data-hatch=\"\"/>"
     }
-    if p.reading && !patterned && path.is_empty() { return "<g $mark/>" }
-    if !patterned { return "<path d=\"${scene_str(move path)}\" fill=\"${pen.color}\" fill-rule=\"evenodd\" stroke=\"none\" $mark data-hatch=\"\"/>" }
-    let pattern = cad_field(e,"pattern")
-    let user = pattern.get("spacing").is_some()
-    let angle = cad_round(cad_num(pattern,"angle"))
-    let scale = cad_round(cad_num(pattern,if user { "spacing" } else { "scale" },1.0))
-    let origin = cad_rounded(cad_point(pattern,"origin"))
-    let source = if user { root } else {
-        let name = cad_str(pattern,"name")
-        let .Some(c) = p.patterns.get_cloned(author_key(name)) else { fail drawing_error("Unknown hatch pattern $name") }
-        c.next(cad_field(root,"patterns")) ?? root
-    }
-    let lines = cad_field(source,"lines")
-    let count: u64 = if user { if cad_bool(pattern,"crossed") { 2 } else { 1 } } else { lines.len() }
+    let cursor = c.source
+    let lines = if c.user { cad_field(root,"") } else { cad_field(cursor.next(cad_field(root,"patterns")) ?? root,"lines") }
+    let .Some(around) = scene_loops_box(loops) else { return "<g $mark/>" }
+    if !scene_pattern_drawn(around,c,lines) { return "<g $mark/>" }
+    let count: u64 = if c.user { if c.crossed { 2 } else { 1 } } else { lines.len() }
     let it = lines.elems()
-    if p.reading && !scene_pattern_drawn(e,lines) { return "<g $mark/>" }
     let budget: u64 = 2000000
     for i in 0..count {
         let line = it.next(lines) ?? root
-        let turn = angle+(if user { i.to_f64()*90.0 } else { cad_num(line,"angle") })
-        let a = cad_rotate(cad_point(line,"base"),scale,angle)
-        let b = cad_rotate(if user { GeoPoint { x: 0.0, y: 1.0 } } else { cad_point(line,"offset") },scale,turn)
-        let base = GeoPoint { x: scene_fifteen(origin.x+a.x), y: scene_fifteen(origin.y+a.y) }
+        let turn = c.angle+(if c.user { i.to_f64()*90.0 } else { cad_num(line,"angle") })
+        let a = cad_rotate(if c.user { GeoPoint { x: 0.0,y: 0.0 } } else { cad_point(line,"base") },c.scale,c.angle)
+        let b = cad_rotate(if c.user { GeoPoint { x: 0.0, y: 1.0 } } else { cad_point(line,"offset") },c.scale,turn)
+        let base = GeoPoint { x: scene_fifteen(c.origin.x+a.x), y: scene_fifteen(c.origin.y+a.y) }
         let offset = GeoPoint { x: scene_fifteen(b.x), y: scene_fifteen(b.y) }
         let runs = cad_field(line,"dashes")
         let dash = runs.elems()
         let pattern_dashes: Vec<f64> = []
-        while dash.next(runs) is .Some(item) { pattern_dashes.push(scene_fifteen((item.as_f64() ?? 0.0)*scale)) }
+        while !c.user && dash.next(runs) is .Some(item) { pattern_dashes.push(scene_fifteen((item.as_f64() ?? 0.0)*c.scale)) }
         scene_family(mut path,m,l,sides,shade.plain,base,offset,scene_fifteen(turn),pattern_dashes,mut budget)?
     }
     if path.is_empty() { return "<g $mark/>" }
     "<path d=\"${scene_str(move path)}\" stroke=\"${pen.color}\"${scene_stroke(l,pen.weight)?} stroke-linecap=\"round\" $mark data-hatch=\"\"/>"
+}
+
+priv fn scene_loop_box(ring: std.json.DocNode, mut box: GeoBox) {
+    if !ring.is_object() { return }
+    let list = cad_field(ring,"points")
+    let arcs = cad_field(ring,"bulges")
+    if arcs.is_array() && arcs.len() == list.len() {
+        let bends = arcs.elems()
+        let bent = false
+        while bends.next(arcs) is .Some(v) { if scene_side_number(.Some(v)) != 0.0 { bent = true; break } }
+        if bent {
+            let all = scene_loop_corners(ring)
+            let sides: Vec<SceneSide> = []
+            let each = arcs.elems()
+            for i in 0..all.len() {
+                sides.push(scene_side(all[i],all[(i+1)%all.len()],scene_side_number(each.next(arcs)),GeoPoint { x: 0.0,y: 0.0 }))
+            }
+            scene_band_box(list,sides,true,mut box)
+            return
+        }
+    }
+    let it = list.elems()
+    while it.next(list) is .Some(v) { cad_include(mut box,cad_pair(v)) }
 }
