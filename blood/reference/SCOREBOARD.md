@@ -7,7 +7,7 @@ Each track keeps its own row. Cases are test cases ported, failing in Blood, and
 | 1 reference     | 225  | 0       | 0           | Scripts. 13 are replaced but not yet deleted. [Below](#the-check-scripts), with the saved runs and calls |
 | 2 drawing-tests | 696  | 0       | 0           | Of 708, with 12 in [DROPPED.md](DROPPED.md#2-drawing-tests). 671 are replayed, 18 written by hand and 7 are the shares of the shape sweep. 52 of the replayed leave out calls that differ for a reason, by case in [DRAWING-TESTS.md](DRAWING-TESTS.md) |
 | 3 reading-tests | 410  | 0       | 0           | Of 414, 4 are in [DROPPED.md](DROPPED.md#3-reading-tests). 380 are replayed and 30 have a test by hand, by case in [READING-TESTS.md](READING-TESTS.md) |
-| 4 builder       | 638  | 0       | 0           | Whole tests, of the 661 replayed for drawing-tests outside `bounded`, so not to be added to row 2. Of the other 23, 17 are dropped and 6 fail in the plotter's words, which is track 2's. [BUILDER-GAPS.md](../BUILDER-GAPS.md) names them |
+| 4 builder       | 638  | 0       | 0           | Whole tests, of the 661 replayed for drawing-tests outside `bounded`, so not to be added to row 2. [BUILDER-GAPS.md](../BUILDER-GAPS.md) names the other 23 |
 | 5 command       | 170  | 0       | 0           | Of 276 cases, by case in [COMMAND-TESTS.md](COMMAND-TESTS.md): 109 are saved runs of npm's command, 42 Blood tests and 19 live checks. 106 are in [DROPPED.md](DROPPED.md#5-command) |
 | 6 agents        | 57   | 0       | 0           | Of 60 cases, 3 are in [DROPPED.md](DROPPED.md). Tests: `mcp-tests` 22, `command-feedback-tests` 13, `command-docs-tests` 5, `docs-loop-tests` 2, and 8 live cases in `mcp-live-tests` that CI runs. It also ported track 2's `guide` (3) and `docs-prose` (2) |
 | 7 examples      | 6    | 0       | 0           | Kitchen, site plan, shower (2), the 15-sheet plan set and Copperleaf, which also checks its own DXF. Tests still import the TypeScript of the first four |
@@ -24,9 +24,9 @@ be deleted, and so can `cli-dev-watch-driver.blood`, which only one of them used
 
 | Saved runs of the command and check programs | Runs  |
 | -------------------------------------------- | ----- |
-| Match the saved output                       | 4,970 |
+| Match the saved output                       | 4,976 |
 | Differ from TypeScript, [accepted](CHANGED.md#accepted-differences-from-typescript-091) with a reason | 347 |
-| Fail, listed in [FAILING.md](FAILING.md)     | 6     |
+| Fail, listed in [FAILING.md](FAILING.md)     | 0     |
 | All                                          | 5,323 |
 
 ### Calls Blood declined
