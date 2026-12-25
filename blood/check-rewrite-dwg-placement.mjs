@@ -1,4 +1,4 @@
-// Exercise the standalone writer and read back both the geometry and
+// Exercise Blood's writer and read back both the geometry and
 // references. Each fixture also compares all bytes against editDWG.
 import assert from "node:assert/strict";
 import { createDrawing, readDWG, toDWG } from "../src/index.ts";

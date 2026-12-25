@@ -17,7 +17,7 @@ import {
   readDXF,
 } from "../src/index.ts";
 
-const cli = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
+const cli = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/library-check"));
 const dir = mkdtempSync(join(tmpdir(), "tsdraft-read-check-"));
 let count = 0;
 const failed = [];

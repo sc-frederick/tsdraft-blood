@@ -18,7 +18,7 @@ import {
 } from "./check-import-dwg-fields.mjs";
 import { cadFixtures } from "./check-cad-dxf.mjs";
 
-const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/library-check"));
 const temp = mkdtempSync(resolve(tmpdir(), "tsdraft-read-dwg-"));
 const settings = resolve(temp, "options.json");
 const workshopPath = resolve(import.meta.dirname, "../test/workshop.dwg");

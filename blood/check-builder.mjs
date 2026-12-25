@@ -27,7 +27,7 @@ function compareDrawing(expected, ...args) {
   const json = execFileSync(binary, args, { encoding: "utf8" });
   assert.deepStrictEqual(fromJSON(json), expected);
   assert.equal(json, toJSON(expected));
-  execFileSync(resolve(import.meta.dirname, "dist/tsdraft-blood"), ["shape", "-"], { input: json });
+  execFileSync(resolve(import.meta.dirname, "dist/library-check"), ["shape", "-"], { input: json });
 }
 
 function plate() {

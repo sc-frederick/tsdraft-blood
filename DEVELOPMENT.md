@@ -31,7 +31,7 @@ route for type-checking drawings in a browser playground.
 
 - the format, lint and type checks, and the TypeScript tests on Node 22 and 24
 - the Blood unit tests on the VM and the native engine, `blood check` and `blood lint`
-- release builds of the native library, the Wasm module and the standalone command
+- release builds of the native library, the Wasm module and the programs the comparisons run
 - the comparisons with TypeScript in `blood/verify.mjs`, split into six shards
 - the library's tests with its public functions replaced by the native and Wasm engines
 - an install of the packed npm package with each engine

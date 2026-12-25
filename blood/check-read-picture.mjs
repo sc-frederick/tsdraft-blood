@@ -10,7 +10,7 @@ import { createDrawing, readDXF, readDWG, readPicture, toDXF, toDWG, toSVG } fro
 import { storedPng } from "../src/raster.ts";
 import { frameData, frameFile } from "../test/ole-drawing.ts";
 
-const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/library-check"));
 const temp = mkdtempSync(join(tmpdir(), "tsdraft-read-picture-"));
 let count = 0;
 let errors = 0;

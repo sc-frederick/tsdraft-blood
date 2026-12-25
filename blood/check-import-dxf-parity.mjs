@@ -1,4 +1,4 @@
-// Compare the CLI and Wasm directly with the reference reader. Only
+// Compare library-check and Wasm directly with the reference reader. Only
 // fallback tests call the public engine, so a native refusal stays visible.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -10,7 +10,7 @@ import { readOptionsSnapshot, readSnapshot } from "./read-model.mjs";
 import { readObject } from "./read-objects.mjs";
 import { wasmEngine } from "./wasm.mjs";
 
-const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/library-check"));
 const wasm = process.argv[3] ?? join(import.meta.dirname, "dist/tsdraft.wasm");
 const call = await wasmEngine(readFileSync(wasm), (raw) => raw);
 const symbol = "tsdraft_import_dxf";
@@ -26,7 +26,7 @@ async function compare(name, source) {
     const args = ["read-dxf", ...(geometry ? ["--geometry"] : []), "-"];
     const cli = spawnSync(binary, args, { input: bytes, encoding: "utf8" });
     assert.equal(cli.status, 0, label + " " + (cli.error?.message ?? cli.stderr));
-    assert.deepEqual(JSON.parse(cli.stdout), expected, label + " CLI");
+    assert.deepEqual(JSON.parse(cli.stdout), expected, label + " native");
     const snapshot = readSnapshot(call, symbol, bytes, geometry);
     assert.ok(snapshot, label + " refused by Wasm");
     assert.deepEqual(JSON.parse(snapshot), expected, label + " Wasm");
@@ -550,6 +550,6 @@ for (const source of ["AutoCAD Binary DXF\r\n", "0\nSECTION\n2\nENTITIES\n0\nLIN
   assert.equal(result.stdout, "");
 }
 
-console.log(count + " DXF reads matched the CLI and both direct Wasm entry points.");
+console.log(count + " DXF reads matched natively and at both direct Wasm entry points.");
 
 console.log(objectCount + " string and byte reads matched the direct object adapter.");

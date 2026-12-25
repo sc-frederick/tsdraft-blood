@@ -1,4 +1,4 @@
-// Standalone plotting deliberately goes through the real command, with no
+// Plot in Blood alone, through library-check, with no
 // preload or browser adapter. Compare each decompressed stream as well as
 // the complete PDF including every object offset, bookmark and file ID.
 import assert from "node:assert/strict";
@@ -14,10 +14,10 @@ import { storedPng } from "../src/raster.ts";
 import { PAPERS } from "../src/papers.ts";
 import permit, { xrefs } from "../examples/plan-set/set.ts";
 
-const binary = fileURLToPath(new URL("./dist/tsdraft-blood", import.meta.url));
+const binary = fileURLToPath(new URL("./dist/library-check", import.meta.url));
 const directory = mkdtempSync(join(tmpdir(), "blood-plot-"));
 
-function run(args, input = "", ok = true, command = "pdf", message = /tsdraft-blood/) {
+function run(args, input = "", ok = true, command = "pdf", message = /library-check/) {
   const { status, stdout, stderr } = spawnSync(binary, [command, ...args], {
     input,
     maxBuffer: 32 * 1024 * 1024,
@@ -363,7 +363,7 @@ try {
   run(["-"], "<svg/>", false);
   run(["-"], sheets[0].replace('data-picture="3"', 'data-picture="4"'), false);
   console.log(
-    `Standalone PDF matched ${sheets.length} permit sheets, ${pages.length} paper sizes and mixed Unicode layers.`,
+    `PDF matched ${sheets.length} permit sheets, ${pages.length} paper sizes and mixed Unicode layers.`,
   );
 } finally {
   rmSync(directory, { recursive: true, force: true });

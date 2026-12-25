@@ -5,10 +5,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createDrawing, lint, toDXF, toSVG } from "../src/index.ts";
 import permit from "../examples/plan-set/set.ts";
-import { docs } from "../cli/src/docs.ts";
 import { checkDrawingRead } from "./check-drawing-read.mjs";
 
-const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/library-check"));
 
 function run(args, input = "", expected = 0) {
   const { status, stderr, stdout } = spawnSync(binary, args, {
@@ -21,7 +20,7 @@ function run(args, input = "", expected = 0) {
 
   if (expected !== 0) {
     assert.equal(stdout, "");
-    assert.match(stderr, /tsdraft-blood/);
+    assert.match(stderr, /library-check/);
   }
 
   return stdout;
@@ -67,55 +66,6 @@ assert.equal(run(["preview", "-"], run(["example"])), toSVG(plate.build()));
 
 run(["preview", "-"], run(["example"]).slice(0, -9), 1);
 
-const overview = run(["--help"]);
-
-assert.match(overview, /R12/);
-
-assert.equal(run([]), overview);
-
-assert.equal(run(["-h"]), overview);
-
-for (const [command, option] of [
-  ["render", "--reader"],
-  ["dev", "--port"],
-  ["write", "--in-place"],
-  ["shows", "--near"],
-  ["docs", "text-sizes"],
-  ["mcp", "--execute"],
-  ["feedback", "--subject"],
-  ["write-job", "--update"],
-  ["write-edit", "--out"],
-  ["plot", "--layout"],
-  ["inspect-read-dimensions", "--options"],
-]) {
-  const help = run([command, "--help"]);
-  assert.ok(help.startsWith("Usage: tsdraft-blood " + command + " "), command);
-  assert.ok(help.includes(option), command);
-  assert.equal(run(["-h", command]), help);
-  assert.equal(run([command, "-h"]), help);
-}
-
-// Help cannot load programs, check the project, start servers or read a
-// drawing. A literal filename after the end of options is still a filename.
-assert.equal(
-  run(["render", "--input", "module", "missing.ts", "--check", "--help"]),
-  run(["render", "-h"]),
-);
-
-assert.equal(run(["mcp", "--module", "missing.ts", "-h"]), run(["mcp", "-h"]));
-
-run(["render", "--", "--help"], "", 2);
-
-run(["missing-command", "--help"], "", 2);
-
-for (const topic of [undefined, "guide", "command", "setup", "d.line", "text-sizes"]) {
-  assert.equal(run(topic ? ["docs", topic] : ["docs"]), docs(topic));
-}
-
-run(["docs", "../package.json"], "", 1);
-
-run(["docs", "text-sizes", "-"], "{}", 1);
-
 assert.equal(run(["shape", "-"], JSON.stringify(permit)), "");
 
 assert.equal(run(["shape", "-"], JSON.stringify(plate.build())), "");
@@ -130,6 +80,8 @@ for (const bad of [
 ]) {
   run(["shape", "-"], bad, 1);
 }
+
+run([], "", 2);
 
 run(["unknown"], "", 2);
 
@@ -199,7 +151,7 @@ for (const bad of ["", "bad id", "x".repeat(65), "a\u0000b"]) {
   run(["svg", "-"], JSON.stringify(named), 1);
 }
 
-const folder = mkdtempSync(join(tmpdir(), "tsdraft-blood-"));
+const folder = mkdtempSync(join(tmpdir(), "library-check-"));
 
 try {
   const path = join(folder, "plan.json");
@@ -236,4 +188,4 @@ for (const invalid of [
 
 checkDrawingRead(binary);
 
-console.log("Standalone drawing, JSON, stdin, file and error checks passed");
+console.log("Drawing, JSON, stdin, file and error checks passed");

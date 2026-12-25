@@ -13,7 +13,7 @@ import permit, { xrefs } from "../examples/plan-set/set.ts";
 import * as shower from "../examples/shower/shower.ts";
 import { cadFixtures } from "./check-cad-dxf.mjs";
 
-const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/library-check"));
 let count = 0;
 
 function run(input, geometry, path = "-") {
@@ -135,6 +135,6 @@ for (const [name, offset] of [
   section.data[offset] ^= 1;
 }
 
-console.log("Checked " + count + " standalone DWG reads and 8 rejected files.");
+console.log("Checked " + count + " DWG reads and 8 rejected files.");
 
 await import("./check-import-dwg-options.mjs");

@@ -14,7 +14,7 @@ import {
 } from "../src/index.ts";
 import { modelerText, modelerBinary } from "./modeler-records.mjs";
 
-const executable = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
+const executable = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/library-check"));
 
 function run(op, input, expected, status = 0) {
   const out = spawnSync(executable, [op, "-"], { input, encoding: "utf8" });
@@ -47,7 +47,7 @@ function refuses(args, input, parse) {
   const out = spawnSync(executable, args, { input, encoding: "utf8" });
   assert.ok(out.status > 0, JSON.stringify(input));
   assert.equal(out.stdout, "");
-  assert.equal(out.stderr.trim(), "tsdraft-blood: " + message);
+  assert.equal(out.stderr.trim(), "library-check: " + message);
 }
 
 for (const row of [

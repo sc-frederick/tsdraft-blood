@@ -1,6 +1,6 @@
 // Pack, install and exercise the local variant outside the checkout. No
 // registry, source imports, native library or optional PNG renderer needed.
-// --native takes the archive with the addon and the standalone command inside,
+// --native takes the archive with the addon inside,
 // and --platform the addon's own package from pack.mjs --platform.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { addonName } from "./build-addon.mjs";
 import { pack, packPlatform } from "./pack.mjs";
 
 const root = dirname(import.meta.dirname);
@@ -28,53 +29,10 @@ const read = (file) => readFileSync(join(project, file), "utf8");
 const run = (cmd, ...args) => execFileSync(cmd, args, { cwd: project, encoding: "utf8" });
 
 function checkCommand(manifest) {
-  const executable = join(project, "node_modules/.bin/tsdraft-blood");
   const folder = join(installed, "blood");
-  assert.equal(manifest.bin.tsdraft, "cli/dist/cli.js");
-  assert.equal(existsSync(executable), native);
-  assert.equal(existsSync(join(folder, "tsdraft-blood")), native);
+  assert.deepEqual(manifest.bin, { tsdraft: "cli/dist/cli.js" });
   assert.equal(existsSync(join(folder, "resvg")), false);
-  assert.equal(existsSync(join(folder, "module-host.mjs")), native);
-  assert.equal(existsSync(join(folder, "reader-host.mjs")), native);
-  assert.equal(existsSync(join(folder, "execute-host.mjs")), native);
-  assert.equal(existsSync(join(folder, "execute-program.mjs")), native);
-
-  if (!native) {
-    assert.equal(manifest.bin["tsdraft-blood"], undefined);
-
-    return;
-  }
-
-  assert.equal(manifest.bin["tsdraft-blood"], "blood/tsdraft-blood");
-  const bytes = readFileSync(executable);
-  assert.equal(bytes.subarray(0, 4).toString("ascii"), "\x7fELF");
-  assert.ok(bytes.equals(readFileSync(join(root, "blood/dist/tsdraft-blood"))));
-
-  for (const file of [
-    "page.html",
-    "mark.svg",
-    "fonts/JetBrainsMono-Regular.ttf",
-    "fonts/OFL.txt",
-  ]) {
-    const source = readFileSync(join(root, "cli/assets", file));
-    assert.ok(readFileSync(join(folder, file)).equals(source), file);
-  }
-
-  // Only the trusted program test here gives its child a path to Node.
-  // Confirm the installed runtime can load inside node_modules.
-  execFileSync(process.execPath, [join(root, "blood/check-mcp-execute.mjs"), executable], {
-    cwd: project,
-    stdio: "inherit",
-  });
-
-  // Start the data commands from outside the build tree with an empty path.
-  for (const name of ["command", "render-command", "mcp-transport", "dev-command"]) {
-    execFileSync(process.execPath, [join(root, "blood", "check-" + name + ".mjs"), executable], {
-      cwd: project,
-      env: { ...process.env, PATH: "" },
-      stdio: "inherit",
-    });
-  }
+  assert.equal(existsSync(join(folder, addonName)), native);
 }
 
 function checkCalls() {
@@ -137,25 +95,6 @@ for (let i = 0; i < 9; i++) {
 export default d.build();
 `,
   );
-
-  if (native) {
-    const reply = JSON.parse(
-      run(
-        join(project, "node_modules/.bin/tsdraft-blood"),
-        "render",
-        "plan.ts",
-        "--input",
-        "module",
-        "--out",
-        "from-module",
-        "--drawing-json",
-      ),
-    );
-
-    assert.equal(reply.ok, true, JSON.stringify(reply.error));
-    assert.equal(JSON.parse(readFileSync(reply.outputs.drawingJson, "utf8")).dxf, "R12");
-    assert.ok(existsSync(reply.outputs.svg));
-  }
 
   write(
     "consumer.ts",

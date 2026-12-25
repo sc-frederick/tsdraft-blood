@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createDrawing, fromJSON, inspectDimensions, inspectText } from "../src/index.ts";
 
-const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/library-check"));
 const temp = mkdtempSync(join(tmpdir(), "tsdraft-inspect-"));
 const checked = new Set();
 let count = 0;
@@ -74,7 +74,7 @@ const leader = { name: "L", textHeight: 0.2, arrowSize: 0.12, landing: 0.2, gap:
 try {
   compare("empty", createDrawing().build());
 
-  // Live-only display recovery must never make the checked CLI accept a
+  // Live-only display recovery must never make the checked JSON accept a
   // missing table style or a non-string text value.
   for (const entity of [
     { kind: "table", layer: "0", at: [0, 0], columns: [1], rows: [["A"]] },

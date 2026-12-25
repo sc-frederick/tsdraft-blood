@@ -8,7 +8,7 @@ import { malformed } from "./check-lint-input.mjs";
 import { lintContextCases } from "./check-lint-context.mjs";
 import { lintContext } from "./lint-context.mjs";
 
-const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/library-check"));
 const temp = mkdtempSync(join(tmpdir(), "tsdraft-lint-context-"));
 const contextFile = join(temp, "context.json");
 const standardFile = join(temp, "standard.json");
@@ -67,10 +67,10 @@ try {
     const run = spawnSync(binary, [command, "-"], { input, encoding: "utf8" });
     assert.equal(run.status, 1, command);
     assert.equal(run.stdout, "", command);
-    assert.match(run.stderr, /^tsdraft-blood:/);
+    assert.match(run.stderr, /^library-check:/);
   }
 
-  console.log("Standalone lint diagnosed " + malformedCount + " malformed drawings.");
+  console.log("Blood's lint diagnosed " + malformedCount + " malformed drawings.");
 } finally {
   rmSync(temp, { recursive: true, force: true });
 }

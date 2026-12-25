@@ -9,7 +9,7 @@ import { BUILT_IN_STANDARD, createDrawing, defineStandard, DrawingError } from "
 import { isString } from "../src/guards.ts";
 import { BUILT_IN_DOCUMENT } from "../src/standard/default.ts";
 
-const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/library-check"));
 const temp = mkdtempSync(join(tmpdir(), "tsdraft-standard-"));
 const path = join(temp, "standard.json");
 const external = join(temp, "files.json");

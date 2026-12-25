@@ -1,5 +1,5 @@
 // Exercise the process boundary separately from the two-slice library.
-// The standalone command has no TypeScript code to catch a refusal.
+// library-check has no TypeScript code to catch a refusal.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -12,7 +12,7 @@ import kitchen from "../examples/outdoor-kitchen.ts";
 import shower from "../examples/shower/shower.ts";
 import { dwgCases } from "./dwg-cases.mjs";
 
-const cli = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
+const cli = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/library-check"));
 const temp = mkdtempSync(join(tmpdir(), "tsdraft-write-"));
 const path = join(temp, "sample.json");
 let count = 0;

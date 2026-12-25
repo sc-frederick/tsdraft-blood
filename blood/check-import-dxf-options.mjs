@@ -10,7 +10,7 @@ import { frameFile, frameData, linkedFrame } from "../test/ole-drawing.ts";
 import { PART_AREA, partDrawing } from "../test/part-drawing.ts";
 import { cadFixtures } from "./check-cad-dxf.mjs";
 
-const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/library-check"));
 const dir = mkdtempSync(join(tmpdir(), "tsdraft-read-part-"));
 const file = join(dir, "options.json");
 const area = { geometry: true, only: { areas: [PART_AREA] } };
@@ -273,4 +273,4 @@ try {
   rmSync(dir, { recursive: true, force: true });
 }
 
-console.log("Checked " + count + " standalone DXF reads with options against readDXF.");
+console.log("Checked " + count + " DXF reads with options against readDXF.");

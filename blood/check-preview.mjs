@@ -43,7 +43,7 @@ const live = native
     })
   : undefined;
 
-const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/library-check"));
 const temp = mkdtempSync(resolve(tmpdir(), "tsdraft-preview-"));
 const editFile = resolve(temp, "edit.json");
 const readFile = resolve(temp, "read.json");

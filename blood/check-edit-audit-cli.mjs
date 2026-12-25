@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { checkEditedCopy, dxfEditor, dxfStructure } from "../src/index.ts";
 import { auditExample, auditStructures } from "./check-edit-audit.mjs";
 
-const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/library-check"));
 const dir = mkdtempSync(join(tmpdir(), "tsdraft-audit-"));
 
 function run(args, input) {
@@ -54,7 +54,7 @@ try {
   const error = run(args);
   assert.notEqual(error.status, 0);
   assert.equal(error.stdout, "");
-  console.log("Checked standalone DXF structure and edited-copy reports.");
+  console.log("Checked DXF structure and edited-copy reports.");
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { createDrawing, dxfEditor, editDrawing, fromJSON, readDXF, toDXF } from "../src/index.ts";
 import { cadFixtures } from "./check-cad-dxf.mjs";
 
-const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/library-check"));
 let count = 0;
 
 function run(input, geometry, path = "-") {
@@ -182,7 +182,7 @@ for (const input of [
   const result = run(input, true);
   assert.equal(result.status, 1, result.stderr);
   assert.equal(result.stdout, "");
-  assert.equal(result.stderr, `tsdraft-blood: ${refused}\n`);
+  assert.equal(result.stderr, `library-check: ${refused}\n`);
 }
 
 for (const path of process.argv.slice(3)) {
@@ -198,4 +198,4 @@ for (const path of process.argv.slice(3)) {
   } else await compare(path, readFileSync(path), path);
 }
 
-console.log("Checked " + count + " standalone DXF reads against readDXF.");
+console.log("Checked " + count + " DXF reads against readDXF.");

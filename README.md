@@ -1,6 +1,6 @@
 > **tsdraft-blood** is a port of [tsdraft](https://github.com/Surfside-Software/tsdraft) to
 > [Blood](https://github.com/anomalyco/blood). The engine reads, writes, edits, checks and plots
-> drawings as a native library, a WebAssembly module or a command that needs no Node.
+> drawings as a native library or a WebAssembly module.
 > Start with [the port's README](blood/README.md).
 >
 > Blood is early pre-alpha and its ownership checker still accepts some unsafe programs, so

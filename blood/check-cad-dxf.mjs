@@ -1,4 +1,4 @@
-// Run with the standalone CLI. Optional trailing arguments are paths to
+// Run with dist/library-check. Optional trailing arguments are paths to
 // native builder output or other format-0 models to compare in full.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -11,14 +11,14 @@ import { dimensionCases } from "./dimension-cases.mjs";
 import { limitCases } from "./dwg-limit-cases.mjs";
 
 // Some builders continue after an intermediate check. Snapshot each model
-// at that point so the standalone reader and writer test the same files.
+// at that point so Blood's reader and writer test the same files.
 export const cadFixtures = [];
 
 function fixture(name, drawing) {
   cadFixtures.push([name, JSON.stringify(drawing)]);
 }
 
-const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/library-check"));
 let count = 0;
 
 function compare(name, input) {

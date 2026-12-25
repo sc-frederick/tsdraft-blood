@@ -12,7 +12,7 @@ import { history } from "./check-rewrite-dwg-history.mjs";
 import site from "../examples/site-plan.ts";
 import permit from "../examples/plan-set/set.ts";
 
-const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/library-check"));
 const temp = mkdtempSync(resolve(tmpdir(), "tsdraft-edit-dwg-"));
 const script = resolve(temp, "edit.json");
 let count = 0;

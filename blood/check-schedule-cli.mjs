@@ -1,4 +1,4 @@
-// Compare the standalone file commands with the public reader and the
+// Compare Blood's schedule jobs with the public reader and the
 // same row planner the edit builder uses.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { createDrawing, readDXF, readSchedule, toDXF } from "../src/index.ts";
 import { rowPlan } from "../src/edit/schedule.ts";
 
-const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/library-check"));
 const temp = mkdtempSync(join(tmpdir(), "tsdraft-schedule-"));
 
 try {
@@ -67,7 +67,7 @@ try {
   run("schedule-rows", { ...where, rows, revise }, rowPlan(read, where, rows, { revise }), true);
   run("read-schedule", { ...where, layout: "missing" });
   run("schedule-rows", { ...where, rows: { after: 1, cells: ["2"] } });
-  console.log("Checked the standalone schedule reader and row planner.");
+  console.log("Checked the schedule reader and row planner.");
 } finally {
   rmSync(temp, { recursive: true, force: true });
 }

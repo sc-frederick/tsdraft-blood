@@ -13,7 +13,7 @@ import {
   xrefAreas,
 } from "../src/index.ts";
 
-const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/library-check"));
 const temp = mkdtempSync(join(tmpdir(), "tsdraft-questions-"));
 
 try {

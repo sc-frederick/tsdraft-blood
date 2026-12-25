@@ -1,4 +1,4 @@
-// From blood/, run node check-embed.mjs dist/tsdraft-blood.
+// From blood/, run node check-embed.mjs dist/library-check.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -8,7 +8,7 @@ import { inflateSync } from "node:zlib";
 import { createDrawing, svgToPDF, toSVG } from "../src/index.ts";
 import { readTrueType } from "../src/truetype.ts";
 
-const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/library-check"));
 
 const file = readFileSync(
   new URL("../cli/assets/fonts/JetBrainsMono-Regular.ttf", import.meta.url),
