@@ -1,0 +1,63 @@
+name: Retry the Macs
+
+# GitHub is short of Macs. A job that waits 15 minutes for one is cancelled, and
+# the run counts as failed. This asks again, up to three times, and only when
+# the lack of a machine is all that went wrong.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    name: Ask for a Mac again
+    if: >-
+      contains(fromJSON('["failure", "cancelled"]'), github.event.workflow_run.conclusion) &&
+      github.event.workflow_run.run_attempt < 4
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN: ${{ github.event.workflow_run.id }}
+      SHA: ${{ github.event.workflow_run.head_sha }}
+      BRANCH: ${{ github.event.workflow_run.head_branch }}
+      FROM: ${{ github.event.workflow_run.head_repository.full_name }}
+    steps:
+      - run: |
+          say() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+
+          # A retry of an older commit would cancel the run of a newer one.
+          now=$(gh api "repos/$FROM/git/ref/heads/$BRANCH" --jq .object.sha 2>/dev/null) || now=
+          if [ "$now" != "$SHA" ]; then
+            say "Not retried: $BRANCH has moved on or is gone."
+            exit
+          fi
+
+          gh api --paginate "repos/$GH_REPO/actions/runs/$RUN/jobs?filter=latest&per_page=100" \
+            --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | "\(.id) \(.name)"' >jobs
+
+          if [ ! -s jobs ]; then
+            say "No job failed."
+            exit
+          fi
+
+          while read -r id name; do
+            gh api "repos/$GH_REPO/check-runs/$id/annotations" --jq '.[].message' >why
+            if ! grep -q 'not acquired by Runner' why; then
+              say "Not retried: $name had a machine, or was cancelled for another reason."
+              exit
+            fi
+          done <jobs
+
+          say "Asking again for: $(cut -d' ' -f2- jobs | paste -sd, -)"
+          gh api -X POST "repos/$GH_REPO/actions/runs/$RUN/rerun-failed-jobs"
