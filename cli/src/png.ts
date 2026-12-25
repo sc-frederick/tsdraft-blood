@@ -6,7 +6,7 @@
 // machine's memory, costs that picture alone.
 import { fork, type ChildProcess } from "node:child_process";
 import { createRequire } from "node:module";
-import { availableParallelism } from "node:os";
+import { availableParallelism, freemem } from "node:os";
 import { fileURLToPath } from "node:url";
 import { faces, pictureFaces, shippedCap, type Face } from "./fonts.ts";
 import { fitted, MAX_PIXELS } from "./framed.ts";
@@ -102,11 +102,17 @@ export function drawTogether(): () => void {
   };
 }
 
-/** How many processes may draw now. */
+/**
+ * How many processes may draw now. A container has its own limit of memory, and the machine under
+ * it may have less left than that. Processes that have just started don't hold their memory yet, so
+ * another is started only where all of them fit in what is free. Those that run go on while the
+ * spare memory is left.
+ */
 export function rendererCount(): number {
   if (alone || together === 0) return 1;
-  const free = process.availableMemory() / 2 ** 20 - SPARE_MB;
-  const fits = Math.floor(free / RENDERER_MB) + renderers.size;
+  const free = Math.min(process.availableMemory(), freemem()) / 2 ** 20 - SPARE_MB;
+  const running = free > 0 ? renderers.size : 1;
+  const fits = Math.max(running, Math.floor(free / RENDERER_MB));
 
   return Math.max(1, Math.min(RENDERERS, availableParallelism() - 1, fits));
 }
@@ -222,6 +228,12 @@ function next(): void {
     if (alone && all.some((renderer) => renderer !== free)) break;
 
     if (free) {
+      // Where memory has run short since, the pictures left are for the processes still allowed.
+      if (all.length > 1 && all.filter(({ drawing }) => drawing).length >= rendererCount()) {
+        free.end("not needed");
+        continue;
+      }
+
       draw(free, queue.shift()!);
       continue;
     }

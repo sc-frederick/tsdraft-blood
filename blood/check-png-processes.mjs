@@ -1,10 +1,11 @@
 // A render draws its PNGs in a few processes at once. Check that each picture is the one a single
 // process draws, that a process that dies costs no picture but the one it dies on, and that no
-// more than one process is left waiting.
+// more than one process is left waiting. The number of processes follows the memory there is.
 import assert from "node:assert/strict";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { availableParallelism, tmpdir } from "node:os";
+import { syncBuiltinESMExports } from "node:module";
+import os, { availableParallelism, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { createSession } from "../cli/src/node-api.ts";
 import { drawTogether, rendererCount, toPNG } from "../cli/src/png.ts";
@@ -46,6 +47,28 @@ for (const [i, name] of names.entries()) {
 }
 
 const drawing = d.build();
+
+const { availableMemory } = process;
+const { freemem } = os;
+
+/** Makes the memory left look like this many MB, of the container's limit and of the machine. */
+function leave(container, machine = container) {
+  process.availableMemory = () => container * 2 ** 20;
+  os.freemem = () => machine * 2 ** 20;
+  syncBuiltinESMExports();
+}
+
+/** The most processes there are at once while `run` lasts. */
+async function mostDuring(run) {
+  let most = live().length;
+  const count = () => (most = Math.max(most, live().length));
+  onStart = count;
+  await run();
+  onStart = () => {};
+
+  return most;
+}
+
 const pictures = names.map((layout) => toSVG(drawing, { layout }));
 const png = async (svg, signal) => (await toPNG(svg, 900, undefined, false, signal)).png;
 const together = (list) => Promise.allSettled(list.map((svg) => png(svg)));
@@ -72,6 +95,49 @@ try {
   assert.equal(started.length, most);
 
   await until(() => live().length <= 1);
+
+  // Fewer where memory is short: a gigabyte stays free, and each process is given half of one.
+  const cores = Math.max(1, availableParallelism() - 1);
+
+  for (const [memory, fits] of [
+    [[600], 1],
+    [[1900], 1],
+    [[2100], 2],
+    [[2600], 3],
+    [[8000, 1500], 1],
+    [[1500, 8000], 1],
+  ]) {
+    leave(...memory);
+
+    const drew = await mostDuring(async () =>
+      assert.deepEqual(values(await together(pictures)), alone),
+    );
+
+    assert.equal(drew, Math.min(cores, fits), `${memory} MB`);
+
+    await until(() => live().length <= 1);
+  }
+
+  // It runs short once they draw. Each finishes its picture, and one of them draws the rest.
+  leave(8000);
+  let answered = 0;
+
+  const rest = pictures.map(async (svg) => {
+    const picture = await png(svg);
+
+    if (++answered === 1) leave(600);
+    // Those that drew when it ran short may each still end with a picture of their own.
+    else if (answered > 4) assert.ok(live().length <= 1, "more than one process draws");
+
+    return picture;
+  });
+
+  assert.deepEqual(await Promise.all(rest), alone);
+
+  await until(() => live().length <= 1);
+  process.availableMemory = availableMemory;
+  os.freemem = freemem;
+  syncBuiltinESMExports();
 
   // One dies while others draw. Its picture is drawn again, alone.
   let from = started.length;
