@@ -139,6 +139,13 @@ const table = {
 };
 
 const dimensions = some(2000, { kind: "linear-dimension" });
+
+const mixed = [
+  ...dimensions.slice(0, 200),
+  ...some(200, { kind: "leader" }),
+  { ...table, rows: table.rows.slice(0, 280) },
+];
+
 const lines = (length) => some(length, { kind: "line" });
 
 const square = (size) => [
@@ -166,7 +173,10 @@ const cases = [
   ["lines in many viewports", plain(lines(12_000), 9), [ours, ours, bloods, ours]],
   ["texts over the limit", plain(texts(1500), 9), [ours, ours, ours, ours]],
   ["a table", plain([table]), [bloods, bloods, bloods, bloods]],
-  ["some dimensions", plain(dimensions.slice(0, 1200)), [ours, bloods, ours, ours]],
+  ["few dimensions", plain(dimensions.slice(0, 600)), [ours, ours, ours, ours]],
+  ["some dimensions", plain(dimensions.slice(0, 1200)), [bloods, bloods, ours, ours]],
+  ["the same with a viewport", plain(dimensions.slice(0, 1200), 1), [ours, bloods, ours, ours]],
+  ["a few of each", plain(mixed, 1), [bloods, bloods, bloods, ours]],
   ["dimensions", plain(dimensions.concat(dimensions)), [bloods, bloods, ours, ours]],
   ["dimensions in many viewports", plain(dimensions, 12), [bloods, bloods, bloods, ours]],
   ["some leaders", plain(some(1000, { kind: "leader" })), [ours, bloods, ours, ours]],

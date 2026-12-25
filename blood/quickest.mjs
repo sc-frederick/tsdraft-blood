@@ -13,7 +13,7 @@ import * as tsdraft from "../src/index.ts";
  * has to save in all to win back its load. `pattern` is for a line of a hatch's pattern.
  */
 const saved = {
-  lint: { least: 1600, cell: 1, leader: 1, dimension: 1 },
+  lint: { least: 1200, cell: 0.85, leader: 1, dimension: 1 },
   toDXF: { least: 1000, cell: 1, leader: 1.5, dimension: 1 },
   pictures: {
     least: 30_000,
@@ -37,6 +37,12 @@ const saved = {
     pattern: 0.15,
   },
 };
+
+/**
+ * What `lint` saves with the first dimension, leader or table, whose code TypeScript has yet to
+ * compile, and what a drawing's viewports cost Blood.
+ */
+const start = { dimension: 450, leader: 150, cell: 500, viewports: 1000 };
 
 /** What each entity costs Blood before it draws one, in the time it saves on a line. */
 const cost = { entity: 4, dimension: 45, pattern: 10 };
@@ -212,7 +218,7 @@ function overLimit(lists, own) {
 const all = { lint: true, toDXF: true, pictures: true, checks: true, plot: true };
 
 /** The answer of a function that runs at most once. */
-function once(find) {
+function lazy(find) {
   let found;
 
   return () => (found ??= find());
@@ -242,14 +248,14 @@ export function bloodsJobs(drawing) {
   const counts = lists.map(count);
   const sum = (of) => counts.reduce((total, found) => total + of(found), 0);
   const [dimensions, notes] = [sum((f) => f.dimension), sum((f) => f.leader + f.cell / 3)];
-  const within = once(() => !overLimit(lists, own));
+  const within = lazy(() => !overLimit(lists, own));
   const xrefs = listOf(drawing, "xrefs")?.length !== 0;
 
-  const words = (job) =>
-    sum((found) => savedOn(found, job)) >= saved[job].least + own / 50 && within();
+  const words = (job, more = 0) =>
+    sum((found) => savedOn(found, job)) + more >= saved[job].least + own / 50 && within();
 
   // Checks and DXF don't draw patterns, which take a while to measure.
-  const withPatterns = once(() => {
+  const withPatterns = lazy(() => {
     if (!counts.some(({ hatches }) => hatches.length > 0)) return counts;
     const patterns = patternsOf(drawing);
 
@@ -261,7 +267,7 @@ export function bloodsJobs(drawing) {
     withPatterns().reduce((total, found) => total + savedOn(found, job), 0) +
     times * savedOn(withPatterns()[0], job);
 
-  const pictures = once(() => {
+  const pictures = lazy(() => {
     const costs =
       saved.pictures.least +
       cost.entity * own +
@@ -273,7 +279,12 @@ export function bloodsJobs(drawing) {
 
   return {
     get lint() {
-      return words("lint");
+      let more = viewports > 0 ? -start.viewports : 0;
+
+      for (const kind of ["dimension", "leader", "cell"])
+        if (sum((found) => found[kind]) > 0) more += start[kind];
+
+      return words("lint", more);
     },
     get toDXF() {
       return words("toDXF");

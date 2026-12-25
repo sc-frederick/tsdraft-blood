@@ -207,9 +207,14 @@ server each have their own. Milliseconds for that call on Wasm, with loading Blo
 | 1,000 dimensions      | 158 or 105 |     179 or 198 |   242 or 394 |
 | 10,000                | 905 or 507 | 1,193 or 1,073 |              |
 
-- `lint` and `toDXF` are Blood's for a drawing with text to lay out. `lint` takes 1,600 dimensions,
-  leaders and table cells between them, and one more for every 50 entities. `toDXF` takes 1,000, and a
-  leader counts for one and a half.
+- `lint` and `toDXF` are Blood's for a drawing with text to lay out. `toDXF` takes 1,000 dimensions,
+  leaders and table cells between them, where a leader counts for one and a half, and one more for
+  every 50 entities.
+- `lint` takes 750 dimensions, 1,050 leaders or 820 cells, and twice as many or more once a drawing
+  has a viewport, which costs Blood 20 ms however many there are. A drawing with some of each needs
+  fewer, since TypeScript compiles the code for each kind at its first. The permit set's 144
+  dimensions, 189 leaders and 1,389 cells are enough: its first `lint` takes Blood 106 ms and
+  TypeScript 120, and a later one 28 and 52.
 - Pictures and summaries are Blood's where it saves more on them than it takes to load and to pack the
   drawing. Each viewport draws the model again, also where it shows a small part: TypeScript looks at
   every entity for each. Loading takes as long as Blood saves on 30,000 lines. The weights of the other
