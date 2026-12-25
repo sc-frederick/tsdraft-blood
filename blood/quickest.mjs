@@ -40,9 +40,18 @@ const saved = {
 
 /**
  * What `lint` saves with the first dimension, leader or table, whose code TypeScript has yet to
- * compile, and what a drawing's viewports cost Blood.
+ * compile, and what a drawing's viewports cost Blood. Where TypeScript draws the pictures, it does so
+ * sooner after its own `lint`, so Blood's has to save more: `alone` without viewports, and
+ * `framed` with them.
  */
-const start = { dimension: 450, leader: 150, cell: 500, viewports: 1000 };
+const start = {
+  dimension: 450,
+  leader: 150,
+  cell: 500,
+  viewports: 1000,
+  alone: 1500,
+  framed: 6000,
+};
 
 /** What each entity costs Blood before it draws one, in the time it saves on a line. */
 const cost = { entity: 4, dimension: 45, pattern: 10 };
@@ -287,7 +296,9 @@ export function bloodsJobs(drawing) {
       for (const kind of ["dimension", "leader", "cell"])
         if (sum((found) => found[kind]) > 0) more += start[kind];
 
-      return words("lint", more);
+      const alone = viewports > 0 ? start.framed : start.alone;
+
+      return words("lint", more) && (pictures() || words("lint", more - alone));
     },
     get toDXF() {
       return words("toDXF");
