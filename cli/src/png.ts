@@ -1,10 +1,12 @@
 // Draws the preview SVG as a PNG with resvg, which needs no browser and no system program. The
 // renderer runs in a process of its own, `png-child.ts`, because a fault in its native module
-// ends the process it is in. Each picture has a deadline, and the process a cap on its heap: a
-// picture that holds the renderer too long, or that is too large for the machine's memory, costs
-// that picture alone.
+// ends the process it is in. A render has a few such processes draw its pictures at once, where the
+// machine has the processors and the memory. Each picture has a deadline, and each process
+// a cap on its heap: a picture that holds the renderer too long, or that is too large for the
+// machine's memory, costs that picture alone.
 import { fork, type ChildProcess } from "node:child_process";
 import { createRequire } from "node:module";
+import { availableParallelism, freemem } from "node:os";
 import { fileURLToPath } from "node:url";
 import { faces, pictureFaces, shippedCap, type Face } from "./fonts.ts";
 import { fitted, MAX_PIXELS } from "./framed.ts";
@@ -51,19 +53,74 @@ interface Waiting {
   readonly request: PngRequest;
   readonly done: (picture: Rendered) => void;
   readonly failed: (error: Error) => void;
+  /** Aborted when nobody wants the picture any more. */
+  readonly signal: AbortSignal | undefined;
 }
 
 /** How long one picture may take, and the most heap the renderer's process may hold. */
 export const renderLimits = { deadlineMs: 120_000, heapMb: 4096 };
 
-let child: ChildProcess | undefined;
+/**
+ * The most processes that draw at once. Each holds its picture several times over, about
+ * `RENDERER_MB` for a sheet, so a machine or a container short of memory gets fewer.
+ */
+const RENDERERS = 3;
+const RENDERER_MB = 512;
 
-/** Ends the process at the deadline of the picture it is drawing. */
-let deadline: ReturnType<typeof setTimeout> | undefined;
+/** What the rest of the command, and of the machine, keeps of the memory available. */
+const SPARE_MB = 1024;
 
-/** The pictures asked for, in order. The first is the one the process is drawing. */
+/** One of the renderer's processes. */
+interface Renderer {
+  readonly child: ChildProcess;
+  /** The picture it draws. */
+  drawing: Waiting | undefined;
+  /** Ends the process at the deadline of that picture. */
+  deadline: ReturnType<typeof setTimeout> | undefined;
+  /** Set once it is being ended, and holds no more pictures. */
+  ending: boolean;
+  /** What to call when it is found to be gone, or has passed its deadline. */
+  readonly end: (how: string | RendererCrashed, again?: boolean) => void;
+}
+
+const renderers = new Set<Renderer>();
+
+/** The pictures asked for that no process draws yet, in order. */
 const queue: Waiting[] = [];
 let lastId = 0;
+
+/** Set once a process died while others drew, so that memory they shared can cost no picture. */
+let alone = false;
+
+/** The renders that draw their pictures together. Without one, a single process draws them all. */
+let together = 0;
+
+/** Lets pictures asked for at once be drawn at once, until the function it gives is called. */
+export function drawTogether(): () => void {
+  together++;
+
+  return () => {
+    together--;
+  };
+}
+
+/**
+ * How many processes may draw now. A container has its own limit of memory, and the machine under
+ * it may have less left than that. Processes that have just started don't hold their memory yet, so
+ * another is started only where all of them fit in what is free. Those that run go on while the
+ * spare memory is left.
+ *
+ * On a Mac `freemem` counts only the pages that hold nothing, and not those the system would give up
+ * when asked, so a Mac mostly has one process.
+ */
+export function rendererCount(): number {
+  if (alone || together === 0) return 1;
+  const free = Math.min(process.availableMemory(), freemem()) / 2 ** 20 - SPARE_MB;
+  const running = free > 0 ? renderers.size : 1;
+  const fits = Math.max(running, Math.floor(free / RENDERER_MB));
+
+  return Math.max(1, Math.min(RENDERERS, availableParallelism() - 1, fits));
+}
 
 /**
  * Starts the renderer's process, when it is not running. `toPNG` does it too. A command that
@@ -71,12 +128,14 @@ let lastId = 0;
  * error when the process could not be started, and the next call tries again.
  */
 export function startRenderer(): Error | undefined {
-  if (child || pngUnavailable() !== null) return undefined;
+  return renderers.size > 0 || pngUnavailable() !== null ? undefined : addRenderer();
+}
 
-  let started: ChildProcess;
+function addRenderer(): Error | undefined {
+  let child: ChildProcess;
 
   try {
-    started = fork(childPath, [], {
+    child = fork(childPath, [], {
       serialization: "advanced",
       stdio: ["ignore", "ignore", "ignore", "ipc"],
       execArgv: [`--max-old-space-size=${renderLimits.heapMb}`],
@@ -86,117 +145,147 @@ export function startRenderer(): Error | undefined {
     return error as Error;
   }
 
-  child = started;
-  // The process must not keep the command from ending. It ends itself when the command does.
-  started.unref();
-  started.channel?.unref();
   let running = false;
-  let stopping = false;
-  started.once("spawn", () => (running = true));
-  started.on("message", (answer: PngAnswer) => {
-    const waiting = queue[0];
-
-    if (child !== started || stopping || !waiting || waiting.request.id !== answer.id) return;
-    queue.shift();
-
-    if ("png" in answer) waiting.done(answer);
-    else waiting.failed(new RendererCrashed(answer.error, "answered"));
-    next();
-  });
 
   // Once only for a process, however many of its events say that it is gone.
-  const ended = (how: string | RendererCrashed): void => {
-    if (child !== started || stopping) return;
-    stopping = true;
-    // The picture it was drawing, one with a deadline, is the one it died on, or ran out of time
-    // on. The rest, and any asked for while it ends, go to a new process. An idle process takes
-    // none with it.
-    const drawn = deadline === undefined ? undefined : queue[0];
-    clearTimeout(deadline);
-    deadline = undefined;
-    // Gone from `ends`, so that nothing is sent to it while it ends.
-    ends.delete(started);
+  const end = (how: string | RendererCrashed, again = true): void => {
+    if (renderer.ending) return;
+    renderer.ending = true;
+    clearTimeout(renderer.deadline);
+    // The picture it was drawing is the one it died on, or ran out of time on. An idle process
+    // takes none with it.
+    const { drawing } = renderer;
 
     const failure =
       how instanceof RendererCrashed
         ? how
         : new RendererCrashed(how, running ? "drawing" : "starting");
 
-    const finish = () => {
-      started.unref();
-      started.channel?.unref();
-      child = undefined;
+    // It may have died of what the others hold. The picture is drawn again with none beside it.
+    const shared = again && [...renderers].some((other) => other !== renderer && other.drawing);
 
-      // Unless it was cancelled, and so dropped, while the process ended.
-      if (drawn && queue[0] === drawn) queue.shift()?.failed(failure);
+    const finish = () => {
+      child.unref();
+      child.channel?.unref();
+      renderers.delete(renderer);
+
+      // A cancel may have come while its process was still ending.
+      if (drawing && shared && !drawing.signal?.aborted) {
+        alone = true;
+        queue.unshift(drawing);
+      } else drawing?.failed(failure);
+
       next();
     };
 
-    // Keep the request at the front until its renderer has exited. A failed fork has no exit.
-    if (started.pid === undefined || started.exitCode !== null || started.signalCode !== null) {
+    // The picture is answered once its renderer has exited. A failed fork has no exit.
+    if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
       finish();
 
       return;
     }
 
-    started.once("exit", finish);
+    child.once("exit", finish);
     // Held until it exits, so that the command waits for the pictures queued behind its end.
-    started.ref();
-    started.kill("SIGKILL");
+    child.ref();
+    child.kill("SIGKILL");
   };
 
-  ends.set(started, ended);
-  started.once("exit", (code, signal) => ended(signal ?? `exit code ${code}`));
+  const renderer: Renderer = {
+    child,
+    drawing: undefined,
+    deadline: undefined,
+    ending: false,
+    end,
+  };
+
+  renderers.add(renderer);
+  // The process must not keep the command from ending. It ends itself when the command does.
+  child.unref();
+  child.channel?.unref();
+  child.once("spawn", () => (running = true));
+
+  child.on("message", (answer: PngAnswer) => {
+    const { drawing } = renderer;
+
+    if (renderer.ending || drawing?.request.id !== answer.id) return;
+    clearTimeout(renderer.deadline);
+    renderer.drawing = undefined;
+
+    if ("png" in answer) drawing.done(answer);
+    else drawing.failed(new RendererCrashed(answer.error, "answered"));
+    next();
+  });
+
+  child.once("exit", (code, signal) => end(signal ?? `exit code ${code}`));
   // Kept for the life of the process: an error with no listener would end the command.
-  started.on("error", (error) => ended(error.message));
+  child.on("error", (error) => end(error.message));
 
   return undefined;
 }
 
-/** What to call when a process is found to be gone, or has passed its deadline. */
-const ends = new WeakMap<ChildProcess, (how: string | RendererCrashed) => void>();
-
-/** Sends the first waiting picture to the process, starting one when there is none. */
+/** Sends the waiting pictures to the processes that are free, starting more while they may run. */
 function next(): void {
-  clearTimeout(deadline);
-  deadline = undefined;
-  // A process that cannot start fails the picture it was started for, and the next one tries
-  // again. A loop, so that a long queue of failures cannot overflow the stack.
-  let failed = queue.length > 0 ? startRenderer() : undefined;
+  while (queue.length > 0) {
+    const all = [...renderers];
+    const free = all.find((renderer) => !renderer.ending && !renderer.drawing);
 
-  while (failed) {
+    // A picture to draw alone waits for the others to finish, and to end.
+    if (alone && all.some((renderer) => renderer !== free)) break;
+
+    if (free) {
+      // Where memory has run short since, the pictures left are for the processes still allowed.
+      if (all.length > 1 && all.filter(({ drawing }) => drawing).length >= rendererCount()) {
+        free.end("not needed");
+        continue;
+      }
+
+      draw(free, queue.shift()!);
+      continue;
+    }
+
+    // The first process is always worth starting, and the memory is looked at only for another.
+    if (all.length > 0 && all.length >= rendererCount()) break;
+    const failed = addRenderer();
+
+    if (!failed) continue;
+
+    // One that cannot start fails the picture it was started for, unless another will draw it.
+    if (all.length > 0) break;
     queue.shift()?.failed(new RendererCrashed(failed.message, "starting"));
-    failed = queue.length > 0 ? startRenderer() : undefined;
   }
 
-  const waiting = queue[0];
+  // One waits for the next picture, and the command does not wait for it.
+  const idle = [...renderers].filter((renderer) => !renderer.ending && !renderer.drawing);
 
-  if (!waiting) {
-    child?.unref();
-    child?.channel?.unref();
-
-    return;
+  for (const { child } of idle) {
+    child.unref();
+    child.channel?.unref();
   }
 
-  const to = child;
+  if (alone || queue.length === 0) for (const { end } of idle.slice(1)) end("not needed");
 
-  // A process that is ending sends nothing more: its end moves the queue on.
-  if (!to || !ends.has(to)) return;
-  const gone = (error: Error): void => ends.get(to)?.(error.message);
+  if (queue.length === 0 && idle.length === renderers.size) alone = false;
+}
+
+function draw(renderer: Renderer, waiting: Waiting): void {
+  const { child, end } = renderer;
+  renderer.drawing = waiting;
   // While a picture is being drawn the command waits for the answer, or for the process to end.
-  to.ref();
-  to.channel?.ref();
+  child.ref();
+  child.channel?.ref();
+
   // Set before the send, so that a send that fails at once and moves the queue on clears it.
-  deadline = setTimeout(
-    () => ends.get(to)?.(new RendererCrashed(`${renderLimits.deadlineMs / 1000} s`, "late")),
+  renderer.deadline = setTimeout(
+    () => end(new RendererCrashed(`${renderLimits.deadlineMs / 1000} s`, "late"), false),
     renderLimits.deadlineMs,
   );
 
   try {
-    to.send(waiting.request, (error) => error && gone(error));
+    child.send(waiting.request, (error) => error && end(error.message));
   } catch (error) {
     // SAFETY: `send` throws an Error when the channel is closed or the message cannot be sent.
-    gone(error as Error);
+    end((error as Error).message);
   }
 }
 
@@ -242,23 +331,21 @@ export async function toPNG(
     measure,
   };
 
-  // A queued picture can simply be dropped. Only the first one owns the renderer, and only while
-  // the process is not ending already.
+  // A queued picture can simply be dropped. One being drawn ends its process with it.
   const cancel = () => {
     const at = queue.findIndex((waiting) => waiting.request === request);
-    const end = at === 0 && child ? ends.get(child) : undefined;
 
-    if (end) end("cancelled");
-    else if (at >= 0) queue.splice(at, 1)[0]?.failed(new Error("cancelled"));
+    if (at >= 0) queue.splice(at, 1)[0]?.failed(new Error("cancelled"));
+    else
+      [...renderers].find(({ drawing }) => drawing?.request === request)?.end("cancelled", false);
   };
 
   signal?.throwIfAborted();
   signal?.addEventListener("abort", cancel, { once: true });
 
   const { png, coverage } = await new Promise<Rendered>((done, failed) => {
-    queue.push({ request, done, failed });
-
-    if (queue.length === 1) next();
+    queue.push({ request, done, failed, signal });
+    next();
   }).finally(() => signal?.removeEventListener("abort", cancel));
 
   return {
