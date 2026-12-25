@@ -31,8 +31,8 @@ const engines = ["wasm", "native"];
 const rounds = 15;
 
 // The installed command on the permit set, a new process each time, as a user runs it. Only Wasm:
-// this job has no addon. The optional PNG renderer takes most of a render and as long in each
-// package, so the first is timed without it.
+// this job has no addon. The optional PNG renderer takes most of a render and would hide the
+// rest, so the first is timed without it.
 const commands = {
   "command render": { project: "plain", args: ["--out", "out"] },
   "command render --pdf --dxf": {
