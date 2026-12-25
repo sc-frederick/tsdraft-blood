@@ -52,6 +52,9 @@ try {
   const archive = await pack();
   execFileSync("tar", ["xzf", archive, "-C", installed, "--strip-components=1"]);
   writeFileSync(join(project, "script.mjs"), script);
+  // Node 22.0 to 22.2 has no such function, and there the engine can't tell a proxy.
+  writeFileSync(join(project, "older.mjs"), "process.getBuiltinModule = undefined;\n");
+  writeFileSync(join(project, "in-older.mjs"), 'import "./older.mjs";\nimport "./script.mjs";\n');
 
   const reference = await import(pathToFileURL(join(installed, "dist/index.js")));
   const packaged = await import(pathToFileURL(join(installed, "blood/index.js")));
@@ -104,15 +107,23 @@ try {
     await assert.rejects(run(half), error, name + " cut short");
   }
 
-  await Promise.all([
-    matches("the package", join(project, "script.mjs"), 1),
-    checkBundle("esm", false),
-    checkBundle("esm", true),
-    checkBundle("cjs", false),
-    checkBundle("cjs", true),
-    checkFile("tsdraft-engine.cjs", /SyntaxError/),
-    checkFile("tsdraft.wasm", /CompileError: WebAssembly/),
-  ]);
+  const checks = [
+    () => matches("the package", join(project, "script.mjs"), 1),
+    () => matches("the package in an older Node", join(project, "in-older.mjs"), 1),
+    () => checkBundle("esm", false),
+    () => checkBundle("esm", true),
+    () => checkBundle("cjs", false),
+    () => checkBundle("cjs", true),
+    () => checkFile("tsdraft-engine.cjs", /SyntaxError/),
+    () => checkFile("tsdraft.wasm", /CompileError: WebAssembly/),
+  ];
+
+  // Three at a time, as each process takes a few hundred megabytes.
+  const next = async () => {
+    for (let check = checks.shift(); check; check = checks.shift()) await check();
+  };
+
+  await Promise.all([next(), next(), next()]);
 
   console.log("Matched", Object.keys(expected).length, "calls in the package and in bundles of it");
 } finally {

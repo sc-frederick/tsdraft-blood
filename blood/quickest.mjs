@@ -399,7 +399,8 @@ export function quickest(load, calls, methods) {
   const known = new WeakMap();
 
   function jobs(drawing) {
-    if (!isRecord(drawing)) return bloodsJobs(drawing, loaded);
+    // Node 22.0 to 22.2 can't tell a proxy, so nothing of a drawing is read here.
+    if (!isProxy || !isRecord(drawing)) return bloodsJobs(drawing, loaded);
     const size = listOf(drawing, "entities")?.length;
     const before = known.get(drawing);
 
