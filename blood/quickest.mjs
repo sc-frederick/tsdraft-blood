@@ -39,7 +39,7 @@ const saved = {
 };
 
 /** What each entity costs Blood before it draws one, in the time it saves on a line. */
-const cost = { entity: 4, dimension: 34, pattern: 10 };
+const cost = { entity: 4, dimension: 45, pattern: 10 };
 
 /** The time of a line of a hatch's pattern, of each corner it is cut at, and of a dash of it. */
 const patterned = { line: 0.8, corner: 0.05, dash: 0.14 };
