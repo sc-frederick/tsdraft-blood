@@ -320,7 +320,7 @@ export function quickest(engine) {
   // Nothing changes the drawing of a run while the run lasts.
   let run;
 
-  const jobs = (drawing) => (run?.drawing === drawing ? run.jobs : bloodsJobs(drawing));
+  const jobs = (drawing) => (run && run.drawing === drawing ? run.jobs : bloodsJobs(drawing));
 
   const checks = Object.fromEntries(
     [

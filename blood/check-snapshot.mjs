@@ -225,7 +225,11 @@ const routed = quickest({
   inOneRun: record("inOneRun"),
   dimensionWarnings: record("dimensionWarnings"),
   drawingSummaries: record("drawingSummaries"),
+  lint: () => "engine",
 });
+
+// Not a drawing, and no run is open: the engine says what is wrong with it.
+assert.equal(routed.lint(undefined), "engine");
 
 for (const [, value] of [cases[0], cases[2], cases[6]]) {
   routed.inOneRun(undefined, value, [], () => {
