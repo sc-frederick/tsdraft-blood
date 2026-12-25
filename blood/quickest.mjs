@@ -210,7 +210,13 @@ function overLimit(lists, own) {
 }
 
 const all = { lint: true, toDXF: true, pictures: true, checks: true, plot: true };
-const none = { lint: false, toDXF: false, pictures: false, checks: false };
+
+/** The answer of a function that runs at most once. */
+function once(find) {
+  let found;
+
+  return () => (found ??= find());
+}
 
 /**
  * The jobs of a drawing that Blood is quicker at, also where the call is the first of its process
@@ -234,39 +240,54 @@ export function bloodsJobs(drawing) {
   if (!lists.every(Boolean)) return all;
   const own = lists.reduce((sum, list) => sum + list.length, 0);
   const counts = lists.map(count);
-
-  if (counts.some(({ hatches }) => hatches.length > 0)) {
-    const patterns = patternsOf(drawing);
-
-    for (const found of counts) found.pattern = patternsWork(found.hatches, patterns);
-  }
-
   const sum = (of) => counts.reduce((total, found) => total + of(found), 0);
   const [dimensions, notes] = [sum((f) => f.dimension), sum((f) => f.leader + f.cell / 3)];
+  const within = once(() => !overLimit(lists, own));
+  const xrefs = listOf(drawing, "xrefs")?.length !== 0;
 
-  const [lint, toDXF] = ["lint", "toDXF"].map(
-    (job) => sum((found) => savedOn(found, job)) >= saved[job].least + own / 50,
-  );
+  const words = (job) =>
+    sum((found) => savedOn(found, job)) >= saved[job].least + own / 50 && within();
+
+  // Checks and DXF don't draw patterns, which take a while to measure.
+  const withPatterns = once(() => {
+    if (!counts.some(({ hatches }) => hatches.length > 0)) return counts;
+    const patterns = patternsOf(drawing);
+
+    return counts.map((found) => ({ ...found, pattern: patternsWork(found.hatches, patterns) }));
+  });
 
   // Each viewport draws the model again. A plot has the layouts alone.
-  const [pictured, plotted] = ["pictures", "plot"].map(
-    (job) => sum((found) => savedOn(found, job)) + viewports * savedOn(counts[0], job),
-  );
+  const drawn = (job, times) =>
+    withPatterns().reduce((total, found) => total + savedOn(found, job), 0) +
+    times * savedOn(withPatterns()[0], job);
 
-  const costs =
-    saved.pictures.least +
-    cost.entity * own +
-    cost.dimension * dimensions +
-    cost.pattern * sum((found) => found.hatches.length);
+  const pictures = once(() => {
+    const costs =
+      saved.pictures.least +
+      cost.entity * own +
+      cost.dimension * dimensions +
+      cost.pattern * sum((found) => found.hatches.length);
 
-  const xrefs = listOf(drawing, "xrefs")?.length !== 0;
-  const pictures = pictured > costs || (xrefs && viewports > views);
-  const plot = plotted - savedOn(counts[0], "plot") > saved.plot.least || xrefs;
+    return (drawn("pictures", viewports) > costs || (xrefs && viewports > views)) && within();
+  });
 
-  if (!(toDXF || pictures) || overLimit(lists, own)) return { ...none, plot };
-  const checks = pictures && notes >= own / 50 && dimensions <= own / 10;
-
-  return { lint, toDXF, pictures, checks, plot };
+  return {
+    get lint() {
+      return words("lint");
+    },
+    get toDXF() {
+      return words("toDXF");
+    },
+    get pictures() {
+      return pictures();
+    },
+    get checks() {
+      return notes >= own / 50 && dimensions <= own / 10 && pictures();
+    },
+    get plot() {
+      return xrefs || drawn("plot", viewports - 1) > saved.plot.least;
+    },
+  };
 }
 
 const lengthOf = Object.getOwnPropertyDescriptor(
