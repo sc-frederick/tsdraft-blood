@@ -152,6 +152,27 @@ try {
   assert.deepEqual(values(await together(pictures)), alone);
   assert.equal(killed, most > 1);
 
+  // One fails while others draw, and its picture is cancelled before it is gone. It is not drawn again.
+  live().forEach((child) => child.kill("SIGKILL"));
+
+  await until(() => live().length === 0);
+
+  const unwanted = new AbortController();
+
+  onStart = (child) => {
+    if (unwanted.signal.aborted) return;
+    child.emit("error", new Error("The picture could not be sent"));
+    assert.ok(!gone(child));
+    unwanted.abort();
+  };
+
+  const [dropped, ...others] = await Promise.allSettled(
+    pictures.map((svg, i) => png(svg, i === 0 ? unwanted.signal : undefined)),
+  );
+
+  assert.equal(dropped.status, "rejected", "a cancelled picture is drawn again");
+  assert.deepEqual(values(others), alone.slice(1));
+
   // Each process dies, so each picture fails with the message it has always had.
   onStart = (child) => child.kill("SIGKILL");
   live().forEach((child) => child.kill("SIGKILL"));

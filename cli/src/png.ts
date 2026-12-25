@@ -53,6 +53,8 @@ interface Waiting {
   readonly request: PngRequest;
   readonly done: (picture: Rendered) => void;
   readonly failed: (error: Error) => void;
+  /** Aborted when nobody wants the picture any more. */
+  readonly signal: AbortSignal | undefined;
 }
 
 /** How long one picture may take, and the most heap the renderer's process may hold. */
@@ -107,6 +109,9 @@ export function drawTogether(): () => void {
  * it may have less left than that. Processes that have just started don't hold their memory yet, so
  * another is started only where all of them fit in what is free. Those that run go on while the
  * spare memory is left.
+ *
+ * On a Mac `freemem` counts only the pages that hold nothing, and not those the system would give up
+ * when asked, so a Mac mostly has one process.
  */
 export function rendererCount(): number {
   if (alone || together === 0) return 1;
@@ -164,7 +169,8 @@ function addRenderer(): Error | undefined {
       child.channel?.unref();
       renderers.delete(renderer);
 
-      if (drawing && shared) {
+      // A cancel may have come while its process was still ending.
+      if (drawing && shared && !drawing.signal?.aborted) {
         alone = true;
         queue.unshift(drawing);
       } else drawing?.failed(failure);
@@ -338,7 +344,7 @@ export async function toPNG(
   signal?.addEventListener("abort", cancel, { once: true });
 
   const { png, coverage } = await new Promise<Rendered>((done, failed) => {
-    queue.push({ request, done, failed });
+    queue.push({ request, done, failed, signal });
     next();
   }).finally(() => signal?.removeEventListener("abort", cancel));
 
