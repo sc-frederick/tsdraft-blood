@@ -101,7 +101,7 @@ To count here instead, build Wasm and run `pnpm build:lib`, then run
 
 ### Speed limits
 
-CI times our package and a published `tsdraft`, now 0.9.2, on the permit set, taking
+CI times our package and a published `tsdraft`, now 0.9.3, on the permit set, taking
 turns in one process, and divides each time of ours by the one beside it. A job
 fails when the median of 15 rounds is over its limit in
 [speed-limits.json](speed-limits.json), and again in a new process. Only the
@@ -127,6 +127,14 @@ It sets every limit, up or down, and prints the ratios behind each. Put any that
 go up in the PR, with the reason. To give another job a limit, add its name to
 [speed-limits.json](speed-limits.json) with any number, and run this.
 
+The installed command is timed too, with a new process each time: `render` and
+`render --pdf --dxf` of the permit set on Wasm, median of 5. The first has no PNG
+renderer, which takes most of a render and as long in each package. These limits
+are never over 1, whatever the CI runs gave: the command must not be slower than
+the published one. They catch a clear slowdown, not a small one: loading the whole
+library in each process again adds 7 to 19%, and would pass. Where the optional
+`@resvg/resvg-js` doesn't load, the script says that it skips the second.
+
 Each run of a job gets a newly built drawing. "Four jobs" builds one drawing
 for the lint, PDF and DWG, so work shared between them shows there.
 
@@ -145,7 +153,7 @@ in that PR:
    above, and give the old and new ratios in the PR.
 
 To measure here, run `blood/build.sh`, `pnpm build` and `node blood/speed.mjs`.
-It takes about three minutes and needs a machine that is otherwise idle.
+It takes about six minutes and needs a machine that is otherwise idle.
 [speed.mjs](speed.mjs) prepares the packages and
 [speed-run.mjs](speed-run.mjs) times them.
 
