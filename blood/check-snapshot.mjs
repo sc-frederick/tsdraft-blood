@@ -196,9 +196,13 @@ for (const [name, value, expected] of cases) {
   assert.deepEqual([lint, toDXF, pictures, checks], expected, name);
 }
 
-assert.equal(bloodsJobs(plain(lines(2000), 1)).plot, ours);
+assert.equal(bloodsJobs(plain(lines(8000), 1)).plot, ours);
 
-assert.equal(bloodsJobs(plain(lines(2000), 2)).plot, bloods);
+assert.equal(bloodsJobs(plain(lines(8000), 2)).plot, bloods);
+
+assert.equal(bloodsJobs(plain(some(8000, { kind: "insert" }))).plot, ours);
+
+assert.equal(bloodsJobs(plain(some(2000, { kind: "insert" }), 1)).plot, bloods);
 
 const guarded = {
   ...plain([]),

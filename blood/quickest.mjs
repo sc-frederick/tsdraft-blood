@@ -8,27 +8,44 @@ import { drawingBytes, drawingLimit } from "./dwg-snapshot.mjs";
 import { isProxy } from "./proxy.mjs";
 import * as tsdraft from "../src/index.ts";
 
-/** The time Blood saves on drawing an entity, in that of a line. Others count as one. */
-const weights = { text: 0.4, insert: 0.6, dimension: 8, leader: 16, cell: 14 };
-
-/** The same for a line of a hatch's pattern, for each corner it is cut at, and for a dash of it. */
-const patterned = { line: 0.8, corner: 0.05, dash: 0.14 };
-
-/** The lines it has to draw to win back its load, and what each entity costs it before it draws one. */
-const load = 30_000;
-const cost = { entity: 4, dimension: 34, pattern: 10 };
-
 /**
- * The table cells that lint and toDXF have to lay out to win back Blood's load, with one more for
- * every 50 entities, and those that a leader and a dimension count for.
+ * For each job, the time Blood saves on an entity, in that of a line or a table cell, and what it
+ * has to save in all to win back its load. `pattern` is for a line of a hatch's pattern.
  */
-const laidOut = {
-  lint: { least: 1600, leader: 1, dimension: 1 },
-  toDXF: { least: 1000, leader: 1.5, dimension: 1 },
+const saved = {
+  lint: { least: 1600, cell: 1, leader: 1, dimension: 1 },
+  toDXF: { least: 1000, cell: 1, leader: 1.5, dimension: 1 },
+  pictures: {
+    least: 30_000,
+    other: 1,
+    text: 0.4,
+    insert: 0.6,
+    solid: 0.5,
+    dimension: 8,
+    leader: 16,
+    cell: 14,
+    pattern: 1,
+  },
+  plot: {
+    least: 4000,
+    other: 0.4,
+    text: 0.4,
+    insert: 3,
+    solid: 0.7,
+    leader: 4,
+    cell: 3,
+    pattern: 0.15,
+  },
 };
 
-/** The lines drawn, bytes of DXF and bytes of DWG up to which TypeScript ends before Blood is loaded. */
-const least = { plot: 4000, dxf: 256 * 1024, dwg: 32 * 1024 };
+/** What each entity costs Blood before it draws one, in the time it saves on a line. */
+const cost = { entity: 4, dimension: 34, pattern: 10 };
+
+/** The time of a line of a hatch's pattern, of each corner it is cut at, and of a dash of it. */
+const patterned = { line: 0.8, corner: 0.05, dash: 0.14 };
+
+/** The bytes of a DXF and of a DWG up to which TypeScript has read it before Blood is loaded. */
+const least = { dxf: 1536 * 1024, dwg: 128 * 1024 };
 
 /** The viewports that make a drawing with xrefs Blood's, as what an xref holds isn't known here. */
 const views = 8;
@@ -90,7 +107,7 @@ function patternsOf(drawing) {
   return patterns;
 }
 
-/** The time Blood saves on a hatch's pattern, in that of a line: from its box, and not a number for a wrong one. */
+/** The time of a hatch's pattern, in lines, going by its box. It is not a number for a wrong one. */
 function patternWork(hatch, patterns) {
   const choice = valueOf(hatch, "pattern");
   const spacing = valueOf(choice, "spacing");
@@ -127,7 +144,7 @@ function patternWork(hatch, patterns) {
   );
 }
 
-/** The time Blood saves on the patterns of a list's hatches, which `count` found, in that of a line. */
+/** The time of the patterns of some hatches, in lines. */
 function patternsWork(hatches, patterns) {
   const step = Math.ceil(hatches.length / measured.hatches);
   let work = 0;
@@ -137,39 +154,37 @@ function patternsWork(hatches, patterns) {
   return work;
 }
 
-/** The entities of a list, those with text to lay out, and the time to draw all in lines. */
+/** How many entities of each kind a list has, with the cells of its tables. */
 function count(list) {
-  const found = {
-    own: list.length,
-    cells: 0,
-    leaders: 0,
-    dimensions: 0,
-    work: list.length,
-    hatches: [],
-  };
+  const found = { other: 0, text: 0, insert: 0, solid: 0, dimension: 0, leader: 0, cell: 0 };
+  const hatches = [];
 
   for (let i = 0; i < list.length; i++) {
     const entity = Object.getOwnPropertyDescriptor(list, i)?.value;
     const kind = valueOf(entity, "kind");
 
-    if (kind === "text" || kind === "insert") found.work += weights[kind] - 1;
+    if (kind === "text" || kind === "insert" || kind === "leader") found[kind]++;
     else if (kind === "hatch") {
-      if (valueOf(entity, "pattern") !== undefined) found.hatches.push(entity);
-    } else if (kind === "leader") {
-      found.leaders++;
-      found.work += weights.leader - 1;
+      if (valueOf(entity, "pattern") === undefined) found.solid++;
+      else hatches.push(entity);
     } else if (kind === "table") {
       const rows = listOf(entity, "rows")?.length ?? 0;
-      const cells = rows * (listOf(entity, "columns")?.length ?? 0);
-      found.cells += cells;
-      found.work += weights.cell * cells;
-    } else if (isString(kind) && kind.endsWith("-dimension")) {
-      found.dimensions++;
-      found.work += weights.dimension - 1;
-    }
+      found.cell += rows * (listOf(entity, "columns")?.length ?? 0);
+    } else if (isString(kind) && kind.endsWith("-dimension")) found.dimension++;
+    else found.other++;
   }
 
-  return found;
+  return { ...found, hatches, pattern: 0 };
+}
+
+/** The time Blood saves on what a list has, for a job. */
+function savedOn(found, job) {
+  let time = 0;
+
+  for (const [kind, each] of Object.entries(saved[job]))
+    if (kind !== "least") time += each * found[kind];
+
+  return time;
 }
 
 /** True for a drawing whose JSON is over the engine's limit, going by some of its entities. */
@@ -217,35 +232,39 @@ export function bloodsJobs(drawing) {
   }
 
   if (!lists.every(Boolean)) return all;
+  const own = lists.reduce((sum, list) => sum + list.length, 0);
   const counts = lists.map(count);
-  const sum = (field) => counts.reduce((total, found) => total + found[field], 0);
-  const own = sum("own");
-  const [cells, leaders, dimensions] = [sum("cells"), sum("leaders"), sum("dimensions")];
-
-  const [lint, toDXF] = [laidOut.lint, laidOut.toDXF].map(
-    ({ least, leader, dimension }) =>
-      cells + leader * leaders + dimension * dimensions >= least + own / 50,
-  );
-
-  let work = sum("work") + viewports * counts[0].work;
-  let costs = load + cost.entity * own + cost.dimension * dimensions;
 
   if (counts.some(({ hatches }) => hatches.length > 0)) {
     const patterns = patternsOf(drawing);
 
-    for (const [i, { hatches }] of counts.entries()) {
-      work += (i === 0 ? 1 + viewports : 1) * patternsWork(hatches, patterns);
-      costs += cost.pattern * hatches.length;
-    }
+    for (const found of counts) found.pattern = patternsWork(found.hatches, patterns);
   }
 
-  const xrefs = listOf(drawing, "xrefs")?.length !== 0;
-  const pictures = work > costs || (xrefs && viewports > views);
+  const sum = (of) => counts.reduce((total, found) => total + of(found), 0);
+  const [dimensions, notes] = [sum((f) => f.dimension), sum((f) => f.leader + f.cell / 3)];
 
-  const plot = work > least.plot || xrefs;
+  const [lint, toDXF] = ["lint", "toDXF"].map(
+    (job) => sum((found) => savedOn(found, job)) >= saved[job].least + own / 50,
+  );
+
+  // Each viewport draws the model again. A plot has the layouts alone.
+  const [pictured, plotted] = ["pictures", "plot"].map(
+    (job) => sum((found) => savedOn(found, job)) + viewports * savedOn(counts[0], job),
+  );
+
+  const costs =
+    saved.pictures.least +
+    cost.entity * own +
+    cost.dimension * dimensions +
+    cost.pattern * sum((found) => found.hatches.length);
+
+  const xrefs = listOf(drawing, "xrefs")?.length !== 0;
+  const pictures = pictured > costs || (xrefs && viewports > views);
+  const plot = plotted - savedOn(counts[0], "plot") > saved.plot.least || xrefs;
 
   if (!(toDXF || pictures) || overLimit(lists, own)) return { ...none, plot };
-  const checks = pictures && leaders + cells / 3 >= own / 50 && dimensions <= own / 10;
+  const checks = pictures && notes >= own / 50 && dimensions <= own / 10;
 
   return { lint, toDXF, pictures, checks, plot };
 }

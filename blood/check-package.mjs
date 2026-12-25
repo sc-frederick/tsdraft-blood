@@ -127,7 +127,7 @@ export default drawing;
 import { createDrawing } from "tsdraft";
 const d = createDrawing();
 for (let i = 0; i < 500; i++) d.line([i / 100, 5], [i / 100, 6]);
-const rows = Array.from({ length: 400 }, (_, i) => ["P" + i, "PANEL " + (i % 9), String(i), "NOTE", "A"]);
+const rows = Array.from({ length: 900 }, (_, i) => ["P" + i, "PANEL " + (i % 9), String(i), "NOTE", "A"]);
 d.tableStyle({ name: "S", textHeight: 0.1 }).table({ style: "S", at: [9, 9], columns: [1, 1, 1, 1, 1], rows });
 for (let i = 0; i < 9; i++) {
   d.layout("S" + i, { paper: "ANSI A" }, (sheet) => {
@@ -218,7 +218,7 @@ export { createSession, toPNG, fromBytes, dxf };
     assert.equal(api.toDXF(set), original.toDXF(set));
     assert.deepEqual(api.lint(set), original.lint(set));
     assert.deepEqual(api.toPDF(set), original.toPDF(set));
-    const files = [["readDXF", new TextEncoder().encode(api.toDXF(set)), 256], ["readDWG", api.toDWG(set), 32]];
+    const files = [["readDXF", new TextEncoder().encode(api.toDXF(set)), 1536], ["readDWG", api.toDWG(set), 128]];
     for (const [read, bytes, kilobytes] of files) {
       assert.ok(bytes.length > kilobytes * 1024, read + " of a file that Blood reads");
       assert.deepEqual(await api[read](bytes), await original[read](bytes));
