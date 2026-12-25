@@ -5,24 +5,16 @@ import { editor } from "../src/write/dwg/editor.ts";
 import { dwgReader, readParts } from "./read-dwg.mjs";
 import { editHandles } from "./sections.mjs";
 
-function compressQuickly(call, page) {
-  if (!(page instanceof Uint8Array) || page.length < 4 || page.length > DEFAULT_PAGE_SIZE) {
-    throw new RangeError("Expected a DWG data page of 4 to 29,696 bytes");
-  }
-
-  // A greedy match can cost more than a literal run. The largest page
-  // and its worst-case output fit together in the 64 KiB scratch buffer.
-  return call("tsdraft_quick", page, 33842);
-}
-
 /** The parts of src/engine.ts that Blood does of a DWG. */
 export function dwgParts(call) {
   return {
     ...readParts(call),
     handles: (entries) => editHandles(entries, call),
+    // A greedy match can cost more than a literal run. The largest page
+    // and its worst-case output fit together in the 64 KiB scratch buffer.
     compress: (page) =>
       page.length >= 4 && page.length <= DEFAULT_PAGE_SIZE
-        ? compressQuickly(call, page)
+        ? call("tsdraft_quick", page, 33842)
         : undefined,
   };
 }
@@ -49,7 +41,6 @@ export function dwgFiles(call) {
       );
 
   return {
-    compressQuickly: (page) => compressQuickly(call, page),
     dwgEditor: Object.fromEntries(
       Object.entries(editor).map(([name, method]) => [name, inBlood(method)]),
     ),

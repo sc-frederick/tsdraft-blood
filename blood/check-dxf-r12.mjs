@@ -8,7 +8,7 @@ import { toPDF } from "../src/pdf.ts";
 
 export function checkDXFR12(engine, call) {
   function check(drawing) {
-    assert.equal(engine.toDXFR12(drawing), toDXF(drawing, { version: "R12" }));
+    assert.equal(toDXFR12(drawing, call), toDXF(drawing, { version: "R12" }));
   }
 
   function reject(drawing) {
@@ -22,7 +22,7 @@ export function checkDXFR12(engine, call) {
       },
     );
     assert.throws(
-      () => engine.toDXFR12(drawing),
+      () => toDXFR12(drawing, call),
       (error) => {
         assert.ok(error instanceof DrawingError);
         assert.equal(error.message, expected.message);

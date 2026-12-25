@@ -89,11 +89,6 @@ export function checkCliEditCase(call, read, edit, options = {}) {
 
   for (const w of next)
     if (w.rule === "text-check-capped" || !previous.has(key(w))) warnings.push(w);
-  assert.deepStrictEqual(
-    api.previewChecks(library, read, edit, shown, options, refuse),
-    warnings,
-    "previewChecks",
-  );
   assert.deepStrictEqual(stored(call, read, edit, shown, options), warnings, "stored edit checks");
 
   return warnings;

@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { FONTS, lineSpacing, measureText, readTextFont, textStartOffset } from "../src/index.ts";
 import { layoutText } from "../src/measure.ts";
 import { FONT_METRICS_RANGES } from "../src/font-metrics.ts";
+import { measureAPI } from "./measure.mjs";
 
 const file = "JetBrainsMono-Regular.ttf";
 
@@ -11,7 +12,9 @@ const fileFont = readTextFont(
   readFileSync(new URL(`../cli/assets/fonts/${file}`, import.meta.url)),
 );
 
-export function checkMeasure(engine) {
+export function checkMeasure(call) {
+  const engine = measureAPI(call);
+
   for (const height of [0, -0, 0.09375, 2.5, -3, Number.MAX_VALUE, NaN, Infinity]) {
     assert.equal(engine.lineSpacing(height), lineSpacing(height));
   }
