@@ -4,7 +4,6 @@
 // pictures of many entities or of a model that many viewports draw. The answers are the same either
 // way, so a wrong guess costs time and nothing else. owners.md has the timings.
 import { isNumber, isRecord, isString } from "../src/guards.ts";
-import { drawingBytes, drawingLimit } from "./dwg-snapshot.mjs";
 import { isProxy } from "./proxy.mjs";
 import * as tsdraft from "../src/index.ts";
 
@@ -64,6 +63,9 @@ const least = { dxf: 1536 * 1024, dwg: 128 * 1024 };
 
 /** The viewports that make a drawing with xrefs Blood's, as what an xref holds isn't known here. */
 const views = 8;
+
+/** The longest JSON of a drawing that the engine takes, `drawingLimit` in dwg-snapshot.mjs. */
+const longest = 16 * 1024 * 1024;
 
 /** The most entities of which a drawing's JSON is measured. */
 const sampled = 100;
@@ -201,7 +203,7 @@ function savedOn(found, job) {
 }
 
 /** True for a drawing whose JSON is over the engine's limit, going by some of its entities. */
-function overLimit(lists, own) {
+function overLimit(lists, own, drawingBytes) {
   const step = Math.ceil(own / sampled);
   const entities = [];
   let next = 0;
@@ -219,7 +221,7 @@ function overLimit(lists, own) {
 
   const bytes = drawingBytes({ entities }, { omitUndefined: true })?.length;
 
-  return bytes !== undefined && (bytes / entities.length) * own > drawingLimit;
+  return bytes !== undefined && (bytes / entities.length) * own > longest;
 }
 
 const all = { lint: true, toDXF: true, pictures: true, checks: true, plot: true };
@@ -235,9 +237,10 @@ function lazy(find) {
  * The jobs of a drawing that Blood is quicker at, also where the call is the first of its process
  * and has to load it. `checks` are the command's checks of texts and dimensions, where Blood is
  * quicker at leaders and tables only. `plot` is toPDF. A drawing that can't be read here goes to
- * Blood, which judges it for itself.
+ * Blood, which judges it for itself. `load` gives the engine, which is asked for only once a job
+ * looks like Blood's, to measure the drawing's JSON. Without an engine no job is.
  */
-export function bloodsJobs(drawing) {
+export function bloodsJobs(drawing, load) {
   if (!isProxy) return all;
   const model = listOf(drawing, "entities");
   const lists = [model];
@@ -255,7 +258,13 @@ export function bloodsJobs(drawing) {
   const counts = lists.map(count);
   const sum = (of) => counts.reduce((total, found) => total + of(found), 0);
   const [dimensions, notes] = [sum((f) => f.dimension), sum((f) => f.leader + f.cell / 3)];
-  const within = lazy(() => !overLimit(lists, own));
+
+  const within = lazy(() => {
+    const engine = load();
+
+    return engine !== undefined && !overLimit(lists, own, engine.drawingBytes);
+  });
+
   const xrefs = listOf(drawing, "xrefs")?.length !== 0;
 
   const words = (job, more = 0) =>
@@ -338,43 +347,98 @@ function givesFiles(options) {
   );
 }
 
-/** The engine, with TypeScript for the jobs it is quicker at. */
-export function quickest(engine) {
-  const { lint, toDXF, toPDF, readDXF, readDWG, inOneRun, drawingPictures } = engine;
+/**
+ * The engine, with TypeScript for the jobs it is quicker at. `load` gives the engine and runs at the
+ * first call that needs it, or gives nothing where its files are missing, and then TypeScript does
+ * them all. `calls` are the public calls that Blood takes, and `methods` the command's own, whose last
+ * argument is the reference in TypeScript.
+ */
+export function quickest(load, calls, methods) {
+  const loaded = () => load(editors);
+
+  const blood =
+    (name) =>
+    (...given) =>
+      (loaded()?.[name] ?? tsdraft[name])(...given);
+
+  // A call that gives a promise rejects it where the engine can't be loaded.
+  const later = (name) => {
+    const run = blood(name);
+
+    return async (...given) => run(...given);
+  };
+
+  const ofCommand =
+    (name) =>
+    (...given) => {
+      const run = loaded()?.[name];
+
+      return run ? run(...given) : given.pop()(...given);
+    };
+
+  // The package's editors have to be there before the engine is, and to stay the same objects.
+  const editorOf = (name) =>
+    Object.fromEntries(
+      Object.entries(tsdraft[name]).map(([key, own]) => {
+        const run = (...given) => (loaded()?.[name][key] ?? own)(...given);
+
+        return [key, key === "read" ? async (...given) => run(...given) : run];
+      }),
+    );
+
+  const [dxfEditor, dwgEditor] = [editorOf("dxfEditor"), editorOf("dwgEditor")];
+
+  const editors = {
+    dxfEditor,
+    dwgEditor,
+    made: { dxfEditor: { ...dxfEditor }, dwgEditor: { ...dwgEditor } },
+  };
 
   // What a drawing has is counted once, and again when its model has grown or shrunk. A drawing
   // changed in another way may go to the slower language.
   const known = new WeakMap();
 
   function jobs(drawing) {
-    if (!isRecord(drawing)) return bloodsJobs(drawing);
+    // Node 22.0 to 22.2 can't tell a proxy, so nothing of a drawing is read here.
+    if (!isProxy || !isRecord(drawing)) return bloodsJobs(drawing, loaded);
     const size = listOf(drawing, "entities")?.length;
     const before = known.get(drawing);
 
     if (before && before.size === size) return before.jobs;
-    const found = bloodsJobs(drawing);
+    const found = bloodsJobs(drawing, loaded);
     known.set(drawing, { size, jobs: found });
 
     return found;
   }
+
+  const [lint, toDXF, toPDF] = ["lint", "toDXF", "toPDF"].map(blood);
+  const [readDXF, readDWG, checkEditedCopy] = ["readDXF", "readDWG", "checkEditedCopy"].map(later);
+  const inOneRun = ofCommand("inOneRun");
 
   const checks = Object.fromEntries(
     [
       ["textWarnings", "checks"],
       ["dimensionWarnings", "checks"],
       ["drawingSummaries", "pictures"],
-    ].map(([name, job]) => [
-      name,
-      (library, drawing, ...given) =>
-        jobs(drawing)[job]
-          ? engine[name](library, drawing, ...given)
-          : given.pop()(library, drawing, ...given),
-    ]),
+    ].map(([name, job]) => {
+      const run = ofCommand(name);
+
+      return [
+        name,
+        (library, drawing, ...given) =>
+          jobs(drawing)[job]
+            ? run(library, drawing, ...given)
+            : given.pop()(library, drawing, ...given),
+      ];
+    }),
   );
 
   return {
-    ...engine,
+    ...Object.fromEntries(calls.map((name) => [name, blood(name)])),
+    ...Object.fromEntries(methods.map((name) => [name, ofCommand(name)])),
     ...checks,
+    dxfEditor,
+    dwgEditor,
     lint: (drawing, options) => (jobs(drawing).lint ? lint : tsdraft.lint)(drawing, options),
     toDXF: (drawing, options) => (jobs(drawing).toDXF ? toDXF : tsdraft.toDXF)(drawing, options),
     toPDF: (drawing, options) =>
@@ -383,9 +447,14 @@ export function quickest(engine) {
       (isProxy && short(input, least.dxf) ? tsdraft.readDXF : readDXF)(input, options),
     readDWG: (input, options) =>
       (isProxy && short(input, least.dwg) ? tsdraft.readDWG : readDWG)(input, options),
+    // Of a DWG the engine leaves it to TypeScript, and of an editor it doesn't know.
+    checkEditedCopy: (editor, ...given) =>
+      (editor === dxfEditor || editor === tsdraft.dxfEditor
+        ? checkEditedCopy
+        : tsdraft.checkEditedCopy)(editor, ...given),
     inOneRun: (library, drawing, given, job, reference) =>
       jobs(drawing).pictures ? inOneRun(library, drawing, given, job, reference) : job(),
     drawingPictures: (drawing, options) =>
-      jobs(drawing).pictures ? drawingPictures(drawing, options) : undefined,
+      jobs(drawing).pictures ? loaded()?.drawingPictures(drawing, options) : undefined,
   };
 }

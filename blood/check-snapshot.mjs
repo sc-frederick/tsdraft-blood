@@ -12,7 +12,7 @@ import { DrawingError } from "../src/lint.ts";
 import { createAdapters } from "./engine.mjs";
 import { measuredStyle } from "./measured-style.mjs";
 import * as current from "./dwg-snapshot.mjs";
-import { bloodsJobs, quickest } from "./quickest.mjs";
+import { bloodsJobs as jobsOf, quickest } from "./quickest.mjs";
 
 const baseline = process.argv[2] ? await import(pathToFileURL(process.argv[2])) : undefined;
 let compared = 0;
@@ -205,6 +205,8 @@ const cases = [
   ["an xref in many viewports", { ...plain([], 9), xrefs: [{}] }, [ours, ours, bloods, bloods]],
 ];
 
+const bloodsJobs = (value) => jobsOf(value, () => current);
+
 for (const [name, value, expected] of cases) {
   const { lint, toDXF, pictures, checks } = bloodsJobs(value);
   assert.deepEqual([lint, toDXF, pictures, checks], expected, name);
@@ -231,16 +233,25 @@ assert.ok(current.drawingBytes(plain(texts(1000), 9), omit));
 
 assert.equal(current.drawingBytes(cases[2][1], omit), undefined);
 
+// Without the engine's files no job is Blood's.
+for (const [name, value] of cases)
+  assert.ok(!Object.values(jobsOf(value, () => undefined)).some((job, i) => job && i < 4), name);
+
 const calls = [];
 const record = (name) => (_library, _drawing, _given, job) => (calls.push(name), job?.());
 
-const routed = quickest({
+const recorded = {
   ...engine,
+  drawingBytes: current.drawingBytes,
   inOneRun: record("inOneRun"),
   dimensionWarnings: record("dimensionWarnings"),
   drawingSummaries: record("drawingSummaries"),
   lint: () => "engine",
-});
+};
+
+let loads = 0;
+
+const routed = quickest(() => (loads++, recorded), ["lint"], ["inOneRun"]);
 
 // Not a drawing: the engine says what is wrong with it.
 assert.equal(routed.lint(undefined), "engine");
@@ -248,7 +259,11 @@ assert.equal(routed.lint(undefined), "engine");
 // A drawing is judged again once its model has grown.
 const growing = plain(lines(10));
 
+loads = 0;
+
 assert.notEqual(routed.lint(growing), "engine");
+
+assert.equal(loads, 0, "a small drawing loaded the engine");
 
 growing.entities.push(...dimensions, ...dimensions);
 

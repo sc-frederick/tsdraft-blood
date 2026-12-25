@@ -39,6 +39,10 @@ for (const one of packages) {
   one.copy = one.api.dxfEditor.edit(bytes, one.edit, one.read);
 }
 
+// Set by the library that speed.mjs gives the native side, which the edit above has loaded. Without
+// it that side would run on Wasm, and its times would say nothing of native.
+if (!globalThis.nativeEngineLoaded) throw new Error("The native package didn't load its library");
+
 // A drawing is built again for each run, untimed, so a job never starts from
 // what an earlier one left behind. "four jobs" is where that can be shared.
 const jobs = {

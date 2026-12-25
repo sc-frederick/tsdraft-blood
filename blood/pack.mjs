@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, posix } from "node:path";
 import { pathToFileURL } from "node:url";
+import { buildSync } from "esbuild";
 import { addonName, buildAddon, platform, platforms } from "./build-addon.mjs";
 import { writeModuleHost } from "./build-module-host.mjs";
 
@@ -28,6 +29,9 @@ function archive(stage) {
   return join(output, execFileSync("npm", args, { cwd: stage, encoding: "utf8" }).trim());
 }
 
+// The adapters that a browser never loads.
+const nodeOnly = new Set(["blood/addon.mjs", "blood/first-use.mjs", "blood/engine-file.mjs"]);
+
 // Follow static imports and re-exports from the Wasm and CLI adapters. Resolve
 // source imports to the same compiled modules as the public API.
 function copyAdapters(stage) {
@@ -38,6 +42,8 @@ function copyAdapters(stage) {
     "blood/dxf-read.mjs",
     "blood/read-dwg.mjs",
     "blood/quickest.mjs",
+    "blood/first-use.mjs",
+    "blood/engine-file.mjs",
     "blood/stream-read.mjs",
   ]);
 
@@ -49,8 +55,7 @@ function copyAdapters(stage) {
       // Only top-level declarations. A "from" drawing field is not a module.
       /^((?:import|export)\s+(?:[\w$*,{}\s]+\bfrom\s+)?["'])([^"'\r\n]+)(["'])/gm,
       (match, start, specifier, end) => {
-        if (file === "blood/addon.mjs" && ["node:module", "node:util"].includes(specifier))
-          return match;
+        if (nodeOnly.has(file) && specifier.startsWith("node:")) return match;
         const target = posix.join(folder, specifier);
 
         if (target.startsWith("src/") && target.endsWith(".ts")) {
@@ -117,6 +122,88 @@ function importParts(stage, overrides) {
   }
 }
 
+// The calls the command's worker leaves to Blood, by the module that has them in TypeScript.
+const commandCalls = {
+  "one-run": { inOneRun: "library, drawing, given, job" },
+  "edit-checks": {
+    ofChangedBlocks: "library, read, after",
+    changedInPlace: "read, after",
+    placedOnly: "read, after, handles",
+    attributesOnly: "read, after, handles",
+    dimensionsByHandle: "read",
+    measuredOf: "entity",
+    scaleOf: "edit, read",
+    editDimensionWarnings: "library, after, handles, options",
+    editTextWarnings: "library, after, handles, drawn, options",
+  },
+  "read-set": { readSet: "library, read, options, fontsOf, width" },
+  "sheet-set": { layoutPictures: "library, read, options" },
+  diagnostics: {
+    textWarnings: "library, drawing, referenced, drawNoPlot, checked",
+    dimensionWarnings: "library, drawing, referenced, drawNoPlot",
+  },
+};
+
+// One module of `contents` and what it imports from blood/. The modules of dist/ stay outside, as the
+// engine and the package have to share them.
+function bundled(dir, format, contents) {
+  const { outputFiles, metafile } = buildSync({
+    stdin: { contents, resolveDir: dir },
+    bundle: true,
+    write: false,
+    metafile: true,
+    format,
+    platform: "node",
+    target: "node22",
+    external: ["../dist/*"],
+    ...(format === "cjs" && { define: { "import.meta.url": "moduleUrl" } }),
+  });
+
+  const [{ imports }] = Object.values(metafile.outputs);
+  const paths = imports.map(({ path }) => path).filter((path) => path.startsWith("../dist/"));
+
+  return { text: outputFiles[0].text, shared: [...new Set(paths)] };
+}
+
+// The package's entry for Node, and the engine as one CommonJS file that it loads in the middle of a
+// call. Each is a single file, as finding and reading fifty takes longer than running them.
+function writeEngine(dir, addon, calls, methods) {
+  const engine = bundled(
+    dir,
+    "cjs",
+    `import { ${addon.slice(0, addon.indexOf("("))} } from "./addon.mjs";
+import { engineOn } from "./engine-file.mjs";
+export const engineOf = (wasm, editors) => engineOn(() => ${addon}, wasm, editors);
+`,
+  );
+
+  writeFileSync(
+    join(dir, "tsdraft-engine.cjs"),
+    `module.exports = (require, moduleUrl) => {
+const module = { exports: {} };
+${engine.text}return module.exports;
+};
+`,
+  );
+
+  const entry = bundled(
+    dir,
+    "esm",
+    `${engine.shared.map((path, i) => `import * as m${i} from "${path}";`).join("\n")}
+import { engineBeside } from "./first-use.mjs";
+import { quickest } from "./quickest.mjs";
+const load = engineBeside(import.meta.url, {
+${engine.shared.map((path, i) => `  "${path}": m${i},`).join("\n")}
+});
+export const engine = quickest(load, ${JSON.stringify(calls)}, ${JSON.stringify(methods)});
+`,
+  );
+
+  writeFileSync(join(dir, "node.js"), entry.text);
+
+  for (const file of ["engine-file.mjs", "first-use.mjs", "quickest.mjs"]) rmSync(join(dir, file));
+}
+
 async function addEngine(stage, native, version) {
   copyAdapters(stage);
   const dir = join(stage, "blood");
@@ -129,7 +216,12 @@ async function addEngine(stage, native, version) {
   const api = await import(pathToFileURL(join(stage, "dist/index.js")));
   const { wasmEngine } = await import(pathToFileURL(join(dir, "wasm.mjs")));
   const engine = await wasmEngine(readFileSync(binary));
-  const overrides = Object.keys(api).filter((key) => engine[key] !== api[key]);
+
+  // The package's own OlePictures stays, a class for readers that a program brings itself.
+  const overrides = Object.keys(api).filter(
+    (key) => engine[key] !== api[key] && key !== "OlePictures",
+  );
+
   let addon = `platformAddon(${JSON.stringify(version)})`;
 
   if (native) {
@@ -147,14 +239,8 @@ const wasm = () => wasmCaller(readFileSync(new URL("./tsdraft.wasm", import.meta
 export const call = lazyCaller(() => ${addon} ?? wasm());
 `,
   );
-  writeFileSync(
-    join(dir, "node.js"),
-    `import { call } from "./call.js";
-import { createEngine } from "./engine.mjs";
-import { quickest } from "./quickest.mjs";
-export const engine = quickest(createEngine(call));
-`,
-  );
+
+  writeEngine(dir, addon, overrides, Object.values(commandCalls).flatMap(Object.keys));
   writeFileSync(
     join(dir, "index.js"),
     `import { engine } from "./node.js";
@@ -260,24 +346,8 @@ export function drawingSummaries(library, drawing) {
 `,
   );
 
-  dispatch("one-run", { inOneRun: "library, drawing, given, job" });
-  dispatch("edit-checks", {
-    ofChangedBlocks: "library, read, after",
-    changedInPlace: "read, after",
-    placedOnly: "read, after, handles",
-    attributesOnly: "read, after, handles",
-    dimensionsByHandle: "read",
-    measuredOf: "entity",
-    scaleOf: "edit, read",
-    editDimensionWarnings: "library, after, handles, options",
-    editTextWarnings: "library, after, handles, drawn, options",
-  });
-  dispatch("read-set", { readSet: "library, read, options, fontsOf, width" });
-  dispatch("sheet-set", { layoutPictures: "library, read, options" });
-  dispatch("diagnostics", {
-    textWarnings: "library, drawing, referenced, drawNoPlot, checked",
-    dimensionWarnings: "library, drawing, referenced, drawNoPlot",
-  });
+  for (const [file, calls] of Object.entries(commandCalls)) dispatch(file, calls);
+
   writeFileSync(
     join(dir, "wasm.d.mts"),
     `type Cells = readonly (string | null)[];

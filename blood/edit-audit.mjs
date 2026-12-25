@@ -22,12 +22,13 @@ const methods = [
   "xrefPathOnly",
 ];
 
-export function registerAuditEditors(dxf, dwg) {
-  for (const [editor, op] of [
-    [dxf, 1],
-    [dwg, 2],
+/** `made` holds the methods the two were made with, where a caller may have replaced one since. */
+export function registerAuditEditors(dxf, dwg, made = { dxfEditor: dxf, dwgEditor: dwg }) {
+  for (const [editor, op, own] of [
+    [dxf, 1, made.dxfEditor],
+    [dwg, 2, made.dwgEditor],
   ]) {
-    editors.set(editor, { op, methods: methods.map((key) => editor[key]) });
+    editors.set(editor, { op, methods: methods.map((key) => own[key]) });
   }
 }
 

@@ -22,6 +22,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { symbols } from "./calls.mjs";
 import { pack } from "./pack.mjs";
 
 const root = join(import.meta.dirname, "..");
@@ -77,16 +78,7 @@ async function prepare(folder) {
     place(folder, side, join(folder, side, "package/blood/index.js"));
   }
 
-  // The native package carries an addon, which takes another long build. The
-  // shared library holds the same code, so call that one.
-  const native = JSON.stringify(new URL("./native.mjs", import.meta.url).href);
-  writeFileSync(
-    join(folder, "native/package/blood/call.js"),
-    `import { nativeEngine } from ${native};
-import { lazyCaller } from "./load.mjs";
-export const call = lazyCaller(() => nativeEngine((call) => call));
-`,
-  );
+  placeNative(join(folder, "native"));
 
   for (const project of ["plain", "pngs"]) {
     install(join(folder, project), "published", published);
@@ -103,6 +95,29 @@ export const call = lazyCaller(() => nativeEngine((call) => call));
   const renderer = realpathSync(join(root, "node_modules/@resvg/resvg-js"));
   mkdirSync(join(folder, "pngs/node_modules/@resvg"), { recursive: true });
   symlinkSync(renderer, join(folder, "pngs/node_modules/@resvg/resvg-js"));
+}
+
+// The addon takes another long build, and the shared library holds the same code. Put that where npm
+// puts the addon's own package, so that it is found and called as a user's is.
+function placeNative(folder) {
+  const { version } = jsonOf(join(folder, "package/package.json"));
+  const name = `@tsdraft/${process.platform}-${process.arch}`;
+  const to = join(folder, "node_modules", name);
+  mkdirSync(to, { recursive: true });
+  save(join(to, "package.json"), { name, version, main: "index.cjs" });
+  const library = join(import.meta.dirname, "dist/tsdraft.so");
+  writeFileSync(
+    join(to, "index.cjs"),
+    `const { dlopen } = require("node:ffi");
+const signature = { arguments: ["buffer", "uint64", "buffer", "uint64"], return: "uint32" };
+const names = ${JSON.stringify(symbols)};
+const { functions } = dlopen(${JSON.stringify(library)}, Object.fromEntries(names.map((name) => [name, signature])));
+for (const name of names)
+  exports[name] = (input, output) =>
+    functions[name](input, BigInt(input.length), output, BigInt(output.length));
+globalThis.nativeEngineLoaded = true;
+`,
+  );
 }
 
 // Its folder can be there without the binary for this machine, so load it.

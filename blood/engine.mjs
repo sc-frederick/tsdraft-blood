@@ -57,8 +57,14 @@ const bloodCalls = new Set([
   "toPDF",
 ]);
 
-export function createEngine(call) {
+/**
+ * `editors` are the package's own `dxfEditor` and `dwgEditor`, which pass each call on to the
+ * engine's once it is loaded, and copies of the two as they were made.
+ */
+export function createEngine(call, editors) {
   const engine = createAdapters(call);
+
+  if (editors) registerAuditEditors(editors.dxfEditor, editors.dwgEditor, editors.made);
 
   for (const name of Object.keys(tsdraft)) {
     if (!bloodCalls.has(name)) engine[name] = tsdraft[name];
@@ -68,7 +74,7 @@ export function createEngine(call) {
 
   // Blood checks a copy of a DXF in half the time, and one of a DWG takes it three times as long.
   engine.checkEditedCopy = async (editor, source, read, edit, written) => {
-    const dxf = editor === engine.dxfEditor || editor === tsdraft.dxfEditor;
+    const dxf = [engine.dxfEditor, tsdraft.dxfEditor, editors?.dxfEditor].includes(editor);
     const check = dxf ? checkEditedCopy : tsdraft.checkEditedCopy;
 
     return check(editor, source, read, edit, written);
