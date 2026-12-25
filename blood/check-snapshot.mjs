@@ -139,30 +139,84 @@ const table = {
 };
 
 const dimensions = some(2000, { kind: "linear-dimension" });
+
+const mixed = [
+  ...dimensions.slice(0, 200),
+  ...some(200, { kind: "leader" }),
+  { ...table, rows: table.rows.slice(0, 280) },
+];
+
+const lines = (length) => some(length, { kind: "line" });
+
+const square = (size) => [
+  {
+    points: [
+      [0, 0],
+      [size, 0],
+      [size, size],
+      [0, size],
+    ],
+  },
+];
+
+const hatches = (length, size, pattern) =>
+  some(length, { kind: "hatch", loops: square(size), pattern });
+
+const wall = { name: "WALL", lines: [{ angle: 45, base: [0, 0], offset: [0, 0.1] }] };
+const dashed = { name: "WALL", lines: [{ ...wall.lines[0], dashes: [0.1, -0.1] }] };
+const filled = (pattern, ...given) => ({ ...plain(hatches(...given)), patterns: [pattern] });
 const [bloods, ours] = [true, false];
 
+// The jobs in turn: lint, toDXF, pictures and the text and dimension checks.
 const cases = [
-  ["plain texts", plain(texts(1)), [ours, ours, ours]],
-  ["texts in many viewports", plain(texts(1000), 9), [ours, bloods, ours]],
-  ["texts over the limit", plain(texts(1500), 9), [ours, ours, ours]],
-  ["a table", plain([table]), [bloods, bloods, bloods]],
-  ["dimensions", plain(dimensions), [bloods, ours, ours]],
-  ["dimensions in many viewports", plain(dimensions, 9), [bloods, bloods, ours]],
-  ["leaders", plain(some(1000, { kind: "leader" })), [bloods, bloods, bloods]],
-  ["patterned hatches", plain(some(40, { kind: "hatch", pattern: {} })), [ours, bloods, ours]],
-  ["solid hatches", plain(some(3000, { kind: "hatch" })), [ours, ours, ours]],
-  ["one long polyline", plain([polyline(points, 1)], 9), [ours, ours, ours]],
-  ["an xref in many viewports", { ...plain([], 9), xrefs: [{}] }, [ours, bloods, bloods]],
+  ["plain texts", plain(texts(1)), [ours, ours, ours, ours]],
+  ["lines in many viewports", plain(lines(12_000), 9), [ours, ours, bloods, ours]],
+  ["texts over the limit", plain(texts(1500), 9), [ours, ours, ours, ours]],
+  ["a table", plain([table]), [bloods, bloods, bloods, bloods]],
+  ["some dimensions", plain(dimensions.slice(0, 1200)), [ours, bloods, ours, ours]],
+  ["dimensions", plain(dimensions.concat(dimensions)), [bloods, bloods, ours, ours]],
+  ["dimensions in many viewports", plain(dimensions, 12), [bloods, bloods, bloods, ours]],
+  ["few dimensions", plain(dimensions.slice(0, 600)), [ours, ours, ours, ours]],
+  [
+    "dimensions and a viewport",
+    plain(dimensions.concat(dimensions), 1),
+    [ours, bloods, ours, ours],
+  ],
+  ["a few of each", plain(mixed, 1), [bloods, bloods, bloods, ours]],
+  ["some leaders", plain(some(1000, { kind: "leader" })), [ours, bloods, ours, ours]],
+  ["leaders", plain(some(3000, { kind: "leader" })), [bloods, bloods, bloods, bloods]],
+  ["patterns of few lines", filled(wall, 200, 1, { name: "WALL" }), [ours, ours, ours, ours]],
+  ["patterns of many", filled(wall, 200, 50, { name: "WALL" }), [ours, ours, bloods, ours]],
+  [
+    "a scale of many",
+    filled(wall, 200, 1, { name: "WALL", scale: 0.01 }),
+    [ours, ours, bloods, ours],
+  ],
+  ["a pattern of dashes", filled(dashed, 5, 50, { name: "WALL" }), [ours, ours, bloods, ours]],
+  ["spaced lines", plain(hatches(200, 50, { spacing: 0.1 })), [ours, ours, bloods, ours]],
+  [
+    "a pattern that is missing",
+    plain(hatches(200, 50, { name: "WALL" })),
+    [ours, ours, ours, ours],
+  ],
+  ["a pattern of wrong values", plain(hatches(9, 5, { spacing: 1n })), [ours, ours, ours, ours]],
+  ["solid hatches", plain(some(3000, { kind: "hatch" })), [ours, ours, ours, ours]],
+  ["one long polyline", plain([polyline(points, 1)], 9), [ours, ours, ours, ours]],
+  ["an xref in many viewports", { ...plain([], 9), xrefs: [{}] }, [ours, ours, bloods, bloods]],
 ];
 
 for (const [name, value, expected] of cases) {
-  const { text, pictures, checks } = bloodsJobs(value);
-  assert.deepEqual([text, pictures, checks], expected, name);
+  const { lint, toDXF, pictures, checks } = bloodsJobs(value);
+  assert.deepEqual([lint, toDXF, pictures, checks], expected, name);
 }
 
-assert.equal(bloodsJobs(plain(some(2000, { kind: "line" }), 1)).plot, ours);
+assert.equal(bloodsJobs(plain(lines(8000), 1)).plot, ours);
 
-assert.equal(bloodsJobs(plain(some(2000, { kind: "line" }), 2)).plot, bloods);
+assert.equal(bloodsJobs(plain(lines(8000), 2)).plot, bloods);
+
+assert.equal(bloodsJobs(plain(some(8000, { kind: "insert" }))).plot, ours);
+
+assert.equal(bloodsJobs(plain(some(2000, { kind: "insert" }), 1)).plot, bloods);
 
 const guarded = {
   ...plain([]),
@@ -173,7 +227,7 @@ const guarded = {
 
 assert.ok(Object.values(bloodsJobs(guarded)).every(Boolean));
 
-assert.ok(current.drawingBytes(cases[1][1], omit));
+assert.ok(current.drawingBytes(plain(texts(1000), 9), omit));
 
 assert.equal(current.drawingBytes(cases[2][1], omit), undefined);
 
@@ -185,9 +239,22 @@ const routed = quickest({
   inOneRun: record("inOneRun"),
   dimensionWarnings: record("dimensionWarnings"),
   drawingSummaries: record("drawingSummaries"),
+  lint: () => "engine",
 });
 
-for (const [, value] of [cases[0], cases[2], cases[5]]) {
+// Not a drawing: the engine says what is wrong with it.
+assert.equal(routed.lint(undefined), "engine");
+
+// A drawing is judged again once its model has grown.
+const growing = plain(lines(10));
+
+assert.notEqual(routed.lint(growing), "engine");
+
+growing.entities.push(...dimensions, ...dimensions);
+
+assert.equal(routed.lint(growing), "engine");
+
+for (const [, value] of [cases[0], cases[2], cases[6]]) {
   routed.inOneRun(undefined, value, [], () => {
     routed.dimensionWarnings(undefined, value, {}, false, () => calls.push("ours"));
     routed.drawingSummaries(undefined, value, () => calls.push("ours"));
