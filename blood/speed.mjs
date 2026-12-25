@@ -9,7 +9,6 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   cpSync,
-  existsSync,
   globSync,
   mkdirSync,
   mkdtempSync,
@@ -19,6 +18,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -93,17 +93,27 @@ export const call = lazyCaller(() => nativeEngine((call) => call));
     install(join(folder, project), "wasm", join(folder, "wasm/package"));
   }
 
-  const renderer = join(root, "node_modules/@resvg/resvg-js");
-
-  if (!existsSync(renderer)) {
+  if (!hasRenderer()) {
     skipped.push(...Object.keys(commands).filter((name) => commands[name].project === "pngs"));
-    console.log(`Skipping ${skipped.join(", ")}: the optional @resvg/resvg-js isn't installed.`);
+    console.log(`Skipping ${skipped.join(", ")}: the optional @resvg/resvg-js doesn't load here.`);
 
     return;
   }
 
+  const renderer = realpathSync(join(root, "node_modules/@resvg/resvg-js"));
   mkdirSync(join(folder, "pngs/node_modules/@resvg"), { recursive: true });
-  symlinkSync(realpathSync(renderer), join(folder, "pngs/node_modules/@resvg/resvg-js"));
+  symlinkSync(renderer, join(folder, "pngs/node_modules/@resvg/resvg-js"));
+}
+
+// Its folder can be there without the binary for this machine, so load it.
+function hasRenderer() {
+  try {
+    createRequire(join(root, "package.json"))("@resvg/resvg-js");
+
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // The command finds the library and the PNG renderer in a node_modules, as npm puts them. It hands
@@ -139,6 +149,12 @@ function runCommand(folder, side, name) {
   const ms = performance.now() - start;
 
   if (status !== 0) throw new Error(`${name} on ${side} ended with ${status}: ${stderr}`);
+
+  // A render that couldn't load the renderer ends well and far sooner, so its time means nothing.
+  const pngs = globSync("**/*.png", { cwd: join(cwd, "out") }).length;
+
+  if (pngs > 0 !== (project === "pngs"))
+    throw new Error(`${name} on ${side} wrote ${pngs} PNGs: ${stderr}`);
 
   return ms;
 }

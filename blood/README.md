@@ -101,7 +101,7 @@ To count here instead, build Wasm and run `pnpm build:lib`, then run
 
 ### Speed limits
 
-CI times our package and a published `tsdraft`, now 0.9.2, on the permit set, taking
+CI times our package and a published `tsdraft`, now 0.9.3, on the permit set, taking
 turns in one process, and divides each time of ours by the one beside it. A job
 fails when the median of 15 rounds is over its limit in
 [speed-limits.json](speed-limits.json), and again in a new process. Only the
@@ -132,8 +132,8 @@ The installed command is timed too, with a new process each time: `render` and
 renderer, which takes most of a render and as long in each package. These limits
 are never over 1, whatever the CI runs gave: the command must not be slower than
 the published one. They catch a clear slowdown, not a small one: loading the whole
-library in each process again adds 7 to 19%, and would pass. Without the optional
-`@resvg/resvg-js`, the script says that it skips the second.
+library in each process again adds 7 to 19%, and would pass. Where the optional
+`@resvg/resvg-js` doesn't load, the script says that it skips the second.
 
 Each run of a job gets a newly built drawing. "Four jobs" builds one drawing
 for the lint, PDF and DWG, so work shared between them shows there.
