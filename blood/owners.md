@@ -174,6 +174,10 @@ Wasm, measured 2026-12-24:
 | Prepare 16 pictures for the PNG renderer |   269 |        103 |
 | Look for blank sheets in 15 PNGs         |    89 |         78 |
 
+TypeScript does the steps it wins, and Blood no longer exports its versions of them. The standalone
+command has its own Blood code for the same steps. [check-command-parts.mjs](check-command-parts.mjs)
+compares that code with TypeScript.
+
 `inOneRun` takes 105 ms in Blood and 31 in TypeScript, and stays in Blood because the steps above it
 share its snapshot of the drawing.
 
