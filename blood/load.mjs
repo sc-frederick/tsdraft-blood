@@ -1,5 +1,5 @@
 // Internal to the package. Only wasm.mjs is a public entry.
-import { createEngine, result, symbols } from "./engine.mjs";
+import { result, symbols } from "./calls.mjs";
 import { holding } from "./held.mjs";
 
 // The instance owns a reusable pair of page buffers. Larger requests are
@@ -38,10 +38,10 @@ export function callerOf(wasm) {
 
 // Node can compile without waiting, so an engine there can leave loading to
 // its first call. A program that only builds a drawing never pays for it.
-export function lazyEngine(load, make = createEngine) {
+export function lazyCaller(load) {
   let call;
 
-  return make((...args) => (call ??= load())(...args));
+  return (...args) => (call ??= load())(...args);
 }
 
 export function wasmCaller(bytes) {

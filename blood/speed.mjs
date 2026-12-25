@@ -62,10 +62,10 @@ async function prepare(folder) {
   // shared library holds the same code, so call that one.
   const native = JSON.stringify(new URL("./native.mjs", import.meta.url).href);
   writeFileSync(
-    join(folder, "native/package/blood/node.js"),
+    join(folder, "native/package/blood/call.js"),
     `import { nativeEngine } from ${native};
-import { lazyEngine } from "./load.mjs";
-export const engine = lazyEngine(() => nativeEngine((call) => call));
+import { lazyCaller } from "./load.mjs";
+export const call = lazyCaller(() => nativeEngine((call) => call));
 `,
   );
 }

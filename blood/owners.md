@@ -150,6 +150,101 @@ version. Two differences stay. `readDXFJSON` and `readDWGJSON` list some keys in
 `plotJSON`, `svgJSON`, `dwgJSON`, `inspectTextJSON`, `inspectDimensionsJSON` and `checkIntentJSON`
 can refuse a drawing that has an error, as `fromJSON` does, where the plain call takes it.
 
+## The installed command
+
+`tsdraft render` starts a process for the build, one for the PNGs and one for the PDFs. Each used to
+load the library and the engine, for 200 to 260 ms, and to compile the Wasm at its first call. Now
+[pack.mjs](pack.mjs) gives each process only the modules it uses, and Blood only the steps it wins.
+Milliseconds for the permit set's `render`, and for a render of its DXF from `readSet` down, both on
+Wasm, measured 2026-12-24:
+
+| Step                                     | Blood | TypeScript |
+| ---------------------------------------- | ----: | ---------: |
+| `drawingPictures`                        |   231 |      1,296 |
+| `textWarnings`                           |   268 |        759 |
+| `dimensionWarnings`                      |    49 |         91 |
+| `drawingSummaries`                       |    23 |         47 |
+| Parse the options, which loaded Blood    |    76 |          1 |
+| `exportedXrefs`                          |    57 |          4 |
+| Fonts for 16 PNGs                        |    85 |         16 |
+| `intentWarnings`                         |    35 |          7 |
+| `farFromOrigin`                          |    18 |        0.3 |
+| `readSet`                                | 1,324 |      4,295 |
+| Prepare 16 pictures for the PNG renderer |   269 |        103 |
+| Look for blank sheets in 15 PNGs         |    89 |         78 |
+
+`inOneRun` takes 105 ms in Blood and 31 in TypeScript, and stays in Blood because the steps above it
+share its snapshot of the drawing.
+
+Blood takes about a tenth of a second to load, and packs the drawing's JSON for each of these steps,
+which takes longer than TypeScript takes to check plain lines and texts.
+[quickest.mjs](quickest.mjs) decides for each job, from a count of the drawing's entities. The rule
+is for the first call of a process, since a command's build, one in `tsdraft dev` and one in the MCP
+server each have their own. Milliseconds for that call on Wasm, with loading Blood, measured
+2026-12-25. Each side is Blood, then TypeScript. A table's entities are its rows, of 5 cells each:
+
+| Entities            | `lint`, 0 viewports | 12 viewports | `toDXF`, 0 viewports | 12 viewports |
+| ------------------- | ------------------: | -----------: | -------------------: | -----------: |
+| 1,000 dimensions    |           89 or 103 |   153 or 121 |           181 or 202 |   224 or 259 |
+| 2,000               |          109 or 208 |   222 or 241 |           341 or 443 |   427 or 565 |
+| 4,000               |          180 or 450 |   382 or 433 |           650 or 844 |              |
+| 500 leaders         |            98 or 71 |     91 or 53 |           135 or 138 |   150 or 110 |
+| 1,000               |            70 or 75 |    104 or 78 |           130 or 158 |   142 or 171 |
+| 2,000               |           89 or 131 |   119 or 123 |           153 or 272 |   170 or 262 |
+| 400 rows of a table |            52 or 85 |    88 or 103 |           110 or 208 |   134 or 220 |
+| 1,000               |           61 or 186 |   113 or 172 |           155 or 361 |   212 or 543 |
+
+| The step's pictures   | 1 viewport |    4 viewports | 12 viewports |
+| --------------------- | ---------: | -------------: | -----------: |
+| 3,000 lines           |   76 or 29 |       78 or 55 |   123 or 121 |
+| 10,000                |  114 or 54 |      100 or 94 |   162 or 243 |
+| 30,000                | 230 or 144 |     213 or 200 |   195 or 348 |
+| 10,000 texts          | 137 or 116 |     163 or 166 |   331 or 324 |
+| 30,000                | 255 or 217 |     288 or 307 |   374 or 766 |
+| 10,000 inserts        | 323 or 263 |     540 or 657 | 909 or 1,392 |
+| 10,000 solid hatches  | 235 or 132 |     252 or 227 |   485 or 448 |
+| 10,000 patterned ones | 257 or 342 |     637 or 707 |              |
+| 1,000 dimensions      | 158 or 105 |     179 or 198 |   242 or 394 |
+| 10,000                | 905 or 507 | 1,193 or 1,073 |              |
+
+- `lint` and `toDXF` are Blood's for a drawing with text to lay out. `toDXF` takes 1,000 dimensions,
+  leaders and table cells between them, where a leader counts for one and a half, and one more for
+  every 50 entities.
+- `lint` goes with the pictures. Where those are Blood's it takes 1,750 dimensions, 2,050 leaders or
+  2,000 table cells, or half as many without viewports, which cost Blood 20 ms however many there are.
+  A drawing with some of each needs fewer, since TypeScript compiles the code for each kind at its
+  first. The permit set's 144 dimensions, 189 leaders and 1,389 cells are enough: its first `lint`
+  takes Blood 106 ms and TypeScript 120, and a later one 28 and 52.
+- Where TypeScript draws the pictures, it does so sooner after its own `lint`, which has compiled the
+  code for text. So `lint` is Blood's there from 2,250 dimensions, and from 8,000 with a viewport. A
+  save in `tsdraft dev` with 6,000 dimensions in one viewport took 1,370 ms with Blood's `lint` and
+  1,319 with TypeScript's, and with 10,000 it took 1,980 and 2,028. A script that calls `lint` again
+  and again on such a drawing would be quicker in Blood.
+- Pictures and summaries are Blood's where it saves more on them than it takes to load and to pack the
+  drawing. Each viewport draws the model again, also where it shows a small part: TypeScript looks at
+  every entity for each. Loading takes as long as Blood saves on 30,000 lines. The weights of the other
+  kinds are in `saved` and `cost`.
+- A hatch's pattern counts for the lines and dashes it draws, going by the hatch's box and the corners
+  each line is cut at. 50 hatches with outlines of 400 points take Blood 100 ms and TypeScript 383, and
+  1,000 small ones with 12 lines each take it 103 and 64.
+- The text and dimension checks are Blood's where the pictures are, leaders and table cells are at
+  least one in 50 entities, and dimensions are at most one in 10.
+- What an xref holds isn't known here. The pictures of a drawing with one are Blood's from 9 viewports.
+- A drawing whose JSON is over 16 MB, about 240,000 lines, is TypeScript's. Blood declines it after
+  packing it.
+- `toPDF` has weights of its own, since its first call takes Blood longer for dimensions at any size
+  and wins on 1,200 inserts. For 8,000 lines in one viewport it takes 75 ms in Blood and 60 in
+  TypeScript, and for 3,000 inserts 159 and 203.
+- `readDXF` is TypeScript's for up to 1.5 MB and `readDWG` for up to 128 KB. A first call takes Blood 61
+  ms and TypeScript 45 for a DXF of 885 KB, and 102 and 82 for a DWG of 118 KB.
+
+A process that has Blood loaded already would win sooner. A second `lint` of 1,000 dimensions takes 5 ms
+in Blood and 69 in TypeScript, as it does in the published package.
+
+In `tsdraft dev` each build runs in a new process, which waits with the library loaded and not with
+Blood. Loading Blood there too saved 80 ms of 465 for 1,000 rows of a table and nothing for leaders or
+dimensions.
+
 ## TypeScript, small answers
 
 In TypeScript each of these takes under 1 ms. The median one takes 12 times as long through Wasm.

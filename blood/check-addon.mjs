@@ -9,11 +9,12 @@ import { fileURLToPath } from "node:url";
 import { decompress } from "../src/read/dwg/lz77.ts";
 import { addonEngine } from "./addon.mjs";
 import { addonName } from "./build-addon.mjs";
-import { symbols } from "./engine.mjs";
+import { symbols } from "./calls.mjs";
+import { createEngine } from "./engine.mjs";
 
 const path = fileURLToPath(new URL("./dist/" + addonName, import.meta.url));
 const library = createRequire(import.meta.url)(path);
-const engine = addonEngine(path);
+const engine = addonEngine(path, createEngine);
 const compress = library.tsdraft_compress_page;
 const size = 29696;
 const pair = new Uint8Array(2 * size + 128);

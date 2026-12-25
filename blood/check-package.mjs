@@ -79,7 +79,7 @@ function checkCommand(manifest) {
 
 function checkCalls() {
   const calls = read("calls").split("\n");
-  assert.ok(calls.includes("tsdraft_drawing_r12"), "Blood wrote R12 DXF");
+  assert.ok(!calls.includes("tsdraft_drawing_r12"), "TypeScript wrote R12 DXF");
   assert.ok(!calls.includes("tsdraft_author"), "TypeScript built the line");
   assert.ok(calls.includes("tsdraft_output"), "Blood wrote the DXF and PDF");
 }
@@ -113,8 +113,28 @@ try {
     "plan.ts",
     `import "./trace.mjs";
 import { createDrawing, type Drawing } from "tsdraft";
-const drawing: Drawing = createDrawing({ dxf: "R12" }).line([0, 0], [3, 4]).build();
+const d = createDrawing({ dxf: "R12" }).line([0, 0], [3, 4]);
+for (let i = 0; i < 500; i++) d.line([i / 100, 5], [i / 100, 6]);
+const drawing: Drawing = d.build();
 export default drawing;
+`,
+  );
+
+  // Blood answers a drawing with this much text in tables, and TypeScript the plain ones.
+  write(
+    "set.ts",
+    `import "./trace.mjs";
+import { createDrawing } from "tsdraft";
+const d = createDrawing();
+for (let i = 0; i < 500; i++) d.line([i / 100, 5], [i / 100, 6]);
+const rows = Array.from({ length: 900 }, (_, i) => ["P" + i, "PANEL " + (i % 9), String(i), "NOTE", "A"]);
+d.tableStyle({ name: "S", textHeight: 0.1 }).table({ style: "S", at: [9, 9], columns: [1, 1, 1, 1, 1], rows });
+for (let i = 0; i < 9; i++) {
+  d.layout("S" + i, { paper: "ANSI A" }, (sheet) => {
+    sheet.viewport([1, 1], 6, 6, { center: [3, 3], ratio: 1 });
+  });
+}
+export default d.build();
 `,
   );
 
@@ -190,10 +210,19 @@ export { createSession, toPNG, fromBytes, dxf };
     import { writeFileSync } from "node:fs";
     import { dxf } from "./consumer.ts";
     import drawing from "./plan.ts";
+    import set from "./set.ts";
     import * as api from "tsdraft";
     import * as original from "./node_modules/tsdraft/dist/index.js";
     assert.deepEqual(Object.keys(api), Object.keys(original));
     assert.equal(dxf, original.toDXF(drawing));
+    assert.equal(api.toDXF(set), original.toDXF(set));
+    assert.deepEqual(api.lint(set), original.lint(set));
+    assert.deepEqual(api.toPDF(set), original.toPDF(set));
+    const files = [["readDXF", new TextEncoder().encode(api.toDXF(set)), 1536], ["readDWG", api.toDWG(set), 128]];
+    for (const [read, bytes, kilobytes] of files) {
+      assert.ok(bytes.length > kilobytes * 1024, read + " of a file that Blood reads");
+      assert.deepEqual(await api[read](bytes), await original[read](bytes));
+    }
     assert.equal(api.toSVG(drawing), original.toSVG(drawing));
     const indirect = { ...drawing, get entities(){return drawing.entities;} };
     assert.equal(api.toSVG(indirect), original.toSVG(drawing));
@@ -271,8 +300,10 @@ export { createSession, toPNG, fromBytes, dxf };
       ok: true, file: "/tmp/test/plan.ts", ms: 0.125, log: "", diagnostics: [], error: null, drawing: null,
       outputs: { svg:null, png:null, pngError:null, pdf:null, pdfError:null, layouts:[], view:null, changes:null, pngFonts:[] },
     };
+    // The command's small steps are the repo's own modules, with the library's parts imported alone.
+    const compiled = (name) => import(${JSON.stringify(pathToFileURL(join(root, "cli/dist")).href)} + "/" + name + ".js");
     const checkWorker = async (source, method, ...args) => {
-      const before = await worker("reference-" + source);
+      const before = await compiled(source);
       const after = await worker(source);
       assert.deepEqual(after[method](...args), before[method](...args));
     };
@@ -308,12 +339,12 @@ export { createSession, toPNG, fromBytes, dxf };
     await checkWorker("fonts", "pdfFiles", chosen);
     const { pngInput } = await worker("png-input");
     const svg = [pictures[0], 128, [], 0.7];
-    assert.deepEqual(pngInput(...svg), (await worker("reference-png-input")).pngInput(...svg));
+    assert.deepEqual(pngInput(...svg), (await compiled("png-input")).pngInput(...svg));
     const { sheetCoverage } = await worker("sheet-coverage");
     const pixels = new Uint8Array(48 * 32 * 4).fill(255);
     pixels.fill(0, 0, 3);
     const image = [pixels, 48, 32, 9, 6];
-    assert.deepEqual(sheetCoverage(...image), (await worker("reference-sheet-coverage")).sheetCoverage(...image));
+    assert.deepEqual(sheetCoverage(...image), (await compiled("sheet-coverage")).sheetCoverage(...image));
     const read = await api.readDXF(dxf, { geometry: true });
     const { fieldsMove, SPENT_FIELD } = await worker("fields-preview");
     const before = { notes: { approximate: {} } };
@@ -375,6 +406,13 @@ export { createSession, toPNG, fromBytes, dxf };
     "dxf_read",
     "read_container",
     "pdf",
+  ]) {
+    assert.ok(reached.has("tsdraft_" + name), "Installed package missed " + name);
+  }
+
+  // The library and the command answer small questions themselves. See owners.md.
+  for (const name of [
+    "measure",
     "brief",
     "cli_plan",
     "cli_fonts",
@@ -383,11 +421,8 @@ export { createSession, toPNG, fromBytes, dxf };
     "coverage",
     "sheet_preview",
   ]) {
-    assert.ok(reached.has("tsdraft_" + name), "Installed package missed " + name);
+    assert.ok(!reached.has("tsdraft_" + name), "A small call went to Blood: " + name);
   }
-
-  // The library answers small questions itself. See owners.md.
-  assert.ok(!reached.has("tsdraft_measure"), "A small call went to Blood");
 
   write("calls", "");
 
@@ -409,7 +444,14 @@ export { createSession, toPNG, fromBytes, dxf };
 
   const guide = execFileSync(process.execPath, [cli, "docs", "guide"], traced);
   assert.equal(guide, readFileSync(join(root, "docs/guide.md"), "utf8"));
-  assert.ok(read("calls").split("\n").includes("tsdraft_cli_docs"), "CLI docs ran in Blood");
+  write(
+    "small.ts",
+    `import { createDrawing } from "tsdraft";
+export default createDrawing().line([0, 0], [3, 4]).build();
+`,
+  );
+  assert.equal(render("small.ts", "--dxf", "small.dxf").ok, true);
+  assert.equal(read("calls"), "", "docs and a small drawing made no call to Blood");
   write("calls", "");
 
   const state = render("plan.ts", "--dxf", "plan.dxf");
@@ -417,14 +459,21 @@ export { createSession, toPNG, fromBytes, dxf };
   assert.equal(state.ok, true);
   assert.match(read("plan.dxf"), /AC1009/);
   assert.match(readFileSync(state.outputs.svg, "utf8"), /^<svg /);
+  assert.equal(read("calls"), "", "a drawing without viewports made no call to Blood");
+
+  assert.equal(render("set.ts", "--dxf", "set.dxf").ok, true);
   checkCalls();
+  assert.ok(read("calls").split("\n").includes("tsdraft_output:pictures"), "Blood drew the set");
 
   write("calls", "");
   write(
     "sheet.ts",
     `import { createDrawing } from "tsdraft";
 const sheet = createDrawing();
-sheet.layout("A", { paper: "ANSI A" }, () => sheet.rect([1, 1], 3, 2));
+sheet.layout("A", { paper: "ANSI A" }, () => {
+  sheet.rect([1, 1], 3, 2);
+  for (let i = 0; i < 500; i++) sheet.line([i / 100, 5], [i / 100, 6]);
+});
 export default sheet.build();
 `,
   );
@@ -513,25 +562,25 @@ export default sheet.build();
   assert.match(answers[4].result.content[0].text, /pdf plots whole sheets/);
   assert.ok(answers[5].result.skills.length > 0);
   assert.equal(answers[6].result.isError, true);
-  assert.ok(read("calls").split("\n").includes("tsdraft_protocol"), "MCP routed in Blood");
-  assert.ok(read("calls").split("\n").includes("tsdraft_cli_options"), "CLI parsed in Blood");
+  assert.equal(read("calls"), "", "the MCP server made no call to Blood");
   write("calls", "");
 
-  const plot = render("sheet.ts", "--pdf");
+  const page = render("sheet.ts", "--pdf");
+
+  assert.equal(page.ok, true);
+  assert.equal(page.outputs.layouts.length, 1);
+  assert.match(readFileSync(page.outputs.pdf, "latin1"), /^%PDF-1.7/);
+  assert.ok(!read("calls").includes("tsdraft_cli_"), "TypeScript checked a plain sheet");
+  write("calls", "");
+
+  const plot = render("set.ts", "--pdf");
 
   assert.equal(plot.ok, true);
-  assert.equal(plot.outputs.layouts.length, 1);
+  assert.equal(plot.outputs.layouts.length, 9);
   assert.match(readFileSync(plot.outputs.pdf, "latin1"), /^%PDF-1.7/);
   const plotted = read("calls").split("\n");
 
-  for (const name of [
-    "tsdraft_output:pictures",
-    "tsdraft_cli_frame",
-    "tsdraft_cli_summaries",
-    "tsdraft_cli_omit",
-    "tsdraft_cli_review",
-    "tsdraft_cli_listed",
-  ]) {
+  for (const name of ["tsdraft_output:pictures", "tsdraft_cli_summaries", "tsdraft_cli_review"]) {
     assert.ok(plotted.includes(name), "the installed render worker completed " + name);
   }
 
@@ -542,8 +591,8 @@ export default sheet.build();
     // The same installed tarball remains usable without native addons.
     const program = `
       import { toDXF } from "tsdraft";
-      import sheet from "./plan.ts";
-      if (!toDXF(sheet).includes("AC1009")) throw new Error("Expected R12 DXF");
+      import set from "./set.ts";
+      if (!toDXF(set).includes("AC1032")) throw new Error("Expected R2018 DXF");
     `;
 
     for (const [flags, backend] of [

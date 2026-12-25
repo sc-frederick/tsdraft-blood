@@ -3,10 +3,10 @@
 import { createRequire } from "node:module";
 import { types } from "node:util";
 import { isFunction } from "../src/guards.ts";
-import { createEngine, result, symbols } from "./engine.mjs";
+import { result, symbols } from "./calls.mjs";
 import { holding } from "./held.mjs";
 
-export function addonEngine(path, make = createEngine) {
+export function addonEngine(path, make = (call) => call) {
   const library = createRequire(import.meta.url)(path);
 
   for (const name of symbols) {
@@ -60,7 +60,7 @@ function attempt(run) {
 }
 
 // The addon in the native archive, which also holds Wasm for other platforms.
-export function preferredAddon(file, make = createEngine) {
+export function preferredAddon(file, make = (call) => call) {
   const backend = wanted();
 
   if (backend === "wasm") return;
@@ -76,7 +76,7 @@ export function preferredAddon(file, make = createEngine) {
 
 // The addon in this platform's own package, which npm installs beside this one where there is one.
 // Only the same version has the same operations, so any other is left alone.
-export function platformAddon(version, make = createEngine) {
+export function platformAddon(version, make = (call) => call) {
   const backend = wanted();
 
   if (backend === "wasm") return;

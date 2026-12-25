@@ -1,13 +1,9 @@
 import { using } from "../src/engine.ts";
-import { readDWGBytes, whole } from "../src/read/dwg/reader.ts";
 import { DEFAULT_PAGE_SIZE } from "../src/write/dwg/container.ts";
 import { editDWG } from "../src/write/dwg/edit.ts";
 import { editor } from "../src/write/dwg/editor.ts";
-import { recordReader } from "./object-read.mjs";
-import { containerReader } from "./read-container.mjs";
+import { dwgReader, readParts } from "./read-dwg.mjs";
 import { editHandles } from "./sections.mjs";
-
-const decoder = new TextDecoder();
 
 function compressQuickly(call, page) {
   if (!(page instanceof Uint8Array) || page.length < 4 || page.length > DEFAULT_PAGE_SIZE) {
@@ -22,9 +18,7 @@ function compressQuickly(call, page) {
 /** The parts of src/engine.ts that Blood does of a DWG. */
 export function dwgParts(call) {
   return {
-    ...recordReader(call),
-    sha256: (bytes) => decoder.decode(call("tsdraft_sha256", bytes, 64)),
-    container: containerReader(call),
+    ...readParts(call),
     handles: (entries) => editHandles(entries, call),
     compress: (page) =>
       page.length >= 4 && page.length <= DEFAULT_PAGE_SIZE
@@ -60,10 +54,6 @@ export function dwgFiles(call) {
       Object.entries(editor).map(([name, method]) => [name, inBlood(method)]),
     ),
     editDWG: inBlood(editDWG),
-    async readDWGDocument(input, options) {
-      const file = input instanceof Uint8Array ? input : await whole(input);
-
-      return using(parts, () => readDWGBytes(file, options));
-    },
+    readDWGDocument: dwgReader(parts),
   };
 }

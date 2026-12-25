@@ -1,4 +1,3 @@
-// All operations use the same two-slice ABI. A call owns the returned bytes.
 // Nothing in this module depends on Node or modifies the global tsdraft API.
 import { toDXFR2018 } from "../src/dxf-r2018.ts";
 import { DrawingError } from "../src/lint.ts";
@@ -19,26 +18,12 @@ import { toDXFR12 } from "./dxf-r12.mjs";
 import { importedAPI } from "./imported.mjs";
 import { readAPI } from "./read-model.mjs";
 import { editAuditAPI, registerAuditEditors } from "./edit-audit.mjs";
-import { protocolAPI } from "./mcp-protocol.mjs";
-import { cliOptionsAPI } from "./cli-options.mjs";
 import { auxiliaryAPI } from "./auxiliary-api.mjs";
 import { markupAPI } from "./markup-api.mjs";
-import { pngInputAPI } from "./png-input.mjs";
-import { sheetPreviewAPI } from "./sheet-preview.mjs";
-import { briefAPI } from "./brief.mjs";
-import { cliPlanAPI } from "./cli-plan.mjs";
-import { cliFontsAPI } from "./cli-fonts.mjs";
-import { cliWorkbookAPI } from "./cli-workbook.mjs";
-import { cliDocsAPI } from "./cli-docs.mjs";
 import { cliSummariesAPI } from "./cli-summaries.mjs";
-import { cliFrameAPI } from "./cli-frame.mjs";
-import { cliListedAPI } from "./cli-listed.mjs";
-import { cliOmitAPI } from "./cli-omit.mjs";
 import { cliReviewAPI } from "./cli-review.mjs";
-import { cliMediaAPI } from "./cli-media.mjs";
 import { cliReadSetAPI } from "./cli-read-set.mjs";
 import { cliEditChecksAPI } from "./cli-edit-checks.mjs";
-import { cliGivenAPI } from "./cli-given.mjs";
 import { standardAPI } from "./export-standard.mjs";
 import { liveOutput } from "./live-output.mjs";
 import { outputAPI } from "./export-model.mjs";
@@ -46,66 +31,6 @@ import { rasterAPI } from "./raster.mjs";
 import { plotAPI } from "./document.mjs";
 import { sheetPictures } from "../src/pdf.ts";
 import * as tsdraft from "../src/index.ts";
-
-export const symbols = [
-  "tsdraft_compress_page",
-  "tsdraft_dxf_r12",
-  "tsdraft_drawing_r12",
-  "tsdraft_model",
-  "tsdraft_lint",
-  "tsdraft_lint_input",
-  "tsdraft_lint_dwg",
-  "tsdraft_object_read",
-  "tsdraft_read_container",
-  "tsdraft_measure",
-  "tsdraft_handles",
-  "tsdraft_quick",
-  "tsdraft_import_dwg_with",
-  "tsdraft_import_dxf_with",
-  "tsdraft_check_read",
-  "tsdraft_import_dwg",
-  "tsdraft_import_dwg_geometry",
-  "tsdraft_import_dxf",
-  "tsdraft_import_dxf_geometry",
-  "tsdraft_dxf_read",
-  "tsdraft_dxf_document",
-  "tsdraft_sha256",
-  "tsdraft_check_edit",
-  "tsdraft_rewrite_dwg",
-  "tsdraft_rewrite_dxf",
-  "tsdraft_rewrite_supported",
-  "tsdraft_raster",
-  "tsdraft_output",
-  "tsdraft_held",
-  "tsdraft_dwg",
-  "tsdraft_standard",
-  "tsdraft_cli_given",
-  "tsdraft_cli_edit_checks",
-  "tsdraft_cli_read_set",
-  "tsdraft_cli_media",
-  "tsdraft_cli_review",
-  "tsdraft_cli_omit",
-  "tsdraft_cli_listed",
-  "tsdraft_cli_frame",
-  "tsdraft_cli_summaries",
-  "tsdraft_cli_docs",
-  "tsdraft_cli_workbook",
-  "tsdraft_cli_fonts",
-  "tsdraft_cli_plan",
-  "tsdraft_brief",
-  "tsdraft_sheet_preview",
-  "tsdraft_png_input",
-  "tsdraft_coverage",
-  "tsdraft_markup",
-  "tsdraft_auxiliary",
-  "tsdraft_cli_options",
-  "tsdraft_protocol",
-  "tsdraft_edit_audit",
-  "tsdraft_schedule",
-  "tsdraft_plot",
-  "tsdraft_deflate",
-  "tsdraft_pdf",
-];
 
 // The public calls that run in Blood. Each does a lot of work at once. The rest
 // are quicker in TypeScript, mostly because they finish sooner than a request
@@ -195,26 +120,12 @@ export function createAdapters(call) {
     ...readOperations(call, tsdraft),
     ...scheduleAPI(call),
     ...standardAPI(call),
-    ...cliGivenAPI(call),
     ...cliEditChecksAPI(call),
     ...cliReadSetAPI(call),
-    ...cliMediaAPI(call),
     ...cliReviewAPI(call),
-    ...cliOmitAPI(call),
-    ...cliListedAPI(call),
-    ...cliFrameAPI(call),
     ...cliSummariesAPI(call),
-    ...cliDocsAPI(call),
-    ...cliWorkbookAPI(call),
-    ...cliFontsAPI(call),
-    ...cliPlanAPI(call),
-    ...briefAPI(call),
-    ...sheetPreviewAPI(call),
-    ...pngInputAPI(call),
     ...markupAPI(call),
     ...auxiliaryAPI(call),
-    ...cliOptionsAPI(call),
-    ...protocolAPI(call),
     ...editAuditAPI(call),
     ...measureAPI(call),
     ...rasterAPI(call),
@@ -292,12 +203,4 @@ export function createAdapters(call) {
   registerAuditEditors(engine.dxfEditor, engine.dwgEditor);
 
   return engine;
-}
-
-export function result(symbol, output, written, optional) {
-  if (written === 0 && optional) return undefined;
-
-  if (!written || written > output.length) throw new RangeError("Blood refused " + symbol);
-
-  return output.slice(0, written);
 }

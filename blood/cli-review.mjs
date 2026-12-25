@@ -41,6 +41,15 @@ function paths(drawing, diagnostics) {
     }
 
     item.call = { ...item.call, file };
+
+    // These print after the call, as the reference adds them.
+    for (const key of ["overHandle", "kind"]) {
+      const value = item[key];
+
+      if (value === undefined) continue;
+      delete item[key];
+      item[key] = value;
+    }
   }
 
   return diagnostics;

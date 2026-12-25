@@ -11,10 +11,10 @@ import type { WorkerMessage, FileVersion, WorkerResult } from "./protocol.ts";
 import type { Library } from "./library.ts";
 
 /**
- * The entries of the library of the command's own package, built and as source: the package
- * is the folder three above this file, by its real path, whatever its package.json says.
+ * The entries of the library of the command's own package, built, as source and with Blood: the
+ * package is the folder three above this file, by its real path, whatever its package.json says.
  */
-const ownEntries = ["dist/index.js", "src/index.ts"].map((entry) =>
+const ownEntries = ["dist/index.js", "src/index.ts", "blood/index.js"].map((entry) =>
   join(realpathSync.native(fileURLToPath(new URL("../../..", import.meta.url))), entry),
 );
 

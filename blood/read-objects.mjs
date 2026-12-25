@@ -3,7 +3,7 @@
 import { isString } from "../src/guards.ts";
 import { canonicalHandle } from "../src/read/model.ts";
 import { dxfSettings } from "./dxf-settings.mjs";
-import { dxfSnapshot } from "./read-model.mjs";
+import { dxfSnapshot } from "./dxf-json.mjs";
 
 const utf8 = new TextEncoder();
 

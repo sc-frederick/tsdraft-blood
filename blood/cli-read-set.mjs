@@ -65,6 +65,10 @@ function unpack(bytes, read) {
 
   if (count !== layouts.length || offset !== bytes.length) return;
 
+  // In the order of readSummary, which is the order they print in.
+  const { layers, entities, blocks, xrefs, ...others } = counts;
+  listing.counts = { layers, entities, blocks, xrefs, ...others };
+
   return { listing, model, layouts };
 }
 

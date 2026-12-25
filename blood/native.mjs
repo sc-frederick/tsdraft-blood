@@ -1,7 +1,8 @@
 // Experimental Node 26 FFI on 64-bit Linux. Keep native imports out of wasm.mjs.
 import { dlopen } from "node:ffi";
 import { fileURLToPath } from "node:url";
-import { createEngine, result, symbols } from "./engine.mjs";
+import { result, symbols } from "./calls.mjs";
+import { createEngine } from "./engine.mjs";
 import { holding } from "./held.mjs";
 
 export function nativeEngine(make = createEngine) {

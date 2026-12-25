@@ -1,7 +1,7 @@
 import { requestBytes } from "./response.mjs";
 import { isObjectOrArray, isString } from "../src/guards.ts";
 import { svgToPDF } from "../src/pdf.ts";
-import { isProxy } from "./dwg-snapshot.mjs";
+import { isProxy } from "./proxy.mjs";
 
 const encode = new TextEncoder();
 const decode = new TextDecoder("utf-8", { ignoreBOM: true });
