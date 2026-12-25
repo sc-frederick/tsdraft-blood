@@ -37,7 +37,7 @@ function copyAdapters(stage) {
     "blood/document.mjs",
     "blood/dxf-read.mjs",
     "blood/read-dwg.mjs",
-    "blood/small.mjs",
+    "blood/quickest.mjs",
     "blood/stream-read.mjs",
   ]);
 
@@ -151,8 +151,8 @@ export const call = lazyCaller(() => ${addon} ?? wasm());
     join(dir, "node.js"),
     `import { call } from "./call.js";
 import { createEngine } from "./engine.mjs";
-import { smallInTypeScript } from "./small.mjs";
-export const engine = smallInTypeScript(createEngine(call));
+import { quickest } from "./quickest.mjs";
+export const engine = quickest(createEngine(call));
 `,
   );
   writeFileSync(

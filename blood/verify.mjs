@@ -128,6 +128,7 @@ const checks = [
   { run: "check-scene-options.mjs dist/tsdraft-blood" },
   { run: "--experimental-ffi check-spline-inserts.mjs --stress" },
   { run: "--experimental-ffi check-scene-cost.mjs" },
+  { run: "--experimental-ffi check-walk-limit.mjs" },
   { run: "check-shx.mjs dist/tsdraft-blood" },
   { run: "check-import-dxf.mjs dist/tsdraft-blood --examples" },
   { run: "check-import-dxf-options.mjs dist/tsdraft-blood --examples" },
