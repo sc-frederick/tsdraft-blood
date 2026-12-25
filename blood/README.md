@@ -38,7 +38,7 @@ same Blood and LLVM as CI.
 ```sh
 node blood/verify.mjs unit
 node blood/verify.mjs build --only wasm
-node blood/verify.mjs checks --shard 1/6
+node blood/verify.mjs checks --shard 1/4
 ```
 
 Use [build.sh](build.sh) alone to rebuild. All generated files go in `blood/dist/`.
