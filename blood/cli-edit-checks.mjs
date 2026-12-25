@@ -76,47 +76,6 @@ function fields(library, read, options, dimensions, extra) {
   }
 }
 
-function previewFields(library, read, edit, shown, options) {
-  if (!plain(edit) || !plain(options)) return;
-  const added = selection(shown.added);
-  const moved = selection(shown.moved);
-
-  if (!added || !moved) return;
-
-  const data = fields(library, shown.edited, options, false, { checkLeaderTips: true });
-
-  if (!data) return;
-
-  // Dimension checks can consult attachments the text walk never sees.
-  if (options.xrefs && !fields(library, shown.edited, options, true, {})) return;
-  const before = fields(library, read, {}, false, { checkLeaderTips: true });
-
-  if (!before) return;
-
-  const {
-    xrefs,
-    pageSizes,
-    drawNoPlot,
-    _previewTargets: afterTargets,
-  } = JSON.parse(decoder.decode(data));
-
-  const { _previewTargets: beforeTargets } = JSON.parse(decoder.decode(before));
-
-  return readBytes(
-    {
-      edit: { ratio: edit.ratio, units: edit.units },
-      added,
-      moved,
-      xrefs,
-      pageSizes,
-      drawNoPlot,
-      beforeTargets,
-      afterTargets,
-    },
-    true,
-  );
-}
-
 export function cliEditChecksAPI(call) {
   function ask(op, original, edited, settings) {
     if (!original || !edited || !settings) return;
@@ -206,19 +165,6 @@ export function cliEditChecksAPI(call) {
         });
 
       return ask(9, source, empty, settings) ?? fallback(library, after, handles, drawn, options);
-    },
-    previewChecks(library, read, edit, shown, options, fallback) {
-      if (plain(shown) && originalFaces()) {
-        if (shown.edited === read) return [];
-        const a = comparable(read, library);
-        const b = a && comparable(shown.edited, library);
-        const settings = b && previewFields(library, read, edit, shown, options);
-        const result = ask(0, a, b, settings);
-
-        if (result) return result;
-      }
-
-      return fallback(library, read, edit, shown, options);
     },
   };
 }

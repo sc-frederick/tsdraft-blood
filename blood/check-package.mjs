@@ -410,19 +410,8 @@ export { createSession, toPNG, fromBytes, dxf };
     assert.ok(reached.has("tsdraft_" + name), "Installed package missed " + name);
   }
 
-  // The library and the command answer small questions themselves. See owners.md.
-  for (const name of [
-    "measure",
-    "brief",
-    "cli_plan",
-    "cli_fonts",
-    "cli_workbook",
-    "png_input",
-    "coverage",
-    "sheet_preview",
-  ]) {
-    assert.ok(!reached.has("tsdraft_" + name), "A small call went to Blood: " + name);
-  }
+  // The library answers small questions itself. See owners.md.
+  assert.ok(!reached.has("tsdraft_measure"), "A small call went to Blood: measure");
 
   write("calls", "");
 

@@ -2,7 +2,7 @@
 // these methods. Keep its live arrays for source locations, and decline
 // values that would change meaning in a JSON document.
 import { isBoolean } from "../src/guards.ts";
-import { drawingBytes, plainBytes, readBytes, xrefBytes } from "./dwg-snapshot.mjs";
+import { drawingBytes, readBytes, xrefBytes } from "./dwg-snapshot.mjs";
 import { readSource } from "./imported.mjs";
 import { located } from "./lint.mjs";
 import { originalFaces } from "./paragraph-faces.mjs";
@@ -89,12 +89,6 @@ export function cliReviewAPI(call) {
       return (
         ask(2, drawing, referenced, drawNoPlot, empty) ??
         fallback(library, drawing, referenced, drawNoPlot)
-      );
-    },
-    intentWarnings(library, drawing, intent, fallback) {
-      return (
-        ask(3, drawing, undefined, false, plainBytes(intent, limit)) ??
-        fallback(library, drawing, intent)
       );
     },
   };

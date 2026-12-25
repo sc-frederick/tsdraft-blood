@@ -902,9 +902,10 @@ disk access and engine startup.
   and embedded images. The [plotter](plot.blood) builds vector pages,
   embeds fonts, manages layer order and assembles the PDF in Blood.
   JS can still provide a custom deflater or a callback for missing glyphs.
-- **Host integration** includes Blood helpers for CLI arguments, reports,
-  image sizing, layout names, drawing summaries, docs and MCP routing.
-  The npm worker uses [one render per set](drawing-pictures.blood) when a
+- **The standalone command** has its own helpers for arguments, reports,
+  image sizing, layout names, docs and MCP routing. The npm command uses the
+  TypeScript ones, which are quicker at such small jobs.
+  Its worker uses [one render per set](drawing-pictures.blood) when a
   program uses the installed library. Projects providing a different library
   keep that library's behavior.
 

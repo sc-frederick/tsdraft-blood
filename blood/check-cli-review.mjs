@@ -82,12 +82,10 @@ function guards(api, model) {
 
   const fallback = (...args) => args.at(-1);
   assert.equal(api.textWarnings(library, model, {}, false, accessor, fallback), accessor);
-  assert.equal(api.intentWarnings(library, model, accessor, fallback), accessor);
   assert.equal(api.dimensionWarnings(library, model, accessor, true, fallback), true);
   assert.equal(touched, false);
   const unavailable = cliReviewAPI(() => undefined);
   assert.equal(unavailable.dimensionWarnings(library, model, {}, false, fallback), false);
-  assert.equal(unavailable.intentWarnings(library, model, null, fallback), null);
   assert.equal(unavailable.textWarnings(library, model, {}, false, undefined, fallback), undefined);
 }
 
@@ -114,13 +112,6 @@ export function checkCliReview(call) {
       dimensions,
       name + " dimensions",
     );
-
-    if (settings.intent !== undefined)
-      assert.deepStrictEqual(
-        api.intentWarnings(library, model, settings.intent, refuse),
-        intended,
-        name + " intent",
-      );
 
     const all = [...expected, ...dimensions, ...intended];
     const decoded = all.map(({ call: _call, ...warning }) => warning);

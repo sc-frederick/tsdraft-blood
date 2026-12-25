@@ -10,11 +10,13 @@ import { decompress } from "../src/read/dwg/lz77.ts";
 import { addonEngine } from "./addon.mjs";
 import { addonName } from "./build-addon.mjs";
 import { symbols } from "./calls.mjs";
+import { compressPage } from "./container.mjs";
 import { createEngine } from "./engine.mjs";
 
 const path = fileURLToPath(new URL("./dist/" + addonName, import.meta.url));
 const library = createRequire(import.meta.url)(path);
 const engine = addonEngine(path, createEngine);
+const encode = addonEngine(path, (call) => (page) => compressPage(page, call));
 const compress = library.tsdraft_compress_page;
 const size = 29696;
 const pair = new Uint8Array(2 * size + 128);
@@ -54,10 +56,10 @@ for (let round = 1; round <= 20; round++) {
   const length = compress(page, destination);
   assert.ok(length > 0 && length <= destination.length);
   const saved = destination.slice(0, length);
-  const encoded = engine.compressPage(page);
+  const encoded = encode(page);
   const shared = new Uint8Array(new SharedArrayBuffer(size));
   shared.set(page);
-  assert.deepEqual(engine.compressPage(shared), encoded);
+  assert.deepEqual(encode(shared), encoded);
   assert.deepEqual(decompress(encoded, size).data, page);
   assert.deepEqual(encoded, saved);
 }

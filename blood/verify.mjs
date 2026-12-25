@@ -52,6 +52,7 @@ const helpers = {
   "edit-pictures-check": "tsdraft.edit_pictures_check.main",
   "edit-plan-check": "tsdraft.edit_plan_check.main",
   "plot-pair-check": "tsdraft.plot_pair_check.main",
+  "command-parts-check": "tsdraft.command_parts_check.main",
 };
 
 // A check names its arguments as it would on the command line. "needs" is a
@@ -68,6 +69,7 @@ const checks = [
   { run: "check-data.mjs dist/tsdraft-blood" },
   { run: "check-lint-standard.mjs dist/tsdraft-blood --examples" },
   { run: "check-command.mjs" },
+  { run: "check-command-parts.mjs dist/command-parts-check" },
   { run: "check-mcp-transport.mjs dist/tsdraft-blood" },
   { run: "check-mcp-skills.mjs dist/tsdraft-blood" },
   { run: "check-mcp-native.mjs dist/tsdraft-blood" },

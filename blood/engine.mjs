@@ -5,14 +5,13 @@ import { inOneRun } from "./dwg-snapshot.mjs";
 import { liveRewriteAPI } from "./live-rewrite.mjs";
 import { rewriteAPI } from "./rewrite.mjs";
 import { dwgFiles } from "./edit-dwg.mjs";
-import { compressPage, dwgJSON, toDWG } from "./container.mjs";
+import { dwgJSON, toDWG } from "./container.mjs";
 import { readDXF } from "./dxf-read.mjs";
 import { dxfEdits } from "./edit-dxf.mjs";
 import { readOperations } from "./read-operations.mjs";
 import { scheduleAPI } from "./schedule.mjs";
 import { reviewAPI } from "./review.mjs";
 import { lintAPI } from "./lint.mjs";
-import { measureAPI } from "./measure.mjs";
 import { toDXFR12 } from "./dxf-r12.mjs";
 
 import { importedAPI } from "./imported.mjs";
@@ -27,7 +26,6 @@ import { cliEditChecksAPI } from "./cli-edit-checks.mjs";
 import { standardAPI } from "./export-standard.mjs";
 import { liveOutput } from "./live-output.mjs";
 import { outputAPI } from "./export-model.mjs";
-import { rasterAPI } from "./raster.mjs";
 import { plotAPI } from "./document.mjs";
 import { sheetPictures } from "../src/pdf.ts";
 import * as tsdraft from "../src/index.ts";
@@ -133,11 +131,8 @@ export function createAdapters(call) {
     ...markupAPI(call),
     ...auxiliaryAPI(call),
     ...editAuditAPI(call),
-    ...measureAPI(call),
-    ...rasterAPI(call),
     ...dwgEdits,
     deflatePDF: plots.deflatePDF,
-    compressPage: (page) => compressPage(page, call),
     dwgJSON(json) {
       return dwgJSON(json, call);
     },
@@ -175,7 +170,6 @@ export function createAdapters(call) {
         tsdraft.toSVG(drawing, options)
       );
     },
-    toDXFR12: r12,
     toDXF(drawing, options = {}) {
       const document = output("dxf", drawing, options);
 

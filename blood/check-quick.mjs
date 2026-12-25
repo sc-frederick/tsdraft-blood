@@ -4,6 +4,7 @@ import permit from "../examples/plan-set/set.ts";
 import { DEFAULT_PAGE_SIZE } from "../src/write/dwg/container.ts";
 import { compressQuickly } from "../src/write/dwg/lz77.ts";
 import { writeDwg } from "../src/write/dwg/writer.ts";
+import { dwgParts } from "./edit-dwg.mjs";
 
 // Up to the first match starting at A >= 1025, each match saves at least
 // one byte and header(L) <= (L + 25) / 22. The prefix adds at most (A + 25) / 22
@@ -34,20 +35,21 @@ function largestStreamPage() {
   return page;
 }
 
-export function checkQuick(engine) {
+export function checkQuick(call) {
+  const { compress } = dwgParts(call);
+
   function check(page) {
     const expected = compressQuickly(page);
-    const encoded = engine.compressQuickly(page);
+    const encoded = compress(page);
     assert.deepEqual(encoded, expected, "quick compression of " + page.length + " bytes");
 
     return encoded;
   }
 
   for (const size of [0, 1, 2, 3, DEFAULT_PAGE_SIZE + 1]) {
-    assert.throws(() => engine.compressQuickly(new Uint8Array(size)), RangeError);
+    assert.equal(compress(new Uint8Array(size)), undefined);
   }
 
-  assert.throws(() => engine.compressQuickly([1, 2, 3, 4]), RangeError);
   assert.equal(check(largestStreamPage()).length, 33842);
 
   // The longest match is fourth in the chain. With one more
