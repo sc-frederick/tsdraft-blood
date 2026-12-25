@@ -129,7 +129,7 @@ go up in the PR, with the reason. To give another job a limit, add its name to
 
 The installed command is timed too, with a new process each time: `render` and
 `render --pdf --dxf` of the permit set on Wasm, median of 5. The first has no PNG
-renderer, which takes most of a render and as long in each package. These limits
+renderer, which takes most of a render and would hide the rest. These limits
 are never over 1, whatever the CI runs gave: the command must not be slower than
 the published one. They catch a clear slowdown, not a small one: loading the whole
 library in each process again adds 7 to 19%, and would pass. Where the optional
