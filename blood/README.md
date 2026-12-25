@@ -745,6 +745,16 @@ the compiled engine explicitly. Both archives include the required
 [third-party notices](THIRD-PARTY-NOTICES.txt). Retain them when redistributing
 binaries.
 
+`import "tsdraft"` loads the TypeScript library alone. The engine is one CommonJS file,
+`tsdraft-engine.cjs`, which [first-use.mjs](first-use.mjs) loads at the first call that Blood is
+quicker at. It then loads the addon or `tsdraft.wasm`.
+
+A script that esbuild or another bundler makes one file of leaves both behind. TypeScript then does
+all the work, with the same answers. To have the engine in an ES module bundle, copy
+`tsdraft-engine.cjs` and `tsdraft.wasm` from `node_modules/tsdraft/blood` beside it. Only a missing
+file is passed over: a damaged one is an error, and so is a missing one when `TSDRAFT_BACKEND` is set.
+[check-bundles.mjs](check-bundles.mjs) checks each public call that Blood takes in such bundles.
+
 The native archive installs two commands. Use `tsdraft` to execute TypeScript
 projects and `tsdraft-blood` on a compatible Linux host to work with saved
 drawings or CAD files without Node. For example, run these after installation.

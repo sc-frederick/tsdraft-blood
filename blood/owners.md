@@ -71,7 +71,8 @@ the first call in a new process, for the permit set with one such value on Wasm,
 Checking an undefined field in TypeScript and writing the rest in Blood, as `toDWG` does, took 240 ms.
 
 The callout rows place five labels. `dxfEditor` and `dwgEditor` also belong to Blood and read and
-edit the same way as the calls above. So does `OlePictures`, which only the readers use.
+edit the same way as the calls above. So does `OlePictures`, which only the readers use. The package
+keeps TypeScript's, as a class can't wait for the engine to load.
 
 † One line moved, measured 2026-12-24. The two languages share this call. TypeScript has the only
 editor. Blood hashes the file and lists where its records are, which was nine tenths of an edit's
