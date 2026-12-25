@@ -242,8 +242,17 @@ const routed = quickest({
   lint: () => "engine",
 });
 
-// Not a drawing, and no run is open: the engine says what is wrong with it.
+// Not a drawing: the engine says what is wrong with it.
 assert.equal(routed.lint(undefined), "engine");
+
+// A drawing is judged again once its model has grown.
+const growing = plain(lines(10));
+
+assert.notEqual(routed.lint(growing), "engine");
+
+growing.entities.push(...dimensions);
+
+assert.equal(routed.lint(growing), "engine");
 
 for (const [, value] of [cases[0], cases[2], cases[6]]) {
   routed.inOneRun(undefined, value, [], () => {

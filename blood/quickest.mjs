@@ -170,10 +170,8 @@ function count(list) {
     const kind = valueOf(entity, "kind");
 
     if (kind === "text" || kind === "insert" || kind === "leader") found[kind]++;
-    else if (kind === "hatch") {
-      if (valueOf(entity, "pattern") === undefined) found.solid++;
-      else hatches.push(entity);
-    } else if (kind === "table") {
+    else if (kind === "hatch") hatches.push(entity);
+    else if (kind === "table") {
       const rows = listOf(entity, "rows")?.length ?? 0;
       found.cell += rows * (listOf(entity, "columns")?.length ?? 0);
     } else if (isString(kind) && kind.endsWith("-dimension")) found.dimension++;
@@ -254,12 +252,17 @@ export function bloodsJobs(drawing) {
   const words = (job, more = 0) =>
     sum((found) => savedOn(found, job)) + more >= saved[job].least + own / 50 && within();
 
-  // Checks and DXF don't draw patterns, which take a while to measure.
+  // `lint` and `toDXF` don't draw hatches, whose patterns take a while to measure.
   const withPatterns = lazy(() => {
     if (!counts.some(({ hatches }) => hatches.length > 0)) return counts;
     const patterns = patternsOf(drawing);
 
-    return counts.map((found) => ({ ...found, pattern: patternsWork(found.hatches, patterns) }));
+    return counts.map((found) => {
+      const hatches = found.hatches.filter((hatch) => valueOf(hatch, "pattern") !== undefined);
+      const solid = found.hatches.length - hatches.length;
+
+      return { ...found, hatches, solid, pattern: patternsWork(hatches, patterns) };
+    });
   });
 
   // Each viewport draws the model again. A plot has the layouts alone.
@@ -272,7 +275,7 @@ export function bloodsJobs(drawing) {
       saved.pictures.least +
       cost.entity * own +
       cost.dimension * dimensions +
-      cost.pattern * sum((found) => found.hatches.length);
+      cost.pattern * withPatterns().reduce((total, { hatches }) => total + hatches.length, 0);
 
     return (drawn("pictures", viewports) > costs || (xrefs && viewports > views)) && within();
   });
@@ -328,10 +331,21 @@ function givesFiles(options) {
 export function quickest(engine) {
   const { lint, toDXF, toPDF, readDXF, readDWG, inOneRun, drawingPictures } = engine;
 
-  // Nothing changes the drawing of a run while the run lasts.
-  let run;
+  // What a drawing has is counted once, and again when its model has grown or shrunk. A drawing
+  // changed in another way may go to the slower language.
+  const known = new WeakMap();
 
-  const jobs = (drawing) => (run && run.drawing === drawing ? run.jobs : bloodsJobs(drawing));
+  function jobs(drawing) {
+    if (!isRecord(drawing)) return bloodsJobs(drawing);
+    const size = listOf(drawing, "entities")?.length;
+    const before = known.get(drawing);
+
+    if (before && before.size === size) return before.jobs;
+    const found = bloodsJobs(drawing);
+    known.set(drawing, { size, jobs: found });
+
+    return found;
+  }
 
   const checks = Object.fromEntries(
     [
@@ -358,16 +372,8 @@ export function quickest(engine) {
       (isProxy && short(input, least.dxf) ? tsdraft.readDXF : readDXF)(input, options),
     readDWG: (input, options) =>
       (isProxy && short(input, least.dwg) ? tsdraft.readDWG : readDWG)(input, options),
-    inOneRun(library, drawing, given, job, reference) {
-      const outer = run;
-      run = { drawing, jobs: jobs(drawing) };
-
-      try {
-        return run.jobs.pictures ? inOneRun(library, drawing, given, job, reference) : job();
-      } finally {
-        run = outer;
-      }
-    },
+    inOneRun: (library, drawing, given, job, reference) =>
+      jobs(drawing).pictures ? inOneRun(library, drawing, given, job, reference) : job(),
     drawingPictures: (drawing, options) =>
       jobs(drawing).pictures ? drawingPictures(drawing, options) : undefined,
   };
