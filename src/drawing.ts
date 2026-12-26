@@ -3767,6 +3767,8 @@ interface OpenLayout {
   readonly plotStyle: PlotStyleTable | undefined;
   readonly viewports: Viewport[];
   readonly links: SheetLink[];
+  /** Original spellings of the entity ids before `next`, for links that name an entity. */
+  linkIds?: { readonly byKey: Map<string, string>; next: number };
   /** Keys added to the layer name check by this layout's viewports. */
   readonly xrefLayerKeys: string[];
   readonly entities: Entity[];
@@ -8048,6 +8050,8 @@ export class DrawingBuilder<
       this.#current = previous;
       this.#sheet = undefined;
       open.closed = true;
+
+      if (open.linkIds) delete open.linkIds;
     }
 
     if (open.calls) {
@@ -8074,6 +8078,29 @@ export class DrawingBuilder<
     return this;
   }
 
+  /** Look only as far as the entity named. Later calls resume here, even after more is drawn. */
+  #linkId(open: OpenLayout, given: string): string {
+    const key = idKey(given);
+    const index = (open.linkIds ??= { byKey: new Map<string, string>(), next: 0 });
+    const known = index.byKey.get(key);
+
+    if (known !== undefined) return known;
+
+    while (index.next < open.entities.length) {
+      const id = open.entities[index.next++]!.id;
+
+      if (!isString(id)) continue;
+      const other = idKey(id);
+
+      // Keep the first spelling even if a getter drew another entity during a call.
+      if (!index.byKey.has(other)) index.byKey.set(other, id);
+
+      if (other === key) return id;
+    }
+
+    refuse("link", linkEntityLacks(given, open.name));
+  }
+
   /** Adds a link to the layout being drawn, from the arguments of `sheet.link()`. */
   #link(open: OpenLayout, at: SheetLink["at"], options: LinkOptions): void {
     // Plain JavaScript may give arguments of any type, so each is checked as it is read.
@@ -8090,11 +8117,7 @@ export class DrawingBuilder<
     let place: SheetLink["at"];
 
     if (isString(given)) {
-      const key = idKey(given);
-      const drawn = open.entities.find((e) => isString(e.id) && idKey(e.id) === key);
-
-      if (!drawn) refuse("link", linkEntityLacks(given, open.name));
-      place = drawn.id!;
+      place = this.#linkId(open, given);
     } else {
       if (!isPaperRect(given)) refuse("link", linkRectMalformed("at"));
       const problem = linkRectProblem(given, "at");
@@ -8266,6 +8289,8 @@ export class DrawingBuilder<
       } catch (thrown) {
         // A refused insert leaves nothing on the layout.
         target.length = entities;
+        // A link made during the call may have seen the temporary border.
+        delete open.linkIds;
         open.calls?.splice(calls);
 
         for (const key of open.ids.splice(ids)) this.#ids.delete(key);
