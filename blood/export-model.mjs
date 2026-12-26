@@ -1,6 +1,7 @@
 // Accept source text explicitly. A live drawing can hold getters, shared
 // records and cycles. Never serialize or cache one behind the caller's back.
 import { originalFaces } from "./paragraph-faces.mjs";
+import { failedAllocations } from "./calls.mjs";
 import { drawingLimit, inspectionBytes } from "./dwg-snapshot.mjs";
 import { origins } from "./origins.mjs";
 import { requestBytes } from "./response.mjs";
@@ -10,6 +11,7 @@ import { isBoolean, isRecord, isString } from "../src/guards.ts";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const limit = 256 * 1024 * 1024;
+const pictureReserve = 32 * 1024 * 1024;
 
 // Decode only when the host renderer is needed. The native path gets each
 // source as supplied, without a JS base64 decode and a second encode.
@@ -167,12 +169,33 @@ export function outputBytes(call, json, refs, settings, assets, options, expande
               ? 0.5
               : 1.5;
 
+  const estimate = Math.ceil(factor * header.getUint32(0, true));
+  const overhead = 65536 + header.getUint32(8, true);
+
   const size = Math.min(
-    settings.format === "pictures" ? 32 * 1024 * 1024 : limit,
-    65536 +
-      Math.max(expanded, Math.ceil(factor * header.getUint32(0, true))) +
-      header.getUint32(8, true),
+    settings.format === "pictures" ? pictureReserve : limit,
+    overhead + Math.max(expanded, estimate),
   );
+
+  // A large picture can repeat the whole model in the SVG and the editable
+  // fragments. Doubling smaller buffers costs more on repeated single-pass draws.
+  if (
+    settings.format === "picture" &&
+    estimate >= 8 * 1024 * 1024 &&
+    settings.layout === undefined &&
+    settings.view === undefined
+  ) {
+    const larger = Math.min(limit, overhead + Math.min(2 * estimate, pictureReserve));
+
+    if (larger > size) {
+      try {
+        return requestBytes(call, "tsdraft_output", input, larger, limit);
+      } catch (error) {
+        // A failed exact-size retry has a different capacity.
+        if (failedAllocations.get(error) !== larger) throw error;
+      }
+    }
+  }
 
   return requestBytes(call, "tsdraft_output", input, size, limit);
 }

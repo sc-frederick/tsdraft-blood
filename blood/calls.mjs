@@ -44,6 +44,22 @@ export const symbols = [
   "tsdraft_pdf",
 ];
 
+// Keep the original errors intact. Only a reservation before dispatch can
+// be retried. A renderer can itself throw a RangeError after starting work.
+export const failedAllocations = new WeakMap();
+
+export function outputBuffer(scratch, capacity) {
+  if (capacity <= scratch.length) return scratch.subarray(0, capacity);
+
+  try {
+    return new Uint8Array(capacity);
+  } catch (error) {
+    if (error instanceof RangeError) failedAllocations.set(error, capacity);
+
+    throw error;
+  }
+}
+
 export function result(symbol, output, written, optional) {
   if (written === 0 && optional) return undefined;
 
