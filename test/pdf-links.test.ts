@@ -78,10 +78,15 @@ test("sheet.link finds only entities already drawn on this sheet and keeps their
   d.layout("B", paper, (sheet) => {
     assert.throws(() => sheet.link("Index", target), /which is not drawn/);
   });
+  const drawing = d.build();
   assert.deepEqual(
-    d.build().layouts![0]!.links!.map((link) => link.at),
+    drawing.layouts![0]!.links!.map((link) => link.at),
     ["Index", "Detail", "Index"],
   );
+  const links = annotations(latin1(toPDF(drawing)));
+  assert.equal(links.length, 3);
+  assert.equal(links[0], links[2]);
+  assert.notEqual(links[0], links[1]);
 });
 
 test("a link on an interrupted sheet cannot supply an id when the sheet is drawn again", () => {
@@ -91,7 +96,7 @@ test("a link on an interrupted sheet cannot supply an id when the sheet is drawn
     () =>
       d.layout("A", { paper: "ARCH D" }, (sheet) => {
         d.line([1, 1], [2, 2], { id: "Key" });
-        sheet.link("key", target);
+        sheet.link("key", target).link("KEY", target);
         throw new Error("Interrupted");
       }),
     /Interrupted/,
