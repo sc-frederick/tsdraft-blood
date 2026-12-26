@@ -8081,6 +8081,14 @@ export class DrawingBuilder<
   /** Look only as far as the entity named. Later calls resume here, even after more is drawn. */
   #linkId(open: OpenLayout, given: string): string {
     const key = idKey(given);
+
+    // One link needs no index. On a miss, index the ids for later attempts too.
+    if (open.links.length === 0 && !open.linkIds) {
+      const drawn = open.entities.find((e) => isString(e.id) && idKey(e.id) === key);
+
+      if (drawn) return drawn.id!;
+    }
+
     const index = (open.linkIds ??= { byKey: new Map<string, string>(), next: 0 });
     const known = index.byKey.get(key);
 
