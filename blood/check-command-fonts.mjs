@@ -2,7 +2,7 @@
 // The parent needs the faces even on a render that requests no PDF.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,6 +27,8 @@ try {
   });
 
   await import(file("cli/dist/command-render.js"));
+  assert.ok(loaded.has(file("cli/dist/fonts.js")));
+
   const { pdfFiles, pdfFonts, SHIPPED } = await import(file("cli/dist/fonts.js"));
   const fonts = ["Arial", "Times New Roman", "Courier New", "simplex.shx", SHIPPED.face];
   const known = new Map([[SHIPPED.face, { file: SHIPPED.file, bold: { file: SHIPPED.file } }]]);
@@ -34,14 +36,17 @@ try {
   const files = pdfFiles(known);
   hooks.deregister();
 
-  assert.ok(loaded.has(file("cli/dist/fonts.js")));
-
   for (const writer of ["pdf", "svg"]) {
     assert.ok(
       !loaded.has(file(`dist/${writer}.js`)),
       `The render parent loaded the ${writer} writer`,
     );
   }
+
+  // A writer bundled into the helper never appears as a separate import.
+  const size = (name) => statSync(join(folder, "package", "dist", name)).size;
+
+  assert.ok(size("command-fonts.js") < size("pdf.js"), "Font helpers grew as large as the PDF writer");
 
   const reference = await import("../cli/dist/fonts.js");
 
