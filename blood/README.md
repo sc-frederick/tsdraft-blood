@@ -46,6 +46,10 @@ The build names `tsdraft.compress_page` as its entry point. Blood includes all
 exports listed in the manifest. The header in `dist/tsdraft.h` describes the
 native ABI.
 
+CI can reuse the native library, Wasm, test programs and portable addons when
+their sources, build tools and runner image match. It still packs and tests the
+current checkout. Runs on `blood` and tests of a compiler update always rebuild.
+
 Many comparisons ask Blood alone, with no TypeScript to fall back on. They run
 [library-check](library-check.blood), a small program that gives one answer for each job:
 `read-dwg`, `lint`, `write`, `plot`, `edit-dxf` and so on. `build.sh programs` builds it.
@@ -161,7 +165,10 @@ in that PR:
    above, and give the old and new ratios in the PR.
 
 To measure here, run `blood/build.sh`, `pnpm build` and `node blood/speed.mjs`.
-It takes about six minutes and needs a machine that is otherwise idle.
+Use an otherwise idle machine. To repeat one CI job, run `node blood/speed.mjs part draw`
+or replace `draw` with `read`, `edit` or `commands`. Each comparison stays on one
+runner for all rounds and any retry. CI combines the four results in the `speed`
+artifact that `limits` reads.
 [speed.mjs](speed.mjs) prepares the packages and
 [speed-run.mjs](speed-run.mjs) times them.
 

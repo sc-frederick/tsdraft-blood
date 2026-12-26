@@ -40,6 +40,8 @@ const helpers = {
   "read-fonts-check": "tsdraft.read_fonts_check.main",
 };
 
+const engine = { run: "check-engine.mjs" };
+
 // A check names its arguments as it would on the command line. "needs" is a
 // helper it opens by itself.
 const checks = [
@@ -96,7 +98,7 @@ const checks = [
   { run: "check-rewrite-scope.mjs dist/library-check" },
   { run: "check-raster.mjs" },
   { run: "check-compression.mjs" },
-  { run: "check-engine.mjs" },
+  engine,
   { run: "check-worker.mjs" },
   { run: "--experimental-ffi check-json.mjs" },
   { run: "--experimental-ffi check-held.mjs" },
@@ -145,12 +147,23 @@ function build() {
   run("./build.sh", [values.only]);
 }
 
+function comparisons() {
+  // The engine check took 131 s in CI. The other 58 checks split three
+  // ways in their current order add up to 144, 145 and 134 s.
+  if (shards === 4) {
+    if (shard === 4) return [engine];
+
+    return checks.filter((check) => check !== engine).filter((_, i) => i % 3 === shard - 1);
+  }
+
+  return checks.filter((_, i) => i % shards === shard - 1);
+}
+
 function compare() {
-  const mine = checks.filter((_, i) => i % shards === shard - 1);
   const built = new Set();
   const failed = [];
 
-  for (const check of mine) {
+  for (const check of comparisons()) {
     if (values.list) {
       console.log(check.run);
       continue;
