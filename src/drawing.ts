@@ -3965,6 +3965,8 @@ export class DrawingBuilder<
   #open: OpenBlock | undefined;
   /** Keyed by `layoutNameKey`, as the leading CAD app compares layout names. In the order of the tabs. */
   readonly #layouts = new Map<string, Layout | undefined>();
+  /** Under a standard, the name of each finished layout by `layerAuditKey`. */
+  #layoutsAudited: Map<string, string> | undefined;
   /** The layout being drawn, which takes what is drawn until its `draw` returns. */
   #sheet: OpenLayout | undefined;
   /** Keyed by `layerKey`: the leading CAD app compares dimension style names as it compares layer names. */
@@ -7831,6 +7833,9 @@ export class DrawingBuilder<
     // SAFETY: it is found to be a function below, before it is called.
     const draw = (drawFirst ? first : second) as (sheet: Sheet<Z>) => void;
     let open: OpenLayout;
+    let key: string;
+    let audit: string | undefined;
+    let replacedAudit: string | undefined;
     const taken: string[] = [];
 
     try {
@@ -7861,11 +7866,11 @@ export class DrawingBuilder<
         );
       }
 
-      for (const [key, other] of this.#layouts) {
-        // A layout that is being drawn holds its name too.
-        if (key === layoutNameKey(requested)) {
-          fail("duplicate-layout", layoutTwinProblem(requested, other?.name ?? requested)!);
-        }
+      key = layoutNameKey(requested);
+
+      if (this.#layouts.has(key)) {
+        const other = this.#layouts.get(key)?.name ?? requested;
+        fail("duplicate-layout", layoutTwinProblem(requested, other)!);
       }
 
       const drawn = this.#standard;
@@ -7900,13 +7905,18 @@ export class DrawingBuilder<
           fail("sheet-per-file", DRAWN.secondLayout);
         }
 
+        // An option getter could have drawn a layout with this key since
+        // the name check. Read its name before checking AUDIT as usual.
+        const replaced = this.#layouts.get(key);
+
+        if (replaced) replacedAudit = layerAuditKey(replaced.name);
+
         // The leading CAD app keeps two layouts apart whose names only its AUDIT takes for one, and
         // the record of each one's sheet format would have one key for the two.
-        for (const other of this.#layouts.values()) {
-          if (other && layerAuditKey(other.name) === layerAuditKey(requested)) {
-            fail("duplicate-layout", layoutAuditTwin(other.name));
-          }
-        }
+        audit = layerAuditKey(requested);
+        const other = this.#layoutsAudited?.get(audit);
+
+        if (other !== undefined) fail("duplicate-layout", layoutAuditTwin(other));
 
         paper = format![1].paper;
         const table = format![1].plotStyle ?? standard.plotStyle;
@@ -7967,8 +7977,10 @@ export class DrawingBuilder<
       throw located(thrown, DrawingBuilder.prototype.layout, { layout: requested });
     }
 
+    // Only now does the new layout displace the old one.
+    if (replacedAudit !== undefined) this.#layoutsAudited?.delete(replacedAudit);
+
     // The name is taken while the layout is drawn, and its place among the tabs is kept.
-    const key = layoutNameKey(requested);
     this.#layouts.set(key, undefined);
     const previous = this.#current;
     this.#current = "0";
@@ -8053,6 +8065,11 @@ export class DrawingBuilder<
       entities,
       ...(links.length > 0 && { links }),
     });
+
+    if (audit !== undefined) {
+      this.#layoutsAudited ??= new Map();
+      this.#layoutsAudited.set(audit, named);
+    }
 
     return this;
   }
