@@ -34,7 +34,7 @@ const call = await wasmEngine(
 );
 
 const symbol = "tsdraft_import_dwg";
-const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/library-check"));
 const temp = mkdtempSync(join(tmpdir(), "tsdraft-legacy-dwg-"));
 let checked = 0;
 let declined = 0;

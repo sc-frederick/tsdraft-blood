@@ -1,4 +1,4 @@
-// Compare the public checker and standalone command on the same parsed
+// Compare the public checker and Blood's own on the same parsed
 // values, including malformed input, order, duplicate keys and size limits.
 import { deepStrictEqual, equal, ok } from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { checkEdit } from "../src/index.ts";
 import { LINEWEIGHTS } from "../src/linetypes.ts";
 
-const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/library-check"));
 const temp = mkdtempSync(join(tmpdir(), "tsdraft-check-edit-"));
 const path = join(temp, "edit.json");
 let count = 0;

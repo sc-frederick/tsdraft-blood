@@ -1,4 +1,4 @@
-// Exercise the public readers directly. The CLI has its own stdin adapter.
+// Exercise the public readers directly.
 import assert from "node:assert/strict";
 import { readDWG, readDXF, ReadError, toDWG, toDXF } from "../src/index.ts";
 import { partDrawing, PART_AREA } from "../test/part-drawing.ts";

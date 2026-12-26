@@ -1,5 +1,5 @@
 // Check complete diagnostic arrays, including their order, after the same
-// JSON round trip as the standalone command. No builder call sites survive it.
+// JSON round trip as library-check. No builder call sites survive it.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -21,7 +21,7 @@ import {
 import permit from "../examples/plan-set/set.ts";
 import { withFields, withLeaders, withArrays } from "./check-import-dwg-fields.mjs";
 
-const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/library-check"));
 const temp = mkdtempSync(resolve(tmpdir(), "tsdraft-lint-edit-"));
 const editFile = resolve(temp, "edit.json");
 const readFile = resolve(temp, "read.json");

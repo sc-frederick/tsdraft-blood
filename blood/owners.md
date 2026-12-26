@@ -77,13 +77,13 @@ keeps TypeScript's, as a class can't wait for the engine to load.
 † One line moved, measured 2026-12-24. The two languages share this call. TypeScript has the only
 editor. Blood hashes the file and lists where its records are, which was nine tenths of an edit's
 time, and `dxfEditor.records`, `links`, `headerWithoutSeed` and `xrefPathsWritten` use the same list.
-A whole editor in Blood took 138 to 161 ms on Wasm for the same edit. The standalone command
+A whole editor in Blood took 138 to 161 ms on Wasm for the same edit. The native SDK
 still has its own.
 
 ‡ With geometry, measured 2026-12-24. The small drawing is the site plan example. The two languages
 share this call too. TypeScript's reader answers it and `dwgEditor`. Blood unpacks the file, hashes
 it and decodes its records in batches. Blood also has a whole reader, which
-answers the standalone command and `readDWGJSON`. For `readDWG` it would take 4.1 ms on Wasm and 3.9
+answers the native SDK and `readDWGJSON`. For `readDWG` it would take 4.1 ms on Wasm and 3.9
 native for the small drawing, and 408 and 323 for the permit set, but it refuses most broken files.
 Without geometry it is quicker at every size: 114 ms against 128 on Wasm for the permit set, and 87
 against 115 native.
@@ -127,7 +127,7 @@ from Blood's `drawingPictures`. On a laptop, the permit set's model takes 91 ms 
 all 15 sheets 123 ms against 550. Pictures it needs one at a time, such as a `--view`, come from `toSVG`.
 
 `lintEdit` is quicker in Blood for a tiny drawing, or for an edit that adds thousands of entities to
-one. The standalone command and Blood's own edits keep Blood's copies of these checks.
+one. The native SDK and Blood's own edits keep Blood's copies of these checks.
 
 `lintEditJSON` and `editPreviewJSON` parse their text and ask TypeScript too, so one set of checks
 answers for an edit. Blood missed that a DWG can't hold some added texts, such as a centered "ДX".
@@ -174,9 +174,7 @@ Wasm, measured 2026-12-24:
 | Prepare 16 pictures for the PNG renderer |   269 |        103 |
 | Look for blank sheets in 15 PNGs         |    89 |         78 |
 
-TypeScript does the steps it wins, and Blood no longer exports its versions of them. The standalone
-command has its own Blood code for the same steps. [check-command-parts.mjs](check-command-parts.mjs)
-compares that code with TypeScript.
+TypeScript does the steps it wins, and Blood no longer exports its versions of them.
 
 `inOneRun` takes 105 ms in Blood and 31 in TypeScript, and stays in Blood because the steps above it
 share its snapshot of the drawing.

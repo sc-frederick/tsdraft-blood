@@ -1,4 +1,4 @@
-// Run with the standalone CLI. --examples also checks every sheet and loaded xref.
+// Run with dist/library-check. --examples also checks every sheet and loaded xref.
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,7 +7,7 @@ import { createDrawing, fromJSON, toSVG } from "../src/index.ts";
 import { storedPng } from "../src/raster.ts";
 import { rasterSamples } from "./check-raster-samples.mjs";
 
-const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/library-check"));
 const temp = mkdtempSync(join(tmpdir(), "tsdraft-scene-"));
 let count = 0;
 

@@ -1,4 +1,4 @@
-// Exercise the public byte-in/byte-out CLI with the same JSON as editDXF.
+// Give library-check the same JSON as editDXF.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -10,7 +10,7 @@ import kitchen from "../examples/outdoor-kitchen.ts";
 import { annotations } from "./check-rewrite-dxf-annotations.mjs";
 import { links, media, polylines, leaders, history } from "./check-rewrite-dxf-links.mjs";
 
-const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? join(import.meta.dirname, "dist/library-check"));
 const folder = mkdtempSync(join(tmpdir(), "tsdraft-rewrite-"));
 const path = join(folder, "edit.json");
 const input = join(folder, "input.dxf");

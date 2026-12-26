@@ -15,7 +15,7 @@ import {
   readDWG,
 } from "../src/index.ts";
 
-const exe = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
+const exe = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/library-check"));
 const dir = mkdtempSync(join(tmpdir(), "tsdraft-callouts-"));
 const misses = [];
 let reports = 0;

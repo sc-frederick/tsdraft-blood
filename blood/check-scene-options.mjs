@@ -1,4 +1,4 @@
-// From blood/, run node check-scene-options.mjs dist/tsdraft-blood.
+// From blood/, run node check-scene-options.mjs dist/library-check.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createDrawing, fromJSON, toSVG } from "../src/index.ts";
 
-const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/library-check"));
 const tmp = mkdtempSync(join(tmpdir(), "tsdraft-options-"));
 const colors = { ink: [17, 59, 7], background: [241, 238, 219] };
 const fading = { plotTransparency: true };

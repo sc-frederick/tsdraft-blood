@@ -1,4 +1,4 @@
-// From blood/, run node check-shx.mjs dist/tsdraft-blood.
+// From blood/, run node check-shx.mjs dist/library-check.
 // Only self-contained, synthetic compiled shape records are used here.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createDrawing, parseShx, SHX_FILE_LENGTH, toPDF, toSVG } from "../src/index.ts";
 
-const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/library-check"));
 let reads = 0;
 let pictures = 0;
 

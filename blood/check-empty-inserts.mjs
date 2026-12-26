@@ -85,7 +85,7 @@ export async function checkEmptyInserts(write) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
-  const command = resolve(process.argv[2] ?? "dist/tsdraft-blood");
+  const command = resolve(process.argv[2] ?? "dist/library-check");
 
   const count = await checkEmptyInserts((model) => {
     const run = spawnSync(command, ["write-dwg", "-"], {

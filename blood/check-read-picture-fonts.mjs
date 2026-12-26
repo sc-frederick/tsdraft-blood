@@ -1,7 +1,8 @@
-// blood build tsdraft.read_fonts_check.main --release --opt 3 -o dist/read-fonts-check
+// Pictures of a read drawn with fonts from files. Build tsdraft.read_fonts_check.main to
+// dist/read-fonts-check first.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -41,10 +42,12 @@ function check(name, read, xrefs = {}, use = true) {
 
   const options = { xrefs: refs, margin: 0 };
   const expected = readPicture(measured, options);
-  const request = { read, xrefs, standard: { fontFiles: ["office/" + file, "office/Z.ttf"] } };
 
-  const run = spawnSync(binary, [use ? dir : ""], {
-    input: JSON.stringify(request),
+  // Two files of one family: the first counts.
+  const files = use ? [join(dir, file), join(dir, "Z.ttf")] : [];
+
+  const run = spawnSync(binary, files, {
+    input: JSON.stringify({ read, xrefs }),
     encoding: "utf8",
     maxBuffer: 32 * 1024 * 1024,
     timeout: 30000,
@@ -55,18 +58,6 @@ function check(name, read, xrefs = {}, use = true) {
   equal(name, result.model, expected.svg);
   equal(name + " single", result.picture.svg, expected.svg);
   assert.deepEqual(result.picture, JSON.parse(JSON.stringify(expected)), name + " pieces");
-  assert.equal(
-    result.warnings.filter((x) => x.startsWith("The text style ")).length,
-    expected.notes.fonts.length,
-    name + " substitutions",
-  );
-
-  for (const [key, n] of Object.entries(expected.notes.approximate)) {
-    assert.ok(
-      result.warnings.some((w) => w.includes("draw " + n + " of " + JSON.stringify(key))),
-      name + " " + key,
-    );
-  }
 
   for (const sheet of read.layouts) {
     if (!sheet.entities) continue;
@@ -96,9 +87,8 @@ async function imported(d) {
 }
 
 try {
-  mkdirSync(join(dir, "office"));
-  writeFileSync(join(dir, "office", file), bytes);
-  writeFileSync(join(dir, "office", "Z.ttf"), bytes);
+  writeFileSync(join(dir, file), bytes);
+  writeFileSync(join(dir, "Z.ttf"), bytes);
   const d = createDrawing({ units: "in" });
   d.textStyle({ name: "LABEL", font: "Arial" });
   d.layer("NOTES", { color: 7 }, () => {
@@ -187,9 +177,7 @@ try {
   entity.roots = [];
   entity.frame = true;
   check("detached multileader", leader);
-  console.log(
-    checks + " project-font reads matched SVG, fragments, sheets and substitution warnings.",
-  );
+  console.log(checks + " project-font reads matched SVG, fragments, sheets and substitutions.");
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

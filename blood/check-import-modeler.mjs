@@ -15,7 +15,7 @@ import { Records } from "../src/write/dwg/edit-records.ts";
 import { encodeObject } from "../src/write/dwg/object-frame.ts";
 import { modelerBinary, modelerText } from "./modeler-records.mjs";
 
-const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/library-check"));
 let checks = 0;
 const kinds = ["3DSOLID", "BODY", "REGION"];
 

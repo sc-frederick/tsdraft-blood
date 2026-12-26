@@ -1,7 +1,7 @@
 // Attributes that far more inserts repeat than the drawing's JSON is long: the files Blood writes,
 // the DWG checks of their values, and the drawings it must refuse before it writes them.
 //
-//   node check-many-attributes.mjs [dist/tsdraft-blood] [--reference]
+//   node check-many-attributes.mjs [dist/library-check] [--reference]
 //
 // The two large files are checked by the digest of TypeScript's. `--reference` writes them with
 // TypeScript instead, which takes most of a minute, and is how to renew the digests.
@@ -14,7 +14,7 @@ import { readContainer } from "../src/read/dwg/container.ts";
 import { readObjectMap } from "../src/read/dwg/objects.ts";
 
 const args = process.argv.slice(2);
-const command = resolve(args.find((a) => !a.startsWith("--")) ?? "dist/tsdraft-blood");
+const command = resolve(args.find((a) => !a.startsWith("--")) ?? "dist/library-check");
 const reference = args.includes("--reference");
 const formats = { dxf: ["write", toDXF], dwg: ["write-dwg", toDWG] };
 

@@ -1,13 +1,13 @@
 // Attributes that lean, stretch and mirror, against TypeScript byte for byte: definitions of
 // every alignment, style and angle, with inserts that set some of them, in blocks and on sheets.
 //
-//   node check-dwg-attributes.mjs [dist/tsdraft-blood] [drawings]
+//   node check-dwg-attributes.mjs [dist/library-check] [drawings]
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { lintDWG, toDWG } from "../src/index.ts";
 
-const command = resolve(process.argv[2] ?? "dist/tsdraft-blood");
+const command = resolve(process.argv[2] ?? "dist/library-check");
 const count = Number(process.argv[3] ?? 60);
 let seed = 5;
 

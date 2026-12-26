@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import { createDrawing, checkIntent, fromJSON } from "../src/index.ts";
 import sheet, { intent as site } from "../examples/site-plan.ts";
 
-const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/library-check"));
 const temp = mkdtempSync(join(tmpdir(), "tsdraft-intent-"));
 let count = 0;
 
@@ -158,7 +158,7 @@ try {
   compare("large pair", parcel(circle(1000, 50), circle(1000, 20)));
 
   // Exhaust the shared work allowance over many cached reads of the same
-  // profiles. Each outline still fits through the CLI's drawing validator.
+  // profiles. Each outline still fits through the drawing validator.
   if (process.argv.includes("--dense")) {
     compare("work limit", parcel(circle(800, 1000), circle(48, 10)), {
       setbacks: Array(16).fill(rule),

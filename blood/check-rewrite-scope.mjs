@@ -1,4 +1,4 @@
-// Drive the standalone editor using a real filtered read, never a synthetic
+// Drive Blood's editor using a real filtered read, never a synthetic
 // "only" attached to a full read. A refusal must leave stdout empty.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -19,7 +19,7 @@ import {
   toDXF,
 } from "../src/index.ts";
 
-const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/tsdraft-blood"));
+const binary = resolve(process.argv[2] ?? resolve(import.meta.dirname, "dist/library-check"));
 const temp = mkdtempSync(resolve(tmpdir(), "tsdraft-rewrite-scope-"));
 const request = resolve(temp, "request.json");
 
@@ -463,7 +463,7 @@ try {
   await verify("dxf", dxfEditor, Buffer.from(toDXF(drawing)));
   await verify("dwg", dwgEditor, toDWG(drawing));
   console.log(
-    "Standalone scopes matched " +
+    "Scopes matched " +
       accepted +
       " edits and " +
       reads +
