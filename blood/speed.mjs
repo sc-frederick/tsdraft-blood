@@ -3,6 +3,7 @@
 // in speed-limits.json. A time in ms would depend on the machine.
 //
 //   node blood/speed.mjs                 measure, and fail when a job is over its limit
+//   node blood/speed.mjs part draw       run one of the four CI jobs
 //   node blood/speed.mjs limits 123 456  set the limits from the CI runs with those ids
 //
 // The first needs blood/dist from build.sh native and wasm, and pnpm build.
@@ -43,6 +44,14 @@ const commands = {
 };
 
 const commandRounds = 5;
+
+// Split by elapsed time. Every side and every round of a comparison stay together.
+const parts = {
+  draw: ["build", "lint", "toDXF", "toDWG", "toPDF", "toSVG"],
+  read: ["readDXF", "readDWG", "four jobs"],
+  edit: ["editDXF", "lintEdit", "checkDrawingRead", "checkEditedCopy"],
+  commands: Object.keys(commands),
+};
 
 // The commands that this machine can't run.
 const skipped = [];
@@ -214,7 +223,11 @@ function measureLibrary(folder, jobs) {
   const args = ["--expose-gc", "--experimental-ffi", "--no-warnings"];
   const run = join(import.meta.dirname, "speed-run.mjs");
 
-  execFileSync(process.execPath, [...args, run, folder, String(rounds), jobs.join(",")], {
+  const plan = Object.values(parts)
+    .flat()
+    .filter((name) => !commands[name]);
+  const inputs = [run, folder, String(rounds), jobs.join(","), plan.join(",")];
+  execFileSync(process.execPath, [...args, ...inputs], {
     stdio: "inherit",
     // A slow CI machine has taken over seven minutes.
     timeout: 900_000,
@@ -248,18 +261,23 @@ const over = (results, limits) =>
       .map(([name]) => `${name} on ${engine}`),
   );
 
-async function check() {
+async function check(only) {
   const limits = jsonOf(list);
   const folder = mkdtempSync(join(tmpdir(), "tsdraft-speed-"));
 
   try {
     await prepare(folder);
-    const first = measure(folder);
+    const first = measure(folder, only);
     save(result, first);
 
+    const elsewhere = only
+      ? Object.values(parts)
+          .filter((group) => group !== only)
+          .flat()
+      : [];
     for (const engine of engines) {
       const unknown = Object.keys(limits[engine]).filter(
-        (name) => !first[name] && !skipped.includes(name),
+        (name) => !first[name] && !skipped.includes(name) && !elsewhere.includes(name),
       );
 
       if (unknown.length) throw new Error("No such job: " + unknown.join(", "));
@@ -323,5 +341,10 @@ function setLimits(runs) {
 const [command, ...runs] = process.argv.slice(2);
 
 if (command === "limits") setLimits(runs);
+else if (command === "part" && runs.length === 1 && Object.hasOwn(parts, runs[0]))
+  await check(parts[runs[0]]);
 else if (command === undefined) await check();
-else throw new Error("Use node blood/speed.mjs, or node blood/speed.mjs limits <run id> <run id>");
+else
+  throw new Error(
+    "Use node blood/speed.mjs [part draw|read|edit|commands | limits <run id> <run id>]",
+  );

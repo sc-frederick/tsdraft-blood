@@ -2,11 +2,12 @@
 // turns. speed.mjs prepares the folder and starts this. It starts nothing.
 //
 //   node --expose-gc --experimental-ffi blood/speed-run.mjs <folder> <rounds> [job,job]
+import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const [folder, rounds, only] = process.argv.slice(2);
+const [folder, rounds, only, plan] = process.argv.slice(2);
 const sides = ["published", "wasm", "native"];
 const load = (side, path) => import(pathToFileURL(join(folder, side, path)));
 
@@ -68,6 +69,9 @@ const jobs = {
     run: ({ api, read, edit, copy }) => api.checkEditedCopy(api.dxfEditor, bytes, read, edit, copy),
   },
 };
+
+// A new benchmark, including one with no limit yet, must run exactly once in CI.
+if (plan) assert.deepEqual(plan.split(",").sort(), Object.keys(jobs).sort());
 
 // Every order in turn, so no package always follows the same one.
 const orders = [

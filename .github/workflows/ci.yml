@@ -29,9 +29,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # .repos is the reference copy of the compiler. CI installs its pinned release.
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/.repos/
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -40,7 +46,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       # Without its ref, a job would test `blood` instead of the update.
       - run: |
-          test "$(grep -c '^ *- uses: actions/checkout@' .github/workflows/ci.yml)" = "$(grep -c '^ *ref: .*inputs.ref }}$' .github/workflows/ci.yml)"
+          test "$(grep -c '^[ -]*uses: actions/checkout@' .github/workflows/ci.yml)" = "$(grep -c '^ *ref: .*inputs.ref }}$' .github/workflows/ci.yml)"
       - run: pnpm fmt:check
       - run: pnpm lint
       - run: pnpm check
@@ -60,9 +66,7 @@ jobs:
       # are four times what they are on a faster machine.
       TSDRAFT_TIME_LIMIT_SCALE: 4
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.ref }}
+      - *checkout
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -74,9 +78,10 @@ jobs:
           node --test --test-shard=${{ matrix.shard }}/3
           --test-reporter=./scripts/test-reporter.ts
           test/*.test.ts cli/test/*.test.ts
-      - if: matrix.shard == 1
-        run: node --test --test-reporter=./scripts/test-reporter.ts test/shape-sweep/*.test.ts
+      # The second shard finishes about 90 s before the first without the sweep.
       - if: matrix.shard == 2
+        run: node --test --test-reporter=./scripts/test-reporter.ts test/shape-sweep/*.test.ts
+      - if: matrix.shard == 1
         run: pnpm test:package
 
   blood:
@@ -84,9 +89,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.ref }}
+      - *checkout
       - uses: ./.github/actions/blood
       - run: node blood/verify.mjs unit
 
@@ -99,17 +102,35 @@ jobs:
       matrix:
         artifact: [native, wasm, programs]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *checkout
+      # These three builds use only Blood. Include paths as well as contents:
+      # moving a source file can change what the compiler sees.
+      - &sources
+        id: sources
+        shell: bash
+        run: |
+          files=$(git ls-files -s -- 'blood/*.blood' blood/build.sh blood/install-toolchain.sh blood/toolchain.sha256 | shasum -a 256)
+          echo "key=$ImageOS-$ImageVersion-$RUNNER_ARCH-${files%% *}" >> "$GITHUB_OUTPUT"
+      # Always compile a toolchain update and the default branch from scratch.
+      # A successful push seeds the cache for PRs. No partial matches.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: ${{ !inputs.ref }}
+        id: archive
         with:
-          ref: ${{ inputs.ref }}
-      - uses: ./.github/actions/blood
-      - run: node blood/verify.mjs build --only ${{ matrix.artifact }}
+          key: blood-${{ matrix.artifact }}-${{ steps.sources.outputs.key }}
+          path: blood-${{ matrix.artifact }}.tgz
+      - if: &compile ${{ steps.archive.outputs.cache-hit != 'true' || github.ref == 'refs/heads/blood' }}
+        run: blood/install-toolchain.sh
       # A tar keeps the executable bits, which an artifact upload drops.
-      - run: tar -czf blood-${{ matrix.artifact }}.tgz blood/dist
+      - if: *compile
+        run: |
+          blood/build.sh ${{ matrix.artifact }}
+          tar -czf blood-${{ matrix.artifact }}.tgz blood/dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: blood-${{ matrix.artifact }}
           path: blood-${{ matrix.artifact }}.tgz
+          compression-level: 0
           if-no-files-found: error
           retention-days: 7
 
@@ -123,11 +144,14 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.ref }}
+      - *checkout
       - uses: ./.github/actions/blood
+        with:
+          # Only the first three shards compile helper programs.
+          compiler: ${{ matrix.shard != 4 }}
       - uses: ./.github/actions/blood-dist
+      # The CLI comparisons import the library by its package name, from dist/.
+      - run: pnpm build:lib
       - run: node blood/verify.mjs checks --shard ${{ matrix.shard }}/4
 
   # The library's own tests, with its public functions replaced by Blood's.
@@ -144,11 +168,14 @@ jobs:
       TSDRAFT_BACKEND: ${{ matrix.backend }}
       TSDRAFT_TIME_LIMIT_SCALE: 4
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.ref }}
+      - *checkout
       - uses: ./.github/actions/blood
+        with:
+          compiler: "false"
       - uses: ./.github/actions/blood-dist
+        with:
+          pattern: blood-${{ matrix.backend }}
+      - run: pnpm build:lib
       - if: matrix.backend == 'native'
         run: >-
           node --experimental-ffi --import ./blood/reference-tests.mjs
@@ -164,28 +191,55 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # Ours and the published package take turns in one process, so a busy or slow
-  # runner affects both. Nothing else runs in this job while it measures.
-  speed:
-    name: Speed against the published tsdraft
+  # Each comparison takes turns on its own runner, with nothing else running
+  # while it measures. A slow case retries on that same runner.
+  speed-parts:
+    name: Time ${{ matrix.part }} against the published tsdraft
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [draw, read, edit, commands]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.ref }}
+      - *checkout
       - uses: ./.github/actions/blood
+        with:
+          compiler: "false"
       - uses: ./.github/actions/blood-dist
+        with:
+          pattern: "blood-{native,wasm}"
       - run: pnpm build
-      - run: node blood/speed.mjs
+      - run: node blood/speed.mjs part ${{ matrix.part }}
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: speed
+          name: speed-${{ matrix.part }}
           path: blood/dist/speed.json
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 14
+
+  # Keep the check and the single result used by "speed.mjs limits", even
+  # when a comparison went over its limit. A missing part fails the check.
+  speed:
+    name: Speed against the published tsdraft
+    needs: speed-parts
+    if: ${{ !cancelled() && needs.speed-parts.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: speed-*
+      - run: jq -s add speed-{draw,read,edit,commands}/speed.json > speed.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: speed
+          path: speed.json
+          if-no-files-found: error
+          retention-days: 14
+      - run: test "${{ needs.speed-parts.result }}" = success
 
   package:
     name: Install the package
@@ -193,11 +247,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.ref }}
+      - *checkout
       - uses: ./.github/actions/blood
       - uses: ./.github/actions/blood-dist
+        with:
+          pattern: blood-wasm
       - run: pnpm build
       - run: node blood/check-package.mjs
       - run: node blood/check-package.mjs --native
@@ -217,11 +271,21 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     steps: &addon
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *checkout
+      - *sources
+      # Cache only the portable binary. Exercise it and pack this commit's
+      # version and notices even when the compiler inputs haven't changed.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: ${{ !inputs.ref }}
+        id: archive
         with:
-          ref: ${{ inputs.ref }}
+          key: addon-${{ matrix.runner }}-${{ steps.sources.outputs.key }}-${{ hashFiles('blood/addon.c', 'blood/build-addon.mjs', 'blood/calls.mjs', '.github/actions/blood/action.yml') }}
+          path: blood/dist/*.node
       - uses: ./.github/actions/blood
-      - run: node blood/build-addon.mjs --portable
+        with:
+          compiler: *compile
+      - if: *compile
+        run: node blood/build-addon.mjs --portable
       - run: node blood/check-addon.mjs
       - run: node blood/pack.mjs --platform
       - run: ls -l blood/dist/*.node blood/dist/*.tgz
@@ -230,6 +294,7 @@ jobs:
         with:
           name: addon-${{ matrix.runner }}
           path: addon-${{ matrix.runner }}.tgz
+          compression-level: 0
           if-no-files-found: error
           retention-days: 7
 
@@ -257,15 +322,10 @@ jobs:
     env: &installed-env
       TSDRAFT_TIME_LIMIT_SCALE: 4
     steps: &installed
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - *checkout
+      - uses: ./.github/actions/blood
         with:
-          ref: ${{ inputs.ref }}
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 26.15.1
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
+          compiler: "false"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: "{blood-wasm,addon-*}"
