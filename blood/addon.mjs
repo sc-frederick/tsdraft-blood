@@ -3,7 +3,7 @@
 import { createRequire } from "node:module";
 import { types } from "node:util";
 import { isFunction } from "../src/guards.ts";
-import { result, symbols } from "./calls.mjs";
+import { outputBuffer, result, symbols } from "./calls.mjs";
 import { holding } from "./held.mjs";
 
 export function addonEngine(path, make = (call) => call) {
@@ -18,8 +18,7 @@ export function addonEngine(path, make = (call) => call) {
   const scratch = new Uint8Array(65536);
 
   const call = holding((symbol, input, capacity, optional) => {
-    const output =
-      capacity <= scratch.length ? scratch.subarray(0, capacity) : new Uint8Array(capacity);
+    const output = outputBuffer(scratch, capacity);
 
     const data = types.isSharedArrayBuffer(input.buffer) ? new Uint8Array(input) : input;
     const written = library[symbol](data, output);

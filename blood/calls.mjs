@@ -44,6 +44,26 @@ export const symbols = [
   "tsdraft_pdf",
 ];
 
+// Only a buffer reservation before the call is safe to retry at a smaller
+// size. A renderer can itself throw a RangeError after starting work.
+export class BufferAllocationError extends RangeError {
+  constructor(capacity, message) {
+    super(message);
+    this.capacity = capacity;
+  }
+}
+
+export function outputBuffer(scratch, capacity) {
+  if (capacity <= scratch.length) return scratch.subarray(0, capacity);
+
+  try {
+    return new Uint8Array(capacity);
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    throw new BufferAllocationError(capacity, error.message);
+  }
+}
+
 export function result(symbol, output, written, optional) {
   if (written === 0 && optional) return undefined;
 

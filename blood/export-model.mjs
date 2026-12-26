@@ -1,6 +1,7 @@
 // Accept source text explicitly. A live drawing can hold getters, shared
 // records and cycles. Never serialize or cache one behind the caller's back.
 import { originalFaces } from "./paragraph-faces.mjs";
+import { BufferAllocationError } from "./calls.mjs";
 import { drawingLimit, inspectionBytes } from "./dwg-snapshot.mjs";
 import { origins } from "./origins.mjs";
 import { requestBytes } from "./response.mjs";
@@ -168,22 +169,31 @@ export function outputBytes(call, json, refs, settings, assets, options, expande
               ? 0.5
               : 1.5;
 
-  let estimate = Math.ceil(factor * header.getUint32(0, true));
+  const estimate = Math.ceil(factor * header.getUint32(0, true));
+  const overhead = 65536 + header.getUint32(8, true);
+  const size = Math.min(
+    settings.format === "pictures" ? pictureReserve : limit,
+    overhead + Math.max(expanded, estimate),
+  );
 
   // Both the SVG and its editable fragments can span the whole model.
-  // Cap the larger guess without shrinking the usual one for large reads.
+  // Keep the usual reservation if the larger guess cannot be allocated.
   if (
     settings.format === "picture" &&
     settings.layout === undefined &&
     settings.view === undefined
   ) {
-    estimate = Math.max(estimate, Math.min(2 * estimate, pictureReserve));
-  }
+    const larger = Math.min(limit, overhead + Math.min(2 * estimate, pictureReserve));
 
-  const size = Math.min(
-    settings.format === "pictures" ? pictureReserve : limit,
-    65536 + Math.max(expanded, estimate) + header.getUint32(8, true),
-  );
+    if (larger > size) {
+      try {
+        return requestBytes(call, "tsdraft_output", input, larger, limit);
+      } catch (error) {
+        // A failed exact-size retry has a different capacity.
+        if (!(error instanceof BufferAllocationError) || error.capacity !== larger) throw error;
+      }
+    }
+  }
 
   return requestBytes(call, "tsdraft_output", input, size, limit);
 }

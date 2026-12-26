@@ -1,5 +1,5 @@
 // Internal to the package. Only wasm.mjs is a public entry.
-import { result, symbols } from "./calls.mjs";
+import { BufferAllocationError, result, symbols } from "./calls.mjs";
 import { holding } from "./held.mjs";
 
 // The instance owns a reusable pair of page buffers. Larger requests are
@@ -21,7 +21,7 @@ export function callerOf(wasm) {
     if (size > 0xffffffff) throw new RangeError("Request exceeds WebAssembly address space");
     const ptr = size <= scratchSize ? scratch : wasm.blood_alloc(size, 16) >>> 0;
 
-    if (!ptr) throw new RangeError("Cannot allocate Blood buffers");
+    if (!ptr) throw new BufferAllocationError(capacity, "Cannot allocate Blood buffers");
 
     try {
       const out = ptr + input.length;
