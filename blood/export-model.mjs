@@ -1,7 +1,7 @@
 // Accept source text explicitly. A live drawing can hold getters, shared
 // records and cycles. Never serialize or cache one behind the caller's back.
 import { originalFaces } from "./paragraph-faces.mjs";
-import { BufferAllocationError } from "./calls.mjs";
+import { failedAllocations } from "./calls.mjs";
 import { drawingLimit, inspectionBytes } from "./dwg-snapshot.mjs";
 import { origins } from "./origins.mjs";
 import { requestBytes } from "./response.mjs";
@@ -192,7 +192,7 @@ export function outputBytes(call, json, refs, settings, assets, options, expande
         return requestBytes(call, "tsdraft_output", input, larger, limit);
       } catch (error) {
         // A failed exact-size retry has a different capacity.
-        if (!(error instanceof BufferAllocationError) || error.capacity !== larger) throw error;
+        if (failedAllocations.get(error) !== larger) throw error;
       }
     }
   }

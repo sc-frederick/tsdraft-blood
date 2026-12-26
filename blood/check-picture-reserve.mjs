@@ -68,6 +68,15 @@ assert.equal(constrained.calls[0].written, 4);
 
 assert.deepEqual(constrained.calls[1], { length, capacity: written, written });
 
+// If neither size fits, callers still receive the ordinary allocation error.
+await assert.rejects(
+  draw(model, 65536),
+  (error) =>
+    error.constructor === RangeError &&
+    error.message === "Cannot allocate Blood buffers" &&
+    JSON.stringify(error) === "{}",
+);
+
 // Keep the usual estimate on small models. Repeated blocks can still
 // require an exact retry even without a memory limit.
 const repeat = await fins();
