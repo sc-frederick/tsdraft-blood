@@ -177,10 +177,11 @@ export function outputBytes(call, json, refs, settings, assets, options, expande
     overhead + Math.max(expanded, estimate),
   );
 
-  // Both the SVG and its editable fragments can span the whole model.
-  // Keep the usual reservation if the larger guess cannot be allocated.
+  // A large picture can repeat the whole model in the SVG and the editable
+  // fragments. Doubling smaller buffers costs more on repeated single-pass draws.
   if (
     settings.format === "picture" &&
+    estimate >= 8 * 1024 * 1024 &&
     settings.layout === undefined &&
     settings.view === undefined
   ) {
