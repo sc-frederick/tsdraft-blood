@@ -83,13 +83,33 @@ function copyAdapters(stage) {
 // the entry. A process that needs a call Blood overrides keeps the entry, except the plotter.
 function importParts(stage, overrides) {
   const cli = join(stage, "cli/dist");
-  const entry = readFileSync(join(stage, "dist/index.js"), "utf8");
+  const dist = join(stage, "dist");
+  const entry = readFileSync(join(dist, "index.js"), "utf8");
   const modules = new Map();
 
   for (const [, names, from] of entry.matchAll(/^export \{([^}]*)\} from "\.\/([^"]+)";/gm)) {
     for (const name of names.split(",").map((text) => text.trim()))
       if (name) modules.set(name.split(" as ").at(-1), { from, name: name.split(" as ")[0] });
   }
+
+  // The parent reports a sheet's PDF faces even when no PDF was requested. Importing pdf.js
+  // for those two calls would also load the SVG writer before the build process could start.
+  // Keep the font table and the TrueType reader shared with the rest of the command.
+  const faces = ["boldFontKey", "pdfFace"];
+  const report = "command-fonts.js";
+
+  buildSync({
+    absWorkingDir: dist,
+    stdin: { contents: `export { ${faces.join(", ")} } from "./pdf.js";`, resolveDir: dist },
+    bundle: true,
+    format: "esm",
+    platform: "node",
+    target: "node22",
+    external: ["./fonts.js", "./guards.js", "./truetype.js"],
+    outfile: report,
+  });
+
+  for (const name of faces) modules.set(name, { from: report, name });
 
   for (const file of globSync("**/*.js", { cwd: cli })) {
     const path = join(cli, file);
