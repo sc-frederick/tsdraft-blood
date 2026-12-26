@@ -46,7 +46,10 @@ try {
   // A writer bundled into the helper never appears as a separate import.
   const size = (name) => statSync(join(folder, "package", "dist", name)).size;
 
-  assert.ok(size("command-fonts.js") < size("pdf.js"), "Font helpers grew as large as the PDF writer");
+  assert.ok(
+    size("command-fonts.js") < size("pdf.js"),
+    "Font helpers grew as large as the PDF writer",
+  );
 
   const reference = await import("../cli/dist/fonts.js");
 
