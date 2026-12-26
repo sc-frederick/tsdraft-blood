@@ -10,6 +10,7 @@ import { isBoolean, isRecord, isString } from "../src/guards.ts";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const limit = 256 * 1024 * 1024;
+const pictureReserve = 32 * 1024 * 1024;
 
 // Decode only when the host renderer is needed. The native path gets each
 // source as supplied, without a JS base64 decode and a second encode.
@@ -167,11 +168,21 @@ export function outputBytes(call, json, refs, settings, assets, options, expande
               ? 0.5
               : 1.5;
 
+  let estimate = Math.ceil(factor * header.getUint32(0, true));
+
+  // Both the SVG and its editable fragments can span the whole model.
+  // Cap the larger guess without shrinking the usual one for large reads.
+  if (
+    settings.format === "picture" &&
+    settings.layout === undefined &&
+    settings.view === undefined
+  ) {
+    estimate = Math.max(estimate, Math.min(2 * estimate, pictureReserve));
+  }
+
   const size = Math.min(
-    settings.format === "pictures" ? 32 * 1024 * 1024 : limit,
-    65536 +
-      Math.max(expanded, Math.ceil(factor * header.getUint32(0, true))) +
-      header.getUint32(8, true),
+    settings.format === "pictures" ? pictureReserve : limit,
+    65536 + Math.max(expanded, estimate) + header.getUint32(8, true),
   );
 
   return requestBytes(call, "tsdraft_output", input, size, limit);
