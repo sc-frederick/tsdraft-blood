@@ -226,7 +226,9 @@ function measureLibrary(folder, jobs) {
   const plan = Object.values(parts)
     .flat()
     .filter((name) => !commands[name]);
+
   const inputs = [run, folder, String(rounds), jobs.join(","), plan.join(",")];
+
   execFileSync(process.execPath, [...args, ...inputs], {
     stdio: "inherit",
     // A slow CI machine has taken over seven minutes.
@@ -275,6 +277,7 @@ async function check(only) {
           .filter((group) => group !== only)
           .flat()
       : [];
+
     for (const engine of engines) {
       const unknown = Object.keys(limits[engine]).filter(
         (name) => !first[name] && !skipped.includes(name) && !elsewhere.includes(name),

@@ -1,7 +1,7 @@
 // Time each job on the permit set with every package in one process, taking
 // turns. speed.mjs prepares the folder and starts this. It starts nothing.
 //
-//   node --expose-gc --experimental-ffi blood/speed-run.mjs <folder> <rounds> [job,job]
+//   node --expose-gc --experimental-ffi blood/speed-run.mjs <folder> <rounds> [job,job] [all-jobs]
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";

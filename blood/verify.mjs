@@ -148,10 +148,11 @@ function build() {
 }
 
 function comparisons() {
-  // The engine check took 131 s in CI. Deal the other 58 among the first
-  // three runners (144, 145 and 134 s), leaving the fourth to the engine.
+  // The engine check took 131 s in CI. The other 58 checks split three
+  // ways in their current order add up to 144, 145 and 134 s.
   if (shards === 4) {
     if (shard === 4) return [engine];
+
     return checks.filter((check) => check !== engine).filter((_, i) => i % 3 === shard - 1);
   }
 
