@@ -23,6 +23,7 @@ async function draw(json, limit = Infinity) {
   const wasm = instance.exports;
   const calls = [];
   let refused = 0;
+
   const call = callerOf({
     ...wasm,
     blood_alloc(size, alignment) {
@@ -38,6 +39,7 @@ async function draw(json, limit = Infinity) {
       return written;
     },
   });
+
   const picture = createAdapters(call).readPictureJSON(json);
   assert.deepEqual(picture, readPicture(JSON.parse(json)));
 
@@ -47,21 +49,31 @@ async function draw(json, limit = Infinity) {
 // Both the SVG and the editable pieces fit in one request.
 const model = await fins(16);
 const { calls } = await draw(model);
+
 assert.equal(calls.length, 1);
+
 assert.ok(calls[0].written > 4);
 
 // Only the larger guess is refused. The ordinary size gets a four-byte
 // length, then the exact response still fits in the available memory.
 const { length, written } = calls[0];
 const small = await draw(model, length + written);
+
 assert.equal(small.refused, 1);
+
 assert.equal(small.calls.length, 2);
+
 assert.equal(small.calls[0].written, 4);
+
 assert.deepEqual(small.calls[1], { length, capacity: written, written });
 
 // A denser drawing still needs an exact retry without a memory limit.
 const dense = await draw(await fins(24));
+
 assert.equal(dense.calls.length, 2);
+
 assert.equal(dense.calls[0].written, 4);
+
 assert.equal(dense.calls[1].capacity, dense.calls[1].written);
+
 console.log("Matched full-model pictures with one render, limited memory and an exact retry.");

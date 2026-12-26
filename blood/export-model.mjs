@@ -171,6 +171,7 @@ export function outputBytes(call, json, refs, settings, assets, options, expande
 
   const estimate = Math.ceil(factor * header.getUint32(0, true));
   const overhead = 65536 + header.getUint32(8, true);
+
   const size = Math.min(
     settings.format === "pictures" ? pictureReserve : limit,
     overhead + Math.max(expanded, estimate),
