@@ -388,12 +388,10 @@ function roughBox(
       walk(block, m);
     } else {
       const flat = flatOf(block);
-
-      // No corners to transform. Multiplying the empty box's infinities by a
-      // zero matrix entry would put NaN into the whole drawing's extents.
-      if (flat.box[0] === Infinity) return;
       const box = empty();
-      mapBox(box, flat.box, m);
+
+      // A block that draws nothing has no corners to map.
+      if (flat.box[0] !== Infinity) mapBox(box, flat.box, m);
 
       const slack =
         flat.depth > 0 ? ROUNDING * (6 * flat.depth + 9) * (stretch(m) * flat.size + reach(m)) : 0;
