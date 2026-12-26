@@ -1014,6 +1014,36 @@ test("an unfinished layout leaves its AUDIT name free", () => {
   );
 });
 
+test("a layout replaced while reading sheet options leaves its AUDIT name free", () => {
+  // Layout lookup folds the Georgian capital to its small letter. AUDIT
+  // keeps them apart, but takes the sharp s and ss for one.
+  for (const stop of [false, true]) {
+    const d = createDrawing({ standard });
+
+    const options = {
+      get sheetFormat(): "arch-d" {
+        if (!d.build().layouts) d.layout("\u10a0ß", () => {});
+
+        return "arch-d";
+      },
+    };
+
+    const draw = () =>
+      d.layout("\u2d00ß", options, () => {
+        if (stop) throw new Error("Layout unfinished");
+      });
+
+    if (stop) assert.throws(draw, /Layout unfinished/);
+    else draw();
+
+    d.layout("\u10a0ss", () => {});
+    assert.deepEqual(
+      d.build().layouts?.map((sheet) => sheet.name),
+      stop ? ["\u10a0ss"] : ["\u2d00ß", "\u10a0ss"],
+    );
+  }
+});
+
 test("a failed layout releases only the view ids its viewports took", () => {
   const d = createDrawing({ units: "ft", standard });
   const plan = d.view("plan", { scale: "1in-10ft" });

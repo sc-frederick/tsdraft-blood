@@ -7970,6 +7970,12 @@ export class DrawingBuilder<
       throw located(thrown, DrawingBuilder.prototype.layout, { layout: requested });
     }
 
+    // An option getter could have drawn a layout with this key since the
+    // name check. Replacing it also releases its spelling under AUDIT.
+    const replaced = this.#layouts.get(key);
+
+    if (replaced) this.#layoutsAudited?.delete(layerAuditKey(replaced.name));
+
     // The name is taken while the layout is drawn, and its place among the tabs is kept.
     this.#layouts.set(key, undefined);
     const previous = this.#current;
