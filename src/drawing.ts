@@ -7835,6 +7835,7 @@ export class DrawingBuilder<
     let open: OpenLayout;
     let key: string;
     let audit: string | undefined;
+    let replacedAudit: string | undefined;
     const taken: string[] = [];
 
     try {
@@ -7904,6 +7905,12 @@ export class DrawingBuilder<
           fail("sheet-per-file", DRAWN.secondLayout);
         }
 
+        // An option getter could have drawn a layout with this key since
+        // the name check. Read its name before checking AUDIT as usual.
+        const replaced = this.#layouts.get(key);
+
+        if (replaced) replacedAudit = layerAuditKey(replaced.name);
+
         // The leading CAD app keeps two layouts apart whose names only its AUDIT takes for one, and
         // the record of each one's sheet format would have one key for the two.
         audit = layerAuditKey(requested);
@@ -7970,11 +7977,8 @@ export class DrawingBuilder<
       throw located(thrown, DrawingBuilder.prototype.layout, { layout: requested });
     }
 
-    // An option getter could have drawn a layout with this key since the
-    // name check. Replacing it also releases its spelling under AUDIT.
-    const replaced = this.#layouts.get(key);
-
-    if (replaced) this.#layoutsAudited?.delete(layerAuditKey(replaced.name));
+    // Only now does the new layout displace the old one.
+    if (replacedAudit !== undefined) this.#layoutsAudited?.delete(replacedAudit);
 
     // The name is taken while the layout is drawn, and its place among the tabs is kept.
     this.#layouts.set(key, undefined);
