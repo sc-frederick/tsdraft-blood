@@ -51,6 +51,10 @@ Many comparisons ask Blood alone, with no TypeScript to fall back on. They run
 `read-dwg`, `lint`, `write`, `plot`, `edit-dxf` and so on. `build.sh programs` builds it.
 It is for the checks only, and no package has it.
 
+[check-worker.mjs](check-worker.mjs) runs the npm command's own steps on whole files:
+renders, edit previews, `shows` and writes, with TypeScript, the native library and Wasm.
+It fails if Blood hands back work that the check doesn't list.
+
 To run the upstream library tests with the public imports redirected to
 Wasm, use the following command. Prefix it with `TSDRAFT_BACKEND=native`
 for native. Direct internal imports keep using the reference implementation.
