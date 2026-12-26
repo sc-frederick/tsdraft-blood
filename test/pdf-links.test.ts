@@ -58,6 +58,52 @@ test("sheet.link keeps each link on its layout, and JSON keeps them", () => {
   assert.deepEqual(lint(drawing), []);
 });
 
+test("sheet.link finds only entities already drawn on this sheet and keeps their spelling", () => {
+  const d = createDrawing();
+  const paper = { paper: "ARCH D" } as const;
+  const target = { layout: "A" };
+  d.line([1, 1], [2, 2], { id: "model" });
+  d.layout("A", paper, (sheet) => {
+    d.text([1, 1], "Index", { height: 0.25, id: "Index" });
+    sheet.link("index", target);
+    sheet.viewport([2, 2], 5, 5, { center: [1, 1], ratio: 12, id: "view" });
+
+    for (const id of ["model", "view", "detail"]) {
+      assert.throws(() => sheet.link(id, target), /which is not drawn/);
+    }
+
+    d.text([1, 2], "Detail", { height: 0.25, id: "Detail" });
+    sheet.link("DETAIL", target).link("INDEX", target);
+  });
+  d.layout("B", paper, (sheet) => {
+    assert.throws(() => sheet.link("Index", target), /which is not drawn/);
+  });
+  assert.deepEqual(
+    d.build().layouts![0]!.links!.map((link) => link.at),
+    ["Index", "Detail", "Index"],
+  );
+});
+
+test("a link on an interrupted sheet cannot supply an id when the sheet is drawn again", () => {
+  const d = createDrawing();
+  const target = { layout: "A" };
+  assert.throws(
+    () =>
+      d.layout("A", { paper: "ARCH D" }, (sheet) => {
+        d.line([1, 1], [2, 2], { id: "Key" });
+        sheet.link("key", target);
+        throw new Error("Interrupted");
+      }),
+    /Interrupted/,
+  );
+  d.layout("A", { paper: "ARCH D" }, (sheet) => {
+    assert.throws(() => sheet.link("Key", target), /which is not drawn/);
+    d.line([2, 2], [3, 3], { id: "KEY" });
+    sheet.link("key", target);
+  });
+  assert.deepEqual(d.build().layouts![0]!.links, [{ at: "KEY", layout: "A" }]);
+});
+
 test("sheet.link refuses a link it cannot make, at the call", () => {
   const refused = (draw: (link: (...args: readonly unknown[]) => void) => void): string => {
     try {
