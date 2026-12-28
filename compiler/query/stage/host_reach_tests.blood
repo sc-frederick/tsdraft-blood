@@ -620,6 +620,54 @@ priv fn hr_rejected_wiring(cs: QuerySession, item_suffix: str) -> bool fails { b
     false
 }
 
+priv fn hr_rejected_untrusted_std(cs: QuerySession, item_suffix: str, callee: str) -> bool fails { blood_core.ReadFault } {
+    let needle = if callee == "" {
+        "belongs to an untrusted `std` package"
+    } else {
+        "`${callee}` belongs to an untrusted `std` package"
+    }
+    for issue in cs.result.issues {
+        if issue.blocked { continue }
+        let fault = decode_answer<blood.drive_core.Fault>(issue.fault)?
+        if fault.item.ends_with(item_suffix) && fault.why is .Rejected { diags } &&
+            diags.len() == 1u64 && diags[0].code is .UndeclaredDep &&
+            diags[0].args.len() != 0 && diags[0].args[0] is .Word { text } &&
+            text.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+/// Direct `Access`-stage check that `body_check_std_reach` and `body_check_value_call_reach`
+/// treat `std.sys.leaky_no_need` as a trusted bridge only under `PackageTrust.Std`.
+priv fn hr_std_reach_for_trust(trust: blood.PackageTrust) -> (bool, bool) fails { blood_core.ReadFault } {
+    let ext_id = blood_core.DefId { hi: 972u64, lo: 1u64 }
+    let std_id = blood_core.DefId { hi: 972u64, lo: 2u64 }
+    let std_row = spine_row(as_lineage(std_id), default_call_fn_node(blood.TY_ZERO))
+    let env = blood.Sigs { lineages: [], slot: [0u32], defs: [], sigs: [], edges: [] }
+    let _ = env.push_row(std_row.def_hash, .Definition { hi: std_id.hi, lo: std_id.lo }, std_row.sig, [])
+    let tape = HrNoBindTape {
+        metas: [("std", hr_pkg_meta("std", trust, false)), ("ext", hr_pkg_meta("ext", .User, true))],
+        bindings: [
+            (ext_id, blood_core.DefName { pkg: "ext", ns: "ext", label: "get_pid" }),
+            (std_id, blood_core.DefName { pkg: "std", ns: "std.sys", label: "leaky_no_need" }),
+        ],
+    }
+    let facts = blood.own.empty_sig(0u32)
+    facts.host_reach = blood.Cap.Ffi.bit()
+    let cache = Map.new<str, PackageGrant>()
+    let direct = body_check_std_reach(mut tape, ext_id, env, Map.new(), [.Some(facts)], 255u8, mut cache)? is .Some
+    let reach = Map.new<u32, u32>()
+    reach.insert(0u32, blood.Cap.Ffi.bit())
+    let loans = ValueCallLoans {
+        owners: [ValueCallOwner { row: 1u32, id: ext_id, granted: 0u32, callees: [0u32] }],
+        reach,
+    }
+    let value_call = body_check_value_call_reach(mut tape, ext_id, env, loans, 255u8)? is .Some
+    (direct, value_call)
+}
+
 priv fn hr_rejected_wiring_access(cs: QuerySession, item_suffix: str) -> bool fails { blood_core.ReadFault } {
     for issue in cs.result.issues {
         if issue.blocked { continue }
@@ -1393,13 +1441,41 @@ test "host_reach: scoped and parallel closures inherit outer System* bridge caps
                 ("pure_lazy_esc", .Std, "app.esc", "namespace app; pub fn esc() -> u64 { provide { std.sys.PureNet } { provide { std.sys.LazyNeedNetBundle } { provide { std.sys.Net.Live } { 1u64 } } } }"),
                 ("lazy_net_esc", .Std, "app.esc", "namespace app; pub fn esc() -> u64 { provide { std.sys.LazyNetBundle } { provide { std.sys.Net.Live } { 1u64 } } }"),
                 ("user_net", .Std, "app.main", "namespace app; pub layer UserNet: std.sys.Net { fn open() -> u64 { 0u64 } } pub fn main() { let _ = provide { app.UserNet } { std.sys.run_scoped(|| -> u64 { provide { std.sys.NeedNet } { 1u64 } }) } }"),
-                ("unvouched_std", .User, "app.main", "namespace app; pub fn main() { let _ = provide { std.sys.Net.Live } { std.sys.run_scoped(|| -> u64 { provide { std.sys.NeedNet } { 1u64 } }) } }"),
             ]
             for (tag, trust, root, src) in reject_cases {
                 let (cs_r, _) = hr_check("r3-rej-${tag}", trust, caps_all, src, [root.clone()])?
                 defer cs_r.close()
                 assert hr_rejected_wiring(cs_r, root)?
             }
+
+            // Cross-package use of unvouched `std` is rejected earlier as `UndeclaredDep`;
+            // verify `body_provide_outer_avail` also drops outer bridge caps when `std` is `.User`.
+            let unv_src = "namespace app; pub fn main() { let _ = provide { std.sys.Net.Live } { std.sys.run_scoped(|| -> u64 { provide { std.sys.NeedNet } { 1u64 } }) } }"
+            let (cs_unv, _) = hr_check("r3-rej-unvouched_std", .User, caps_all, unv_src, ["app.main"])?
+            defer cs_unv.close()
+            assert hr_rejected_untrusted_std(cs_unv, "app.main", "")?
+            assert !hr_rejected_wiring(cs_unv, "app.main")?
+            let sched = blood.Cap.Scheduler.bit()
+            let layer_id = blood_core.DefId { hi: 973u64, lo: 1u64 }
+            let svc_id = blood_core.DefId { hi: 973u64, lo: 2u64 }
+            let layer_row = spine_row(as_lineage(layer_id), .Layer {
+                services: [blood.SlotPath { slots: [0u16] }], self_ty: .None, params: [], needs: [], ambient_caps: sched,
+            })
+            let svc_row = spine_row(as_lineage(svc_id), .Service {
+                origin: blood.STD_SYS_THREADS_ORIGIN, ops: [], foreign: false,
+            })
+            let oenv = blood.Sigs { lineages: [], slot: [0u32], defs: [], sigs: [], edges: [] }
+            let _ = oenv.push_row(layer_row.def_hash, .Definition { hi: layer_id.hi, lo: layer_id.lo }, layer_row.sig, [.Some(1u32)])
+            let _ = oenv.push_row(svc_row.def_hash, .Definition { hi: svc_id.hi, lo: svc_id.lo }, svc_row.sig, [])
+            let opc = blood.ProvideCheck {
+                at: .Whole, avail: 0u32, ceiling: sched, in_plain_fn: false, is_parallel: false,
+                outer: [blood.ProvideGrant { path: blood.SlotPath { slots: [0u16] }, caps: sched }],
+            }
+            let obind: Vec<(blood_core.DefId, blood_core.DefName)> = [(layer_id, blood_core.DefName { pkg: "std", ns: "std.sys.Threads", label: "Live" })]
+            let t_std = HrNoBindTape { metas: [("std", hr_pkg_meta("std", .Std, false))], bindings: obind.clone() }
+            let t_usr = HrNoBindTape { metas: [("std", hr_pkg_meta("std", .User, false))], bindings: obind }
+            assert body_provide_outer_avail(mut t_std, oenv, [.None], 99u32, 0u32, 0u32, opc)? == sched
+            assert body_provide_outer_avail(mut t_usr, oenv, [.None], 99u32, 0u32, 0u32, opc)? == 0u32
         }
     }
 }
@@ -1901,9 +1977,10 @@ test "host_reach: RT_HELPERS rt_host_reach_boundary_label delegates process boun
         "str_free_val", "str_clone_val", "str_slice_v2", "slab_free",
     ]
     let expected_process_only: [str; 2] = ["rt_alloc", "rt_free"]
-    let expected_denied: [str; 8] = [
+    let expected_denied: [str; 12] = [
         "arg_at", "wall_ns", "print_f64", "print_i64", "print_str", "print_u64",
         "str_equal", "str_utf8_valid",
+        "task_box_open", "task_box_handoff", "task_box_finish", "task_box_release",
     ]
     let helper_boundaries: u64 = 0
     let admitted: u64 = 0
@@ -1924,10 +2001,10 @@ test "host_reach: RT_HELPERS rt_host_reach_boundary_label delegates process boun
     }
     assert expected_need_allowed.len() == 24u64
     assert expected_process_only.len() == 2u64
-    assert expected_denied.len() == 8u64
+    assert expected_denied.len() == 12u64
     assert helper_boundaries == 24u64
     assert admitted == 26u64
-    assert denied == 8u64
+    assert denied == 12u64
     for label in ["arg_at", "wall_ns", "print_str", "print_f64", "print_i64", "print_u64", "str_equal", "str_utf8_valid"] {
         assert !rt_host_reach_boundary_label(label)
     }
@@ -2075,7 +2152,141 @@ pub fn use_lazy_pure() -> u64 needs { std.sys.Fs } { provide { std.sys.PureBundl
     assert hr_takes_machine_inconsistent(mut tape, def_env, ext_pc, 0u64, 1u32)
 }
 
-priv struct HrNoBindTape {}
+priv fn hr_pkg_meta(root: str, trust: blood.PackageTrust, is_external: bool) -> blood.PkgMeta {
+    blood.PkgMeta { id: blood.PackageId.of_root(root), root: root.clone(), entry: "", trust, allow_ffi: false, is_external }
+}
+
+test "body_binding_is_trusted_bridge and qt_pkg_trust accept vouched compiler subpackages only" {
+    let mismatch = blood.PkgMeta { id: blood.PackageId.of_root("pkg/evil"), root: "compiler/host", entry: "", trust: .Compiler, allow_ffi: false }
+    let tape = HrNoBindTape {
+        metas: [
+            ("blood", hr_pkg_meta("compiler", .Compiler, false)),
+            ("blood.host", hr_pkg_meta("compiler/host", .Compiler, false)),
+            ("unvouched", hr_pkg_meta("compiler/host", .User, false)),
+            ("ext", hr_pkg_meta("compiler/host", .Compiler, true)),
+            ("evil", hr_pkg_meta("pkg/evil", .Compiler, false)),
+            ("escape", hr_pkg_meta("compiler/../pkg/evil", .Compiler, false)),
+            ("empty", hr_pkg_meta("", .Compiler, false)),
+            ("mismatch", mismatch),
+        ],
+    }
+    assert body_binding_is_trusted_bridge(mut tape, blood_core.DefName { pkg: "blood", ns: "blood.drive", label: "Host" }, "blood.drive.Host")?
+    assert body_binding_is_trusted_bridge(mut tape, blood_core.DefName { pkg: "blood.host", ns: "blood.host", label: "Host" }, "blood.host.Host")?
+    assert !body_binding_is_trusted_bridge(mut tape, blood_core.DefName { pkg: "blood.host", ns: "std.os", label: "Host" }, "std.os.Host")?
+    for bad in ["", "missing", "unvouched", "ext", "evil", "escape", "empty", "mismatch"] {
+        assert !body_binding_is_trusted_bridge(mut tape, blood_core.DefName { pkg: bad.clone(), ns: "blood.host", label: "Host" }, "blood.host.Host")?
+    }
+    assert qt_pkg_trust(.Some(hr_pkg_meta("compiler/host", .Compiler, false))) is .Compiler
+    assert qt_pkg_trust(.Some(hr_pkg_meta("pkg/evil", .Compiler, false))) is .User
+    assert qt_pkg_trust(.Some(hr_pkg_meta("compiler/host", .Compiler, true))) is .User
+    assert qt_pkg_trust(.Some(hr_pkg_meta("", .Compiler, false))) is .User
+    assert qt_own_trust(.Compiler, .Some(hr_pkg_meta("compiler/host", .Compiler, false))) is .Compiler
+    assert qt_own_trust(.Compiler, .Some(hr_pkg_meta("compiler/host", .User, false))) is .User
+    assert qt_own_trust(.Compiler, .Some(hr_pkg_meta("compiler/host", .Compiler, true))) is .User
+    assert qt_own_trust(.Compiler, .Some(hr_pkg_meta("std", .Std, false))) is .User
+    assert qt_own_trust(.Compiler, .None) is .User
+    assert qt_own_trust(.Std, .None) is .Std
+
+    // dep_item_ffi_granted and qt_types_bind_env both reject unvouched compiler/, mismatched id,
+    // and unclean roots while keeping a clean ordinary User FFI dependency.
+    let ok_m = blood.PkgMeta { allow_ffi: true, ..hr_pkg_meta("pkg/ok", .User, false) }
+    let sub_m = blood.PkgMeta { allow_ffi: true, ..hr_pkg_meta("compiler/host", .User, false) }
+    let mis_m = blood.PkgMeta { id: blood.PackageId.of_root("compiler/other"), root: "pkg/ok", entry: "", trust: .User, allow_ffi: true }
+    let dotdot_m = blood.PkgMeta { allow_ffi: true, ..hr_pkg_meta("compiler/a/../b", .User, false) }
+    let dot_m = blood.PkgMeta { allow_ffi: true, ..hr_pkg_meta("./compiler", .User, false) }
+    let app_m = blood.PkgMeta {
+        allow_ffi_deps: [ok_m.id, sub_m.id, mis_m.id, dotdot_m.id, dot_m.id],
+        is_root: true,
+        ..hr_pkg_meta("app", .User, false)
+    }
+    let ffi_tape = HrNoBindTape {
+        metas: [
+            ("ok", ok_m.clone()), ("sub", sub_m), ("mis", mis_m), ("dotdot", dotdot_m), ("dot", dot_m),
+        ],
+        bindings: [
+            (blood_core.DefId { hi: 1, lo: 1 }, blood_core.DefName { pkg: "ok", ns: "ok", label: "Raw" }),
+            (blood_core.DefId { hi: 1, lo: 2 }, blood_core.DefName { pkg: "sub", ns: "sub", label: "Raw" }),
+            (blood_core.DefId { hi: 1, lo: 3 }, blood_core.DefName { pkg: "mis", ns: "mis", label: "Raw" }),
+            (blood_core.DefId { hi: 1, lo: 4 }, blood_core.DefName { pkg: "dotdot", ns: "dd", label: "Raw" }),
+            (blood_core.DefId { hi: 1, lo: 5 }, blood_core.DefName { pkg: "dot", ns: "dt", label: "Raw" }),
+        ],
+    }
+    assert dep_item_ffi_granted(mut ffi_tape, app_m, "app", blood_core.DefId { hi: 1, lo: 1 })?
+    for lo in [2u64, 3u64, 4u64, 5u64] {
+        assert !dep_item_ffi_granted(mut ffi_tape, app_m, "app", blood_core.DefId { hi: 1, lo })?
+    }
+    let home = QtHome {
+        id: blood_core.DefId { hi: 1, lo: 0 },
+        name: blood_core.DefName { pkg: "app", ns: "app", label: "main" },
+        visibility: .Public,
+        meta: .Some(app_m),
+        trust: .User,
+        expanded: false,
+        row: 0u32,
+        body_kind: .None,
+    }
+    let sigs = blood.Sigs {
+        lineages: [blood.DefSubject.Definition { hi: 1, lo } for lo in [0u64, 1u64, 2u64, 3u64, 4u64, 5u64]],
+        slot: [], defs: [], sigs: [], edges: [],
+    }
+    let bound = qt_types_bind_env(mut ffi_tape, home, mut sigs)?
+    assert bound.ffi_pkgs == [ok_m.id]
+}
+
+priv fn hr_compiler_pin_clean(tag: str, pin: Option<blood.PkgMeta>, pkg: str = "blood.host") -> bool needs { std.sys.Fs, std.sys.Process } fails { QueryFault, blood.store_v2.DiskFault, std.sys.IoError, blood.drive.ImportFault, std.NotFound } {
+    let store = "/hr-cpin-s-${tag}"
+    let cache = "/hr-cpin-c-${tag}"
+    std.sys.Fs.make_dir_all(cache)?
+    let cuts = blood.store_v2.Cuts {}
+    blood.store_v2.initialize(store, IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+    let owner = blood.store_v2.recover_tip(store)?
+    let std_pkg = blood.PkgMeta { allow_ffi: true, ..hr_pkg_meta("std", .Std, false) }
+    let sub_pkg = hr_pkg_meta("compiler/host", .Compiler, false)
+    let names = Map.new<blood.PackageId, str>()
+    names.insert(std_pkg.id, "std")
+    names.insert(sub_pkg.id, pkg.clone())
+    let delta = blood.ingest.IngestDelta {
+        pkgs: [std_pkg.clone(), sub_pkg],
+        ops: [
+            .Upsert { unit: blood.ingest.SourceUnit { path: "std/os.blood", batch: "std", text: "namespace std.os; pub extern service Libc { fn ping() -> u64 = \"hr_ping\"; }\n" } },
+            .Upsert { unit: blood.ingest.SourceUnit { path: "compiler/host/lib.blood", batch: "blood.host", text: "namespace blood.host; pub fn f() -> u64 { provide { std.os.Libc } { std.os.Libc.ping() } }\n" } },
+        ],
+    }
+    let registry: Vec<blood.drive.V2Decl> = []
+    let sites = blood.drive.ImportSites {}
+    let edits = blood.drive.import_query_edits(mut owner, blood.drive.QueryStd {}, delta, .WhenClean, [], 1, names, mut registry, mut sites)?
+    let _ = ingest_k2(mut owner, move edits)?
+    let target = for entry in owner.admit_catalog()? {
+        if blood.ingest.vis_label(display_name(entry.name)) == "blood.host.f" { break Option.Some(entry.id) }
+    } else { Option<blood_core.DefId>.None }
+    let id = target ?? fail std.NotFound {}
+    let req = cutoff_request()
+    req.cache_dir = cache
+    req.scope = .Roots([member_product(id, .Check)])
+    req.index = .Selection
+    req.workers = 1
+    req.parameters.insert(pkg_meta_key("std"), blood_core.packed(std_pkg))
+    if pin is .Some(m) { req.parameters.insert(pkg_meta_key(pkg), blood_core.packed(m)) }
+    let cs = QuerySession.check(move owner, req)?
+    defer cs.close()
+    cs.is_clean()
+}
+
+test "qt_types_start downgrades stored Compiler trust when pinned pkg_meta is absent or invalid" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            assert hr_compiler_pin_clean("ok", .Some(hr_pkg_meta("compiler/host", .Compiler, false)))?
+            assert !hr_compiler_pin_clean("user", .Some(hr_pkg_meta("compiler/host", .User, false)))?
+            assert !hr_compiler_pin_clean("ext", .Some(hr_pkg_meta("compiler/host", .Compiler, true)))?
+            assert !hr_compiler_pin_clean("none", .None, "compiler")?
+        }
+    }
+}
+
+priv struct HrNoBindTape {
+    priv metas: Vec<(str, blood.PkgMeta)> = []
+    priv bindings: Vec<(blood_core.DefId, blood_core.DefName)> = []
+}
 
 impl blood_core.Reads for HrNoBindTape {
     fn observe(mut ctx: Self, selector: blood_core.Selector) -> Option<blood_core.Answer> fails { blood_core.ReadFault } { let _ = selector; fail blood_core.ReadFault.Unavailable }
@@ -2085,7 +2296,7 @@ impl blood_core.Reads for HrNoBindTape {
 
 impl FrontReads for HrNoBindTape {
     fn joint(mut ctx: Self) -> bool { false }
-    fn follow_calls(mut ctx: Self, budget: u64) { let _ = budget }
+    fn follow_calls(mut ctx: Self, budget: u64, _target_mask: u8) { let _ = budget }
     fn direct_unit(mut ctx: Self, _id: blood.link.UnitId, _dec: blood.link.DecodedClosed, _steps: compiler.StepCount, _opts: blood.link.UnitDirectOptions, move _env: blood.link.DirectEmitEnv) -> compiler.UnitInput fails { std.Malformed, compiler.BodyGap } {
         fail compiler.BodyGap { reason: "HrNoBindTape" }
     }
@@ -2098,9 +2309,19 @@ impl FrontReads for HrNoBindTape {
     fn shared_row(mut ctx: Self, id: blood_core.DefId, want: SharedRowUse) -> Option<SharedSigRow> fails { blood_core.ReadFault } { let _ = id; let _ = want; .None }
     fn head_key(mut ctx: Self, head: ImplHead) -> blood_core.ContentDigest { qt_head_digest(head) }
     fn candidates(mut ctx: Self, bucket: CandidateBucket) -> Vec<blood_core.DefId> fails { blood_core.ReadFault } { let _ = bucket; fail blood_core.ReadFault.Unavailable }
-    fn binding(mut ctx: Self, id: blood_core.DefId) -> Option<blood_core.DefName> fails { blood_core.ReadFault } { let _ = id; .None }
+    fn binding(mut ctx: Self, id: blood_core.DefId) -> Option<blood_core.DefName> fails { blood_core.ReadFault } {
+        for entry in ctx.bindings {
+            if entry.0 == id { return .Some(entry.1.clone()) }
+        }
+        .None
+    }
     fn loan(mut ctx: Self, id: blood_core.DefId) -> LoanRow fails { blood_core.ReadFault } { let _ = id; fail blood_core.ReadFault.Unavailable }
-    fn pkg_meta(mut ctx: Self, pkg: str) -> Option<blood.PkgMeta> fails { blood_core.ReadFault } { let _ = pkg; .None }
+    fn pkg_meta(mut ctx: Self, pkg: str) -> Option<blood.PkgMeta> fails { blood_core.ReadFault } {
+        for entry in ctx.metas {
+            if entry.0 == pkg { return .Some(entry.1.clone()) }
+        }
+        .None
+    }
     fn reflection(mut ctx: Self, _id: blood_core.DefId, _h: blood.Hash, mut _world: blood.eval.World) fails { blood_core.ReadFault } { fail blood_core.ReadFault.Unavailable }
     fn hint(mut ctx: Self, product: blood_core.Product) { let _ = product }
     fn blocked(mut ctx: Self) -> bool { false }
@@ -2318,14 +2539,17 @@ test "ext_test_caps" { let _ = provide { std.sys.FakeProcess } { std.sys.leaky_p
             assert cs_tc.result.issues.len() == 1u64
             assert hr_access_word_contains(cs_tc, "app.ext_test_caps", "`std.sys.leaky_proc` uses the machine itself")?
 
-            // Untrusted std (std_trust = .User) is not treated as a trusted bridge.
+            // Untrusted std (std_trust = .User) is refused cross-package as `UndeclaredDep`,
+            // and is not treated as a trusted bridge by `body_check_std_reach`.
             let (cs_user_std, _) = hr_check_full(
                 "b2983-ustd", .User, 0u32, false, 1, extra_std, ext_src, "",
                 ["app.call_no_need"],
                 false, true,
             )?
             defer cs_user_std.close()
-            assert cs_user_std.is_clean()
+            assert cs_user_std.result.issues.len() == 1u64
+            assert hr_rejected_untrusted_std(cs_user_std, "app.call_no_need", "std.sys.leaky_no_need")?
+            assert hr_std_reach_for_trust(.Std)?.0 && !hr_std_reach_for_trust(.User)?.0
 
             // Local (non-external) package with caps: [] is unaffected by body_check_std_reach.
             let (cs_loc, _) = hr_check_full(
@@ -4371,14 +4595,19 @@ pub fn use_local() -> u64 {
             defer pure.close()
             default_call_expect_clean(pure, "pure and boundary defaults")
 
-            // Untrusted std is not treated as a trusted bridge.
+            // Untrusted std is refused cross-package as `UndeclaredDep` (while `std`'s own
+            // internal calls stay clean), and `body_check_value_call_reach` ignores it as a bridge.
             let user_std = default_call_run(
                 fixture,
                 DefaultCallQuery { cache_tag: "ctl-ustd", std_trust: .User },
                 ["ext.get_pid", "ext.Holder", "ext.Ev", "ext.T", "app.use_all"],
             )?
             defer user_std.close()
-            default_call_expect_clean(user_std, "untrusted std")
+            assert default_call_unblocked_count(user_std) == 4u64
+            for item in ["ext.get_pid", "ext.Holder", "ext.Ev", "ext.T"] {
+                assert hr_rejected_untrusted_std(user_std, item, "std.sys.leaky_no_need")?
+            }
+            assert hr_std_reach_for_trust(.Std)?.1 && !hr_std_reach_for_trust(.User)?.1
 
             // Local package defaults are unaffected even with caps: 0.
             let local = default_call_run(fixture, DefaultCallQuery { cache_tag: "ctl-local" }, [
@@ -5192,7 +5421,7 @@ impl blood_core.Reads for LayoutShellTape {
 
 impl FrontReads for LayoutShellTape {
     fn joint(mut ctx: Self) -> bool { false }
-    fn follow_calls(mut ctx: Self, _budget: u64) {}
+    fn follow_calls(mut ctx: Self, _budget: u64, _target_mask: u8) {}
     fn direct_unit(mut ctx: Self, _id: blood.link.UnitId, _decoded: blood.link.DecodedClosed, _steps: compiler.StepCount, _options: blood.link.UnitDirectOptions, move _env: blood.link.DirectEmitEnv) -> compiler.UnitInput fails { std.Malformed, compiler.BodyGap } {
         fail compiler.BodyGap { reason: "LayoutShellTape" }
     }
