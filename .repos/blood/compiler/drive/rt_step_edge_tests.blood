@@ -31,7 +31,7 @@ namespace blood.drive;
 /// calls a counted `std` function without holding a scheduler/runtime spinlock, terminal
 /// transaction lock, or wake/firing pin. Each group records its exact state on a recoverable
 /// `_longjmp` (which does not run `defer`).
-priv const ALLOWED_COUNTED_EDGES: [(str, str); 96] = [
+priv const ALLOWED_COUNTED_EDGES: [(str, str); 97] = [
     // Rescue-thread and Clotmon telemetry (outside `POOL_SPAWN_LOCK_OFF`).
     ("std.rt.ClotmonState.controller_step", "std.u64.saturating_add"),
     ("std.rt.ClotmonState.tick", "std.u64.saturating_add"),
@@ -96,7 +96,8 @@ priv const ALLOWED_COUNTED_EDGES: [(str, str); 96] = [
     // Windows PAL file/socket I/O (not called by `std/rt`, `std/sync`, or `std/tasks`; no
     // scheduler lock or wake pin held). A recoverable `_longjmp` in `win_read` or
     // `win_net_get_option_raw` skips `defer win_fd_unpin` and can leak that descriptor's
-    // `WinFdPin` without blocking the scheduler.
+    // `WinFdPin` without blocking the scheduler. Inside `win_stdio_io_once`, the live-IRP and
+    // overlapped-disk-lock regions themselves are uncounted `std.rt.*` bodies (checked below).
     ("std.rt.win_net_get_option_raw", "std.os.SockValue.load_u32_le"),
     ("std.rt.win_net_get_option_raw", "std.win_fd_unpin"),
     ("std.rt.win_net_get_option_raw", "std.win_last_wsa_errno"),
@@ -104,9 +105,10 @@ priv const ALLOWED_COUNTED_EDGES: [(str, str); 96] = [
     ("std.rt.win_open", "std.Vec.new"),
     ("std.rt.win_open", "std.win_encode_path_errno"),
     ("std.rt.win_open", "std.win_open_ptr"),
-    ("std.rt.win_read", "std.sys.win_read_fail_bytes"),
     ("std.rt.win_read", "std.win_fd_pin"),
     ("std.rt.win_read", "std.win_fd_unpin"),
+    ("std.rt.win_read", "std.win_stdio_io_once"),
+    ("std.rt.win_read", "std.win_stdio_pin_kind"),
     // Windows loopback waker creation during setup, before any wake or waiter firing pin
     // (`std.rt.win_waker_trigger` itself has zero counted edges).
     ("std.rt.win_wsa_waker_open_pair", "std.os.htonl"),
@@ -271,7 +273,9 @@ priv fn collect_uncounted_counted_edges(
             .Some(sym) => strip_spec_and_priv(sym)
             .None => "<unnamed>"
         }
-        if edges.step_budget is .UncountedBody {
+        // Skip 1-hop target-dead ABI stubs so a unit only counts as inspected on a target that
+        // keeps its real body.
+        if cu.unit.stub_marks is .None && edges.step_budget is .UncountedBody {
             let _ = uncounted_names.insert(label.clone())
         }
         budget_by_id.insert(cu.id, edges.step_budget)
@@ -340,6 +344,14 @@ pub fn std.edge_probe_rt.touch_off_pool() -> u64 {
         let _ = std.os.term_win_exit_set_undo(b"x")
         let _ = std.os.term_win_exit_disarm()
         let fd = std.os.from_raw(-1)
+        // Touch open/read directly so Windows PAL bodies stay reachable on Windows instead of
+        // only through Linux-only `telemetry_read_small` (`/proc/self/task/.../stat`).
+        let _ = try std.os.read(fd, mut rbuf)
+        let _ = try {
+            let ofd = std.os.open("", 0, 0)?
+            let _ = try std.os.close(move ofd)
+            true
+        } catch { std.os.Errno => false }
         let _ = try {
             let c = net_wait_then_accept(fd) { .Err(std.os.Errno { code: std.os.EBADF }) }?
             let _ = try std.os.close(move c)
@@ -492,40 +504,55 @@ test "resolved BIR edges: std UncountedBody units only call allowlisted counted 
         }
         let eid = entry_id ?? fail NotFound {}
         let prod = blood.query.member_product(eid, .Link)
-        let req = prep.request
-        req.parameters.insert(
+        let base_req = prep.request
+        let base_target_raw = base_req.parameters.get_cloned(blood.query.close_target_key()) ?? fail NotFound {}
+        let base_target = (try blood_core.unpacked<blood.query.CloseTarget>(base_target_raw.view_of())).ok() ?? fail NotFound {}
+        base_req.parameters.insert(
             blood.query.close_root_mode_key(),
             blood_core.packed<blood.query.LinkRootMode>(.FunctionCone),
         )
-        req.scope = .Roots([prod])
-        req.index = .Selection
-        req.copy_answers = true
-        std.sys.Fs.make_dir_all(req.cache_dir)?
-        let owner = blood.query.QuerySession.open(k2_store_dir(db))?
-        let cs = try { blood.query.QuerySession.inspect(move owner, req)? } catch {
-            fault => {
-                std.os.eprint("inspect: ${qv2_query_fault_text(fault)}\n") ?? ()
-                fail fault
-            }
-        }
-        defer cs.close()
-        if !cs.is_clean() {
-            for issue in blood.query.reported_issues(cs.result.issues.view_of()) {
-                let raw = issue.fault.view_of()
-                if (try blood_core.unpacked<blood.drive_core.Fault>(raw)).ok() is .Some(f) {
-                    std.os.eprint("issue ${f.item}: ${fault_why_text(f.why)}\n") ?? ()
+        base_req.scope = .Roots([prod])
+        base_req.index = .Selection
+        base_req.copy_answers = true
+        std.sys.Fs.make_dir_all(base_req.cache_dir)?
+        // Close once per desktop OS so target-dead call-cone pruning still leaves every OS's real
+        // uncounted runtime bodies inspected.
+        let rep = UncountedEdgeReport { uncounted_names: Set.new<str>(), unexpected: [], unexpected_raw_lock: [] }
+        let seen_unexp = Set.new<str>()
+        let seen_raw = Set.new<str>()
+        for triple in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"] {
+            let req = base_req.clone()
+            let tgt = blood.query.CloseTarget { triple: triple.clone(), ..base_target.clone() }
+            req.parameters.insert(blood.query.close_target_key(), blood_core.packed(tgt))
+            let owner = blood.query.QuerySession.open(k2_store_dir(db))?
+            let cs = try { blood.query.QuerySession.inspect(move owner, req)? } catch {
+                fault => {
+                    std.os.eprint("inspect ($triple): ${qv2_query_fault_text(fault)}\n") ?? ()
+                    fail fault
                 }
             }
-        }
-        assert cs.is_clean()
-
-        let prog = try { cs.closed(prod)? } catch {
-            fault => {
-                std.os.eprint("closed: ${qv2_query_fault_text(fault)}\n") ?? ()
-                fail fault
+            defer cs.close()
+            if !cs.is_clean() {
+                for issue in blood.query.reported_issues(cs.result.issues.view_of()) {
+                    let raw = issue.fault.view_of()
+                    if (try blood_core.unpacked<blood.drive_core.Fault>(raw)).ok() is .Some(f) {
+                        std.os.eprint("issue ($triple) ${f.item}: ${fault_why_text(f.why)}\n") ?? ()
+                    }
+                }
             }
+            assert cs.is_clean()
+
+            let prog = try { cs.closed(prod)? } catch {
+                fault => {
+                    std.os.eprint("closed ($triple): ${qv2_query_fault_text(fault)}\n") ?? ()
+                    fail fault
+                }
+            }
+            let part = collect_uncounted_counted_edges(prog)?
+            for nm in part.uncounted_names.items_view() { let _ = rep.uncounted_names.insert(nm.clone()) }
+            for u in move part.unexpected { if seen_unexp.insert(u.clone()) { rep.unexpected.push(move u) } }
+            for u in move part.unexpected_raw_lock { if seen_raw.insert(u.clone()) { rep.unexpected_raw_lock.push(move u) } }
         }
-        let rep = collect_uncounted_counted_edges(prog)?
         assert rep.uncounted_names.len() > 100
         // Fail closed: confirm key lock, futex, uname, and all-3-OS poll-wake units were inspected.
         let required = [
@@ -551,6 +578,15 @@ test "resolved BIR edges: std UncountedBody units only call allowlisted counted 
             "std.rt.resolve_linux_futex_nr",
             "std.rt.blocking_spawn_guarded",
             "std.rt.win32_error_to_errno",
+            "std.rt.win_read_fail_bytes",
+            "std.rt.win_overlapped_init",
+            "std.rt.win_overlapped_is_pending",
+            "std.rt.win_overlapped_wait",
+            "std.rt.win_overlapped_complete",
+            "std.rt.win_overlapped_io",
+            "std.rt.win_overlapped_disk_io_locked",
+            "std.rt.win_file_io_raw",
+            "std.rt.win_io_finish",
             "std.ffi.CNfds.from_u64",
             "std.rt.thread_resolve_stack_bytes",
             "std.rt.thread_spawn_raw",
