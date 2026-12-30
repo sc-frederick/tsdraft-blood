@@ -23,7 +23,8 @@ Cues that accept external audio (`Track.mix_buffer`, `Track.grains`,
 
 - `track.blood` — `Track` interleaved stereo accumulator, zero-copy `to_buffer`,
   `master_clean` / `master_loop` (via `audio.master_buffer_lufs` / `audio.master_loop`),
-  `mix_buffer` (via `audio.sinc8_stereo`), `white_noise`, and 64-bit arbitrary-rate `Biquad`.
+  `mix_buffer` (via `audio.sinc_stereo_bandlimited` when downsampling, `audio.sinc8_stereo` when
+  upsampling), `white_noise`, and 64-bit arbitrary-rate `Biquad`.
 - `synth.blood` — `tap`, `chime`, `sweep`, `brush`, `glide_tone`, `sub_lock`, tactile UI/document
   foley presets (`key_tick`, `mouse_click`, `stamp_thunk`, `wipe_zip`, `modal_pop`, `tab_switch`,
   `ticker_tick`, `cha_ching`, `page_flip`, `highlighter_swipe`), `add_room_tone` (Paul Kellet
@@ -34,7 +35,7 @@ Cues that accept external audio (`Track.mix_buffer`, `Track.grains`,
 - `sampler.blood` — pure-buffer `Track.sample` and `Track.sample_hit` one-shot playback
   (via `audio.sinc_stereo_bandlimited` and `audio.Buffer.onset_ns`, zero `Fs`).
 - `grains.blood` — `GrainScan` and `Track.grains` (4-overlap Hann granular scanner over
-  `audio.sinc8_stereo`).
+  `audio.sinc_stereo_bandlimited` when `|step| > 1.0` and `audio.sinc8_stereo` otherwise).
 - `velvet.blood` — `VelvetCue`, `add_bronze_gong`, and `add_velvet_swell` (bowed bass drone,
   sub-drop, and detuned bronze tam-tam).
 - `foley.blood` — `FoleyLevel` (`Hero`, `Accent`, `Tactile`, `Shimmer`, `Bed`) calibrated gain
