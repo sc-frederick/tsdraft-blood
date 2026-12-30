@@ -100,11 +100,19 @@ test "a co-located cohort wider than two shards' worth splits by each unit's own
     assert differs
 }
 
-test "emit_release_shard_count quantizes Release to 1 then {8, 16, 32, 64, 128} by weighted ops" {
+test "emit_release_shard_count quantizes Release to {1, 2, 4, 8, 16, 32, 64, 128}" {
     assert emit_release_shard_count(0u64, 0u64) == 1u32
-    assert emit_release_shard_count(256u64, 6000u64) == 1u32
+    assert emit_release_shard_count(64u64, 1500u64) == 1u32
+    assert emit_release_shard_count(65u64, 1500u64) == 2u32
+    assert emit_release_shard_count(64u64, 1501u64) == 2u32
+    assert emit_release_shard_count(128u64, 3000u64) == 2u32
+    assert emit_release_shard_count(129u64, 3000u64) == 4u32
+    assert emit_release_shard_count(128u64, 3001u64) == 4u32
+    assert emit_release_shard_count(256u64, 6000u64) == 4u32
     assert emit_release_shard_count(257u64, 6000u64) == 8u32
     assert emit_release_shard_count(100u64, 6001u64) == 8u32
+    assert emit_fn_bucket_ids(2u32, true) == 8u32
+    assert emit_fn_bucket_ids(4u32, true) == 16u32
     assert emit_release_shard_count(400u64, 32000u64) == 8u32
     assert emit_release_shard_count(400u64, 32001u64) == 16u32
     assert emit_release_shard_count(800u64, 64000u64) == 16u32
@@ -120,6 +128,262 @@ test "emit_release_shard_count quantizes Release to 1 then {8, 16, 32, 64, 128} 
     assert emit_fn_bucket_ids(128u32, true) == 256u32
     // Past the cap no edit moves `k`: the self-build's ~35k units sit far above it.
     assert emit_release_shard_count(35000u64, 256001u64) == emit_release_shard_count(35001u64, 4000000u64)
+}
+
+test "small Release tiers split anchored cohorts, keep StdArchive stable, and gate cold and LTO" {
+    let base = efc_sample_table("x86_64-unknown-linux-gnu", false)?
+    let std_names: Vec<str> = [
+        "std.big.u0", "std.big.u1", "std.big.u2", "std.big.u3",
+        "priv.shared.std.h0", "priv.shared.std.h1",
+    ]
+    let n_std = std_names.len()
+    let std_ids: Vec<blood.link.UnitId> = [blood.link.unit_id_name(compiler.public_symbol(nm)) for nm in std_names]
+    let std_units: Vec<DirectFnUnit> = [DirectFnUnit { id: std_ids[i], content: ed_hash(91000u64 + i), ..ed_dummy_fn_unit("fn_st_${i}", 32u64) } for i in 0..n_std]
+    let std_labels: Vec<(blood.link.UnitId, str)> = [(std_ids[i], std_names[i].clone()) for i in 0..n_std]
+    // Baseline StdArchive layout at k = 1 (with 2,000-wop std.big and 1,600-wop priv.shared).
+    let w0 = Map.new<blood.link.UnitId, u64>()
+    for i in 0..n_std { w0.insert(std_ids[i], if i < 4u64 { 500u64 } else { 800u64 }) }
+    let (_, r_std0, sh_std0, _) = emit_fn_shards_from_units_with_dep(
+        EmitFrozenTable { labels: std_labels.clone(), ..base.clone() },
+        std_units.view_of(), Map.new(), .Release,
+        Option.Some(ReleaseShardHints { wops: w0.clone(), calls: Map.new() }),
+    )
+    let want_std = Map.new<ShardBucket, blood.Hash>()
+    for s in sh_std0 {
+        if s.kind is ShardKind.FnShard { bucket } && bucket.class == ShardClass.StdArchive {
+            want_std.insert(bucket, s.spec_digest)
+        }
+    }
+    assert want_std.len() > 0u64
+    assert emit_fn_bucket_key_for(Option.Some("priv.shared.std.h0"), Option.None, "a", .Release) == emit_fn_bucket_key_for(Option.Some("priv.shared.app.local"), Option.None, "b", .Release)
+
+    // Tree-shaped app: main -> 6 (run_m -> step_m) cohorts, plus a colliding priv.shared local fn.
+    let tiers: Vec<(u32, u64)> = [(2u32, 180u64), (4u32, 380u64), (8u32, 580u64)]
+    for (want_k, half_w) in tiers {
+        let units = std_units.clone()
+        let labels = std_labels.clone()
+        let wops = w0.clone()
+        let calls = Map.new<blood.link.UnitId, Vec<(blood.link.UnitId, u64)>>()
+        let main_id = blood.link.unit_id_name(compiler.public_symbol("app.main"))
+        let main_edges: Vec<(blood.link.UnitId, u64)> = []
+        let app_off = units.len()
+        units.push(DirectFnUnit { id: main_id, content: ed_hash(92000u64), ..ed_dummy_fn_unit("fn_app_main", 32u64) })
+        labels.push((main_id, "app.main")); wops.insert(main_id, 100u64)
+        for m in 0u64..6u64 {
+            let rn = "app.m${m}.run"; let sn = "app.m${m}.step"
+            let rid = blood.link.unit_id_name(compiler.public_symbol(rn))
+            let sid = blood.link.unit_id_name(compiler.public_symbol(sn))
+            units.push(DirectFnUnit { id: rid, content: ed_hash(92100u64 + m), ..ed_dummy_fn_unit("fn_run_${m}", 32u64) })
+            units.push(DirectFnUnit { id: sid, content: ed_hash(92200u64 + m), ..ed_dummy_fn_unit("fn_step_${m}", 32u64) })
+            labels.push((rid, rn)); labels.push((sid, sn))
+            wops.insert(rid, half_w); wops.insert(sid, half_w)
+            calls.insert(rid, [(sid, 8u64)])
+            main_edges.push((rid, 1u64))
+        }
+        calls.insert(main_id, main_edges)
+        let col_id = blood.link.unit_id_name(compiler.public_symbol("priv.shared.app.local"))
+        units.push(DirectFnUnit { id: col_id, content: ed_hash(92300u64), ..ed_dummy_fn_unit("fn_col_local", 32u64) })
+        labels.push((col_id, "priv.shared.app.local")); wops.insert(col_id, 100u64)
+        let body_w = 200u64 + 12u64 * half_w
+        assert emit_release_shard_count(14u64, body_w) == want_k
+        let tbl = EmitFrozenTable { labels, ..base.clone() }
+        let hints = ReleaseShardHints { wops, calls }
+        let (_, rows, sh, _) = emit_fn_shards_from_units_with_dep(tbl, units.view_of(), Map.new(), .Release, Option.Some(hints.clone()))
+        for i in 0..n_std { assert rows[i].bucket == r_std0[i].bucket }
+        for s in sh {
+            if s.kind is ShardKind.FnShard { bucket } && bucket.class == ShardClass.StdArchive {
+                assert (want_std.get_cloned(bucket) is .Some(d)) && d.eq(s.spec_digest)
+            }
+        }
+        let body_bs = Set.new<ShardBucket>()
+        for i in app_off..units.len() {
+            assert rows[i].bucket.class == ShardClass.Body && rows[i].bucket.index.to_u32() < want_k
+            if i + 1u64 < units.len() { let _ = body_bs.insert(rows[i].bucket) }
+        }
+        assert body_bs.len() > 1u64
+        for m in 0u64..6u64 {
+            assert rows[app_off + 1u64 + 2u64 * m].bucket == rows[app_off + 2u64 + 2u64 * m].bucket
+        }
+        let rev = units.clone(); rev.reverse()
+        let (_, rrows, rsh, _) = emit_fn_shards_from_units_with_dep(tbl, rev.view_of(), Map.new(), .Release, Option.Some(hints.clone()))
+        assert rsh.len() == sh.len()
+        for i in 0..units.len() { assert rows[i].bucket == rrows[units.len() - 1u64 - i].bucket }
+        for i in 0..sh.len() { assert sh[i].kind == rsh[i].kind && sh[i].spec_digest.eq(rsh[i].spec_digest) }
+        let edited = units.clone()
+        let leaf_i = app_off + 2u64
+        let leaf = edited[leaf_i].clone()
+        edited[leaf_i] = DirectFnUnit { unit: blood.Unit { hash: ed_hash(999991u64), ..leaf.unit.clone() }, ..leaf }
+        let (_, _, esh, _) = emit_fn_shards_from_units_with_dep(tbl, edited.view_of(), Map.new(), .Release, Option.Some(hints))
+        assert esh.len() == sh.len()
+        let diff: u64 = 0u64
+        for i in 0..sh.len() { if !sh[i].spec_digest.eq(esh[i].spec_digest) { diff += 1u64 } }
+        assert diff == 1u64
+    }
+
+    // Exact 8,000 vs 8,001 body_wops boundary for a 2,400-wop key (splits, then stays whole).
+    for pad_w in [5600u64, 5601u64] {
+        let units: Vec<DirectFnUnit> = []; let labels: Vec<(blood.link.UnitId, str)> = []
+        let wops = Map.new<blood.link.UnitId, u64>()
+        for i in 0u64..6u64 {
+            let nm = "app.grp.f${i}"; let id = blood.link.unit_id_name(compiler.public_symbol(nm))
+            units.push(DirectFnUnit { id, content: ed_hash(93000u64 + i), ..ed_dummy_fn_unit("fn_grp_${i}", 16u64) })
+            labels.push((id, nm)); wops.insert(id, 400u64)
+        }
+        let pid = blood.link.unit_id_name(compiler.public_symbol("app.pad.p"))
+        units.push(DirectFnUnit { id: pid, content: ed_hash(93099u64), ..ed_dummy_fn_unit("fn_pad", 16u64) })
+        labels.push((pid, "app.pad.p")); wops.insert(pid, pad_w)
+        let (_, rows, _, _) = emit_fn_shards_from_units_with_dep(EmitFrozenTable { labels, ..base.clone() }, units.view_of(), Map.new(), .Release, Option.Some(ReleaseShardHints { wops, calls: Map.new() }))
+        let gs = Set.new<ShardBucket>()
+        for i in 0u64..6u64 { let _ = gs.insert(rows[i].bucket) }
+        if pad_w == 5600u64 { assert gs.len() > 1u64 } else {
+            let want = ShardBucket.body(compiler.shard_index("app.grp", 8u32).to_u8())
+            assert gs.len() == 1u64 && rows[0].bucket == want
+        }
+    }
+
+    // Unit-count cut trigger at k = 2 (65 units, 650 wops) splits one key across both buckets.
+    let mu: Vec<DirectFnUnit> = []; let ml: Vec<(blood.link.UnitId, str)> = []; let mw = Map.new<blood.link.UnitId, u64>()
+    for i in 0u64..65u64 {
+        let nm = "app.many.f${i}"; let id = blood.link.unit_id_name(compiler.public_symbol(nm))
+        mu.push(DirectFnUnit { id, content: ed_hash(94000u64 + i), ..ed_dummy_fn_unit("fn_many_${i}", 16u64) })
+        ml.push((id, nm)); mw.insert(id, 10u64)
+    }
+    let (_, mrows, _, _) = emit_fn_shards_from_units_with_dep(EmitFrozenTable { labels: ml, ..base.clone() }, mu.view_of(), Map.new(), .Release, Option.Some(ReleaseShardHints { wops: mw, calls: Map.new() }))
+    let mbs = Set.new<ShardBucket>()
+    for r in mrows { let _ = mbs.insert(r.bucket) }
+    assert mbs.len() == 2u64
+
+    // k = 4 reserves no cold quarter-bucket (k_cold == 0); cold labels keep their full base key.
+    let cold_lbl = for s in 0u64..64u64 {
+        let c = "blood.lint.c${s}.f"
+        let ck = emit_fn_bucket_key_for(Option.Some(c.clone()), Option.None, "fn_c", .Release)
+        if compiler.shard_index(ck, 4u32) < 3u32 { break c }
+    } else { "" }
+    assert cold_lbl != "" && emit_direct_is_cold_label(cold_lbl)
+    let cold_key = emit_fn_bucket_key_for(Option.Some(cold_lbl.clone()), Option.None, "fn_c", .Release)
+    let cid = blood.link.unit_id_name(compiler.public_symbol(cold_lbl))
+    let hid = blood.link.unit_id_name(compiler.public_symbol("app.hot.h"))
+    let cw = Map.new<blood.link.UnitId, u64>(); cw.insert(cid, 100u64); cw.insert(hid, 3500u64)
+    let cu: Vec<DirectFnUnit> = [
+        DirectFnUnit { id: cid, ..ed_dummy_fn_unit("fn_c", 16u64) },
+        DirectFnUnit { id: hid, ..ed_dummy_fn_unit("fn_h", 16u64) },
+    ]
+    let (_, crows, _, _) = emit_fn_shards_from_units_with_dep(EmitFrozenTable { labels: [(cid, cold_lbl), (hid, "app.hot.h")], ..base.clone() }, cu.view_of(), Map.new(), .Release, Option.Some(ReleaseShardHints { wops: cw, calls: Map.new() }))
+    assert crows[0].bucket == ShardBucket.body(compiler.shard_index(cold_key, 4u32).to_u8())
+
+    // ThinLTO shard classes stay off through k = 4 (6,000 wops) and turn on at k = 8 (6,001 wops).
+    let gid = blood.link.unit_id_name(compiler.public_symbol("app.util.g"))
+    let bid = blood.link.unit_id_name(compiler.public_symbol("app.core.b"))
+    let lu: Vec<DirectFnUnit> = [
+        DirectFnUnit { id: gid, ..ed_dummy_fn_unit("fn_lg", 16u64) },
+        DirectFnUnit { id: bid, ..ed_dummy_fn_unit("fn_lb", 16u64) },
+    ]
+    let ll: Vec<(blood.link.UnitId, str)> = [(gid, "app.util.g"), (bid, "app.core.b")]
+    for bw in [5990u64, 5991u64] {
+        let lw = Map.new<blood.link.UnitId, u64>(); lw.insert(gid, 10u64); lw.insert(bid, bw)
+        let (_, lrows, _, _, _) = emit_fn_shards_from_units_core(EmitFrozenTable { labels: ll.clone(), ..base.clone() }, emit_label_map_from_pairs(ll.view_of()), lu.view_of(), Map.new(), .Release, Option.Some(ReleaseShardHints { wops: lw, calls: Map.new() }), 1u64, true, Option.None, false, true)
+        assert lrows[0].bucket.class == (if bw == 5990u64 { ShardClass.Body } else { ShardClass.Hub })
+        assert lrows[1].bucket.class == ShardClass.Body
+    }
+}
+
+test "small Release tiers keep fitting loop-called cohorts with their caller" {
+    let base = efc_sample_table("x86_64-unknown-linux-gnu", false)?
+    let cut_n = EMIT_FN_RELEASE_SINGLE_MAX_UNITS / 2u64
+    let cut_w = EMIT_FN_RELEASE_SINGLE_MAX_WOPS / 2u64
+    for (want_k, mod_w) in [(2u32, 350u64), (4u32, 750u64), (8u32, 1150u64)] {
+        let total_w = 100u64 + 6u64 * mod_w + 160u64 + 40u64
+        assert emit_release_shard_count(9u64, total_w) == want_k
+        let p = emit_fn_cut_pieces(9u64, cut_n, 9u64 * 96u64, EMIT_FN_RELEASE_BYTES_PER_KEY, total_w, cut_w, EMIT_FN_SHARD_COUNT)
+        let main_b = compiler.shard_index("app/${compiler.shard_index("fn_la_main", p)}", want_k)
+        // Pick a helper fname that would hash to a different bucket than main without loop attach.
+        let fp_fn = for s in 0u64..128u64 {
+            let cand = "fn_la_fp_${s}"
+            if compiler.shard_index("app/${compiler.shard_index(cand, p)}", want_k) != main_b { break cand }
+        } else { "" }
+        assert fp_fn != ""
+        let main_id = blood.link.unit_id_name(compiler.public_symbol("app.main"))
+        let fp_id = blood.link.unit_id_name(compiler.public_symbol("app.hot.fp"))
+        let sub_id = blood.link.unit_id_name(compiler.public_symbol("app.hot.sub"))
+        let units: Vec<DirectFnUnit> = [
+            DirectFnUnit { id: main_id, content: ed_hash(95000u64), ..ed_dummy_fn_unit("fn_la_main", 32u64) },
+            DirectFnUnit { id: fp_id, content: ed_hash(95001u64), ..ed_dummy_fn_unit(fp_fn, 32u64) },
+            DirectFnUnit { id: sub_id, content: ed_hash(95002u64), ..ed_dummy_fn_unit("fn_la_sub", 32u64) },
+        ]
+        let labels: Vec<(blood.link.UnitId, str)> = [(main_id, "app.main"), (fp_id, "app.hot.fp"), (sub_id, "app.hot.sub")]
+        let wops = Map.new<blood.link.UnitId, u64>()
+        wops.insert(main_id, 100u64); wops.insert(fp_id, 160u64); wops.insert(sub_id, 40u64)
+        let mod_ids: Vec<blood.link.UnitId> = []
+        for m in 0u64..6u64 {
+            let nm = "app.m${m}.run"; let id = blood.link.unit_id_name(compiler.public_symbol(nm))
+            units.push(DirectFnUnit { id, content: ed_hash(95100u64 + m), ..ed_dummy_fn_unit("fn_la_m_${m}", 32u64) })
+            labels.push((id, nm)); wops.insert(id, mod_w); mod_ids.push(id)
+        }
+        let tbl = EmitFrozenTable { labels: labels.clone(), ..base.clone() }
+        // Weight 7 stays split; weight 8 (EMIT_FN_LOOP_CALL_WEIGHT) attaches fp + sub to main.
+        for edge_w in [EMIT_FN_LOOP_CALL_WEIGHT - 1u64, EMIT_FN_LOOP_CALL_WEIGHT] {
+            let calls = Map.new<blood.link.UnitId, Vec<(blood.link.UnitId, u64)>>()
+            let me: Vec<(blood.link.UnitId, u64)> = [(fp_id, edge_w)]
+            for mid in mod_ids { me.push((mid, 1u64)) }
+            calls.insert(main_id, me); calls.insert(fp_id, [(sub_id, 1u64)])
+            let hints = ReleaseShardHints { wops: wops.clone(), calls }
+            let (_, rows, sh, _) = emit_fn_shards_from_units_with_dep(tbl, units.view_of(), Map.new(), .Release, Option.Some(hints.clone()))
+            assert rows[0].bucket == ShardBucket.body(main_b.to_u8())
+            assert rows[1].bucket == rows[2].bucket
+            if edge_w < EMIT_FN_LOOP_CALL_WEIGHT {
+                assert rows[1].bucket != rows[0].bucket
+            } else {
+                assert rows[1].bucket == rows[0].bucket
+                let bs = Set.new<ShardBucket>()
+                for r in rows { let _ = bs.insert(r.bucket) }
+                assert bs.len() > 1u64
+                let rev = units.clone(); rev.reverse()
+                let (_, rrows, rsh, _) = emit_fn_shards_from_units_with_dep(tbl, rev.view_of(), Map.new(), .Release, Option.Some(hints.clone()))
+                assert rsh.len() == sh.len()
+                for i in 0..units.len() { assert rows[i].bucket == rrows[units.len() - 1u64 - i].bucket }
+                if want_k < 8u32 {
+                    let (_, lrows, _, _, _) = emit_fn_shards_from_units_core(tbl, emit_label_map_from_pairs(labels.view_of()), units.view_of(), Map.new(), .Release, Option.Some(hints), 1u64, true, Option.None, false, true)
+                    assert lrows[0].bucket.class == ShardClass.Body && lrows[1].bucket == lrows[0].bucket && lrows[2].bucket == lrows[0].bucket
+                }
+            }
+        }
+        // When loop-called children exceed the single-shard ceiling together, do not collapse.
+        let all_loop = Map.new<blood.link.UnitId, Vec<(blood.link.UnitId, u64)>>()
+        let ae: Vec<(blood.link.UnitId, u64)> = [(fp_id, EMIT_FN_LOOP_CALL_WEIGHT)]
+        for mid in mod_ids { ae.push((mid, EMIT_FN_LOOP_CALL_WEIGHT)) }
+        all_loop.insert(main_id, ae); all_loop.insert(fp_id, [(sub_id, 1u64)])
+        let (_, arows, _, _) = emit_fn_shards_from_units_with_dep(tbl, units.view_of(), Map.new(), .Release, Option.Some(ReleaseShardHints { wops: wops.clone(), calls: all_loop }))
+        assert arows[1].bucket != arows[0].bucket
+
+        // Module-called wrapper: `main` calls a tiny wrapper once, and the wrapper loops over a
+        // cross-module helper above the leaf cap. The planner keeps wrapper and helper together in
+        // a shard distinct from `main`, and leaf selection does not mirror the wrapper into `main`.
+        wops.insert(fp_id, 20u64); wops.insert(sub_id, 180u64)
+        let wl = labels.clone(); wl[1] = (fp_id, "app.m0.drive_fp"); wl[2] = (sub_id, "app.m3.hot_fp")
+        let wc = Map.new<blood.link.UnitId, Vec<(blood.link.UnitId, u64)>>()
+        let wme: Vec<(blood.link.UnitId, u64)> = [(fp_id, 1u64)]
+        for mid in mod_ids { wme.push((mid, 1u64)) }
+        wc.insert(main_id, wme); wc.insert(fp_id, [(sub_id, EMIT_FN_LOOP_CALL_WEIGHT)])
+        let wtbl = EmitFrozenTable { labels: wl, ..base.clone() }
+        let (_, wrows, _, _) = emit_fn_shards_from_units_with_dep(wtbl, units.view_of(), Map.new(), .Release, Option.Some(ReleaseShardHints { wops: wops.clone(), calls: wc }))
+        assert wrows[1].bucket == wrows[2].bucket && wrows[1].bucket != wrows[0].bucket
+        let own: Vec<u64> = [i for i in 0..units.len() if wrows[i].bucket == wrows[0].bucket]
+        let bkt_at: Vec<u16> = [r.bucket.to_u16() for r in wrows]
+        let ac = Set.new<blood.link.UnitId>(); let _ = ac.insert(fp_id)
+        let meta = Map.new<blood.link.UnitId, LeafMeta>(); meta.insert(fp_id, LeafMeta { ops: 20, flags: 0u8 })
+        let held = Map.new<blood.link.UnitId, Vec<(blood.link.UnitId, u64, u64)>>()
+        held.insert(main_id, [(fp_id, 1u64, 0u64)]); held.insert(fp_id, [(sub_id, 1u64, 1u64)])
+        let uidx = Map.with_capacity<blood.link.UnitId, u64>(units.len())
+        for i in 0..units.len() { uidx.insert(units[i].id, i) }
+        let lab = LeafLabels { cold: Vec.filled(units.len(), false), clique: Vec.filled(units.len(), 0u32) }
+        let sel_base = LeafSelect { acyclic: ac, meta, calls: Map.new(), all_wops: wops, rt_leaf_ids: [], rt_leaf_set: Set.new() }
+        let sel_bkt = LeafSelect { bucket_of_at: bkt_at, ..sel_base.clone() }
+        let held_opt = Option.Some(held)
+        let picked_unplaced = emit_direct_bucket_leaf_ids(own, units.view_of(), uidx, sel_base, lab, Map.new(), held_opt)?
+        assert picked_unplaced.contains(fp_id)
+        let picked = emit_direct_bucket_leaf_ids(own, units.view_of(), uidx, sel_bkt, lab, Map.new(), held_opt)?
+        assert !picked.contains(fp_id)
+    }
 }
 
 test "release anchoring pulls priv helpers at >= 75% loop-weighted share, chains up to 8 hops, and is order-invariant" {
@@ -375,7 +639,7 @@ priv fn spt_spec_digest_oracle(ctx: blood.Hash, bucket: ShardBucket, rows: Vec<C
             sbuf.push(if r.elide_heap_deadline { 1u8 } else { 0u8 })
         }
     }
-    (blood.digest("b2.shard.fn.v6", sbuf.view_of()), members)
+    (blood.digest("blood.shard.fn.v7", sbuf.view_of()), members)
 }
 
 test "emit_fn_shard_spec_digest matches Map+sorted_text oracle on empty, shuffled, and duplicate names" {
@@ -1128,8 +1392,8 @@ test "release plans keep cold units in their own primary buckets" {
     let tbl = EmitFrozenTable { labels, ..base }
     let (_, rows, before, _) = emit_fn_shards_from_units_with_dep(tbl.clone(), units, Map.new(), blood.drive_core.EmitPurpose.Release, Option.Some(ReleaseShardHints { wops: wops.clone(), calls: calls.clone() }))
     assert emit_release_shard_count(n, n * 100u64) == 8u32
-    let k: u8 = 8u8
-    let k_hot: u8 = 6u8
+    let k: u16 = 8u16
+    let k_hot: u16 = 6u16
     for i in 0u64..48u64 { assert rows[i].bucket.class == ShardClass.Body && rows[i].bucket.index < k_hot }
     for i in 48u64..96u64 { assert rows[i].bucket.class == ShardClass.Body && rows[i].bucket.index >= k_hot && rows[i].bucket.index < k }
     assert rows[96].bucket.class == ShardClass.Body && rows[96].bucket.index < k_hot
@@ -1745,9 +2009,9 @@ test "release cold partitioning separates shared interned keys (split and unspli
     let tbl = EmitFrozenTable { labels: labels.clone(), ..base.clone() }
     let hints = ReleaseShardHints { wops: wops.clone(), calls: calls.clone() }
     let (r0, rows0, sh0, _) = emit_fn_shards_from_units_w(tbl.clone(), units.view_of(), Map.new(), .Release, Option.Some(hints.clone()), 2u64)
-    for i in 0u64..40u64 { assert rows0[i].bucket.class == ShardClass.Body && rows0[i].bucket.index < 6u8 }
-    for i in 40u64..248u64 { assert rows0[i].bucket.class == ShardClass.Body && rows0[i].bucket.index >= 6u8 && rows0[i].bucket.index < 8u8 }
-    assert rows0[hot_in_big].bucket.class == ShardClass.Body && rows0[hot_in_big].bucket.index < 6u8 && rows0[hot_in_small].bucket.class == ShardClass.Body && rows0[hot_in_small].bucket.index < 6u8
+    for i in 0u64..40u64 { assert rows0[i].bucket.class == ShardClass.Body && rows0[i].bucket.index < 6u16 }
+    for i in 40u64..248u64 { assert rows0[i].bucket.class == ShardClass.Body && rows0[i].bucket.index >= 6u16 && rows0[i].bucket.index < 8u16 }
+    assert rows0[hot_in_big].bucket.class == ShardClass.Body && rows0[hot_in_big].bucket.index < 6u16 && rows0[hot_in_small].bucket.class == ShardClass.Body && rows0[hot_in_small].bucket.index < 6u16
     let (rc, rowsc, shc, _, saved0) = emit_fn_shards_from_units_core(tbl.clone(), emit_label_map_from_pairs(labels.view_of()), units.view_of(), Map.new(), .Release, Option.Some(hints.clone()), 2u64, true, Option.None, true)
     assert r0.eq(rc) && sh0.len() == shc.len() && saved0 is Option.Some
     let (rw, rowsw, shw, _, saved_hit) = emit_fn_shards_from_units_core(tbl, emit_label_map_from_pairs(labels.view_of()), units.view_of(), Map.new(), .Release, Option.Some(hints.clone()), 2u64, true, move saved0, true)
@@ -1760,7 +2024,7 @@ test "release cold partitioning separates shared interned keys (split and unspli
     let tbl2 = EmitFrozenTable { labels: labels.clone(), ..base }
     let (r2c, rows2c, sh2c, _) = emit_fn_shards_from_units_w(tbl2.clone(), units.view_of(), Map.new(), .Release, Option.Some(hints.clone()), 1u64)
     let (r2w, rows2w, sh2w, _, _) = emit_fn_shards_from_units_core(tbl2, emit_label_map_from_pairs(labels.view_of()), units.view_of(), Map.new(), .Release, Option.Some(hints), 1u64, true, move saved1, true)
-    assert rows2c[hot_in_small].bucket.class == ShardClass.Body && rows2c[hot_in_small].bucket.index >= 6u8 && rows2c[hot_in_small].bucket.index < 8u8
+    assert rows2c[hot_in_small].bucket.class == ShardClass.Body && rows2c[hot_in_small].bucket.index >= 6u16 && rows2c[hot_in_small].bucket.index < 8u16
     assert r2c.eq(r2w) && sh2c.len() == sh2w.len()
     for i in 0..sh2c.len() { assert sh2c[i].kind == sh2w[i].kind && sh2c[i].spec_digest.eq(sh2w[i].spec_digest) }
     for i in 0..n { assert rows2c[i].bucket == rows2w[i].bucket && rows2c[i].uhash.eq(rows2w[i].uhash) }
@@ -3277,14 +3541,14 @@ test "dep digests with reused scratch buffers, precomputed CVs, and parallel con
     let (cd_long, cn_long) = emit_callee_dep_digest_into(ce_long, labels_map, mut cb)
     let ref_cb_long = blood.codec.pack(ce_long)
     bind.Pack.pack("pkg.very.long.module.path.callee_with_failure_set_and_extra_label_bytes", mut ref_cb_long.items)
-    assert cd_long.eq(blood.digest("b2.shard.callee.v3", ref_cb_long.view_of()))
+    assert cd_long.eq(blood.digest("b2.shard.callee.v4", ref_cb_long.view_of()))
     spt_assert_layouts_eq(cn_long.view_of(), [l1, l2, l3, l4, l5])
     let empty_labels = Map.new<blood.link.UnitId, str>()
     assert !cd_long.eq(emit_callee_dep_digest_ref(ce_long, empty_labels).0)
 
     let (cd_short, cn_short) = emit_callee_dep_digest_into(ce_short, labels_map, mut cb)
     let ref_cb_short = blood.codec.pack(ce_short)
-    assert cd_short.eq(blood.digest("b2.shard.callee.v3", ref_cb_short.view_of()))
+    assert cd_short.eq(blood.digest("b2.shard.callee.v4", ref_cb_short.view_of()))
     assert cn_short.len() == 0u64
     assert cd_short.eq(emit_callee_dep_digest_ref(ce_short, labels_map).0)
 
@@ -3596,33 +3860,58 @@ test "emit_plan_stamps_load pre-sizes decode and matches derived bind.Pack budge
 
 test "ShardBucket packs and unpacks losslessly across all classes and rejects sentinel tags" {
     let classes: Vec<ShardClass> = [ShardClass.Body, ShardClass.Hub, ShardClass.StdMono, ShardClass.StdArchive]
+    assert SHARD_BUCKET_INDEX_LIMIT == 4096u16
+    assert SHARD_BUCKET_NONE == 4u16 * SHARD_BUCKET_INDEX_LIMIT
     for ci in 0u64..classes.len() {
-        for idx in [0u8, 1u8, 15u8, 127u8, 255u8] {
+        for idx in [0u16, 1u16, 15u16, 127u16, 255u16] {
             let b = ShardBucket { class: classes[ci], index: idx }
             let raw = b.to_u16()
             assert raw < SHARD_BUCKET_NONE
             assert ShardBucket.from_u16(raw) == Option.Some(b)
+            let packed = blood.codec.pack(b)
+            let unpacked: Option<ShardBucket> = (try blood.codec.unpack_bytes<ShardBucket>(packed.view_of())).ok()
+            assert unpacked == Option.Some(b)
         }
+    }
+    for idx in [256u16, 1024u16, 4095u16] {
+        let .Some(b) = ShardBucket.hub(idx) else { assert false; return }
+        let raw = b.to_u16()
+        assert raw < SHARD_BUCKET_NONE
+        assert ShardBucket.from_u16(raw) == Option.Some(b)
+        let packed = blood.codec.pack(b)
+        let unpacked: Option<ShardBucket> = (try blood.codec.unpack_bytes<ShardBucket>(packed.view_of())).ok()
+        assert unpacked == Option.Some(b)
+        assert obj_receipt_shard_kind(0u8, raw) == Option.Some(ShardKind.FnShard { bucket: b })
+    }
+    assert ShardBucket.hub(4096u16) is Option.None
+    assert ShardBucket.hub(0xffffu16) is Option.None
+    // Non-Hub classes reject indices >= 256 in both from_u16 and bind.Pack.unpack.
+    for bad in [256u16, 4095u16, (2u16 << 12u16) | 256u16, (3u16 << 12u16) | 256u16, SHARD_BUCKET_NONE, 0xffffu16] {
+        assert ShardBucket.from_u16(bad) is Option.None
+        assert obj_receipt_shard_kind(0u8, bad) is Option.None
+        let bad_bytes = blood.codec.pack(bad)
+        assert (try blood.codec.unpack_bytes<ShardBucket>(bad_bytes.view_of())).ok() is Option.None
     }
     assert ShardBucket.body(3u8).label() == "3"
     assert ShardBucket.std_archive(2u8).label() == "std_2"
-    assert ShardBucket { class: ShardClass.Hub, index: 4u8 }.label() == "hub_4"
-    assert ShardBucket { class: ShardClass.StdMono, index: 5u8 }.label() == "std_mono_5"
-    assert ShardBucket.from_u16(SHARD_BUCKET_NONE) is Option.None
-    assert ShardBucket.from_u16(0xffffu16) is Option.None
-    assert ShardBucket.body(0u8).to_u16() < ShardBucket.std_archive(0u8).to_u16()
+    assert emit_hub_bucket(4u16).label() == "hub_4"
+    assert emit_hub_bucket(4095u16).label() == "hub_4095"
+    assert ShardBucket.std_mono(5u8).label() == "std_mono_5"
+    assert ShardBucket.body(255u8).to_u16() < emit_hub_bucket(0u16).to_u16()
+    assert emit_hub_bucket(4095u16).to_u16() < ShardBucket.std_mono(0u8).to_u16()
+    assert ShardBucket.std_mono(255u8).to_u16() < ShardBucket.std_archive(0u8).to_u16()
     assert obj_receipt_shard_kind(0u8, ShardBucket.std_archive(3u8).to_u16()) == Option.Some(ShardKind.FnShard { bucket: ShardBucket.std_archive(3u8) })
-    assert obj_receipt_shard_kind(0u8, SHARD_BUCKET_NONE) is Option.None
     assert obj_receipt_shard_kind(1u8, 256u16) is Option.None
     assert obj_receipt_shard_kind(2u8, 256u16) is Option.None
     assert obj_receipt_shard_kind(3u8, 1u16) is Option.None
     assert obj_receipt_shard_kind(4u8, 1u16) is Option.None
     assert obj_receipt_shard_kind(5u8, 0u16) is Option.None
-    // Keys for Body(0) and StdArchive(0) are distinct, and shard_history_path uses .v2.
+    // Keys for Body(0), Hub(0), Hub(256), and StdArchive(0) differ; history path uses .v3.
     let s = ed_hash(1u64)
     let d = ed_hash(2u64)
     assert !obj_receipt_key(s, ShardKind.FnShard { bucket: ShardBucket.body(0u8) }, d).eq(obj_receipt_key(s, ShardKind.FnShard { bucket: ShardBucket.std_archive(0u8) }, d))
-    assert shard_history_path("/tmp/objs", s, blood.query.RootSpec.Main { entry: blood.ingest.Lineage { hi: 1u64, lo: 2u64 } }).ends_with(".v2")
+    assert !obj_receipt_key(s, ShardKind.FnShard { bucket: emit_hub_bucket(0u16) }, d).eq(obj_receipt_key(s, ShardKind.FnShard { bucket: emit_hub_bucket(256u16) }, d))
+    assert shard_history_path("/tmp/objs", s, blood.query.RootSpec.Main { entry: blood.ingest.Lineage { hi: 1u64, lo: 2u64 } }).ends_with(".v3")
 }
 
 test "LTO shard classes separate StdArchive, StdMono, Hub, and Body without caller anchoring" {
@@ -3776,7 +4065,8 @@ test "LTO shard classes preserve all-internal caller locality, all-std input, in
     }
 
     // `std_archive_key` golden matches the explicit packed contract (independent of LTO shard classes).
-    assert STD_ARCHIVE_FORMAT_VERSION == 1u8 && STD_ARCHIVE_KEY_DOMAIN == "b2.emit.std-archive-key.v4"
+    assert STD_ARCHIVE_FORMAT_VERSION == 1u8
+    assert STD_ARCHIVE_KEY_DOMAIN == "blood.emit.std-archive-key.v5"
     let rk = blood_core.digest("test.std_archive_key.rk", std.bytes.of_str("rk").view_of())
     let em = compiler.unit_emitter_id(blood.Hash.def(ed_hash(42u64)), "-O2")?
     let cc = CcIdentity { version: "clang 19.1.0", target: "x86_64-unknown-linux-gnu", flags: ["-O2", "--target=x86_64-unknown-linux-gnu"] }
@@ -3796,7 +4086,7 @@ test "LTO shard classes preserve all-internal caller locality, all-std input, in
     let u_hub = DirectFnUnit { id: id_hub, content: ed_hash(501u64), ..ed_dummy_fn_unit("loc_hub", 501u64) }
     let u_caller = DirectFnUnit { id: id_caller, content: ed_hash(502u64), refs: [Option.Some(blood.link.DefRef.Unit { id: id_hub })], ..ed_dummy_fn_unit("loc_caller", 502u64) }
     // Use identical `index = 0` for `Hub(0)` and `Body(0)` so index-only comparison would fail.
-    let b_hub = ShardBucket.hub(0u8)
+    let b_hub = emit_hub_bucket(0u16)
     let b_caller = ShardBucket.body(0u8)
     let n_hub = blood.query.CloseNode.Inst { memo: u_hub.content }
     let n_caller = blood.query.CloseNode.Inst { memo: u_caller.content }
@@ -3958,12 +4248,12 @@ test "LTO shard classes isolate StdArchive stem collisions, skip same-class anch
     assert hi_rows[0].bucket == lo_rows[0].bucket && hi_rows[1].bucket == lo_rows[1].bucket
     // Confirm `Body`'s `app.shared` key actually cut (`n = 2, w = 10000 > 8000`) while hot `Body` stays in `0..6`.
     let shared_hot_unsplit = compiler.shard_index("app.shared", 6u32)
-    assert hi_rows[2].bucket.class == ShardClass.Body && hi_rows[2].bucket.index < 6u8
-    assert hi_rows[3].bucket.class == ShardClass.Body && hi_rows[3].bucket.index < 6u8
+    assert hi_rows[2].bucket.class == ShardClass.Body && hi_rows[2].bucket.index < 6u16
+    assert hi_rows[3].bucket.class == ShardClass.Body && hi_rows[3].bucket.index < 6u16
     assert hi_rows[2].bucket != hi_rows[3].bucket && hi_rows[2].bucket.index.to_u32() != shared_hot_unsplit
     // `blood.diag.cold_body` hashes outside `6..8` without cold partitioning and lands in `6..8` with it.
     assert compiler.shard_index("blood.diag.cold_body", 8u32) < 6u32
-    assert hi_rows[5].bucket.class == ShardClass.Body && hi_rows[5].bucket.index >= 6u8 && hi_rows[5].bucket.index < 8u8
+    assert hi_rows[5].bucket.class == ShardClass.Body && hi_rows[5].bucket.index >= 6u16 && hi_rows[5].bucket.index < 8u16
     assert hi_rows[6].bucket.class == ShardClass.Hub
 
     // 5. Parallel worker-count determinism (`n = 72 >= 64` so `emit_buf_worker_count` fans out).
@@ -4000,6 +4290,82 @@ test "LTO shard classes isolate StdArchive stem collisions, skip same-class anch
     for i in 0u64..w1_sh.len() { assert w1_sh[i].kind == w4_sh[i].kind && w1_sh[i].spec_digest.eq(w4_sh[i].spec_digest) }
     for i in 0u64..72u64 { assert w1_rows[i].bucket == w4_rows[71u64 - i].bucket }
     assert w1_rows[3].bucket.class == ShardClass.Hub && w1_rows[6].bucket.class == ShardClass.Body && w1_rows[10].bucket.class == ShardClass.Body
+}
+
+test "LTO shard classes spread Hub past 256 buckets and cut one large Hub key past 256 pieces" {
+    assert EMIT_FN_HUB_SHARD_COUNT == SHARD_BUCKET_INDEX_LIMIT.to_u32()
+    let base = efc_sample_table(blood.drive_core.host_target_triple(), false)?
+    let hub_n: u64 = 2048
+    let units = Vec.with_capacity<DirectFnUnit>(hub_n + 3)
+    let labels = Vec.with_capacity<(blood.link.UnitId, str)>(hub_n + 3)
+    let insts = Map.new<blood.link.UnitId, blood.Hash>()
+    let wops = Map.new<blood.link.UnitId, u64>()
+    let id_body = blood.link.unit_id_name(compiler.public_symbol("app.core.big"))
+    let id_mono = blood.link.unit_id_name(compiler.public_symbol("std.Vec.push"))
+    let id_arch = blood.link.unit_id_name(compiler.public_symbol("std.bytes.validate_utf8"))
+    units.push(DirectFnUnit { id: id_body, ..ed_dummy_fn_unit("b0", 1) })
+    units.push(DirectFnUnit { id: id_mono, ..ed_dummy_fn_unit("m0", 2) })
+    units.push(DirectFnUnit { id: id_arch, ..ed_dummy_fn_unit("a0", 3) })
+    labels.push((id_body, "app.core.big")); wops.insert(id_body, 7000)
+    labels.push((id_mono, "std.Vec.push")); insts.insert(id_mono, ed_hash(9)); wops.insert(id_mono, 200)
+    labels.push((id_arch, "std.bytes.validate_utf8")); wops.insert(id_arch, 12)
+    for i in 0..hub_n {
+        let name = "pkg_${i}.f"
+        let uid = blood.link.unit_id_name(compiler.public_symbol(name))
+        units.push(DirectFnUnit { id: uid, ..ed_dummy_fn_unit("h_${i}", 100 + i) })
+        labels.push((uid, name)); wops.insert(uid, 10)
+    }
+    let tbl = EmitFrozenTable { labels, ..base.clone() }
+    let hints = ReleaseShardHints { wops, calls: Map.new() }
+    let (_, rows, shards, _, _) = emit_fn_shards_from_units_core(
+        tbl, emit_label_map_from_pairs(tbl.labels.view_of()), units.view_of(), insts,
+        .Release, .Some(hints), 2, true, .None, false, true,
+    )
+    assert rows[0].bucket.class is .Body
+    assert rows[1].bucket.class is .StdMono
+    assert rows[2].bucket.class is .StdArchive
+    let (n_body, n_hub, n_mono, n_arch, total) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    let prev: Option<u16> = .None
+    for sp in shards {
+        let .FnShard(bucket) = sp.kind else { assert false; return }
+        let raw = bucket.to_u16()
+        if prev is .Some(p) { assert p < raw }
+        prev = .Some(raw)
+        total += sp.members.len()
+        match bucket.class {
+            .Body => { n_body += 1 }
+            .Hub => { n_hub += 1 }
+            .StdMono => { n_mono += 1 }
+            .StdArchive => { n_arch += 1 }
+        }
+    }
+    assert n_body == 1 && n_hub > 256 && n_hub <= EMIT_FN_HUB_SHARD_COUNT.to_u64() && n_mono == 1 && n_arch == 1
+    assert total == hub_n + 3
+
+    // One oversized Hub namespace (> 256 * EMIT_FN_RELEASE_WOPS_PER_SHARD) cuts to 512 pieces
+    // instead of clamping at 128 or 256, so it lands in > 256 distinct Hub buckets.
+    let one_n: u64 = 2048
+    let ou = Vec.with_capacity<DirectFnUnit>(one_n)
+    let ol = Vec.with_capacity<(blood.link.UnitId, str)>(one_n)
+    let ow = Map.new<blood.link.UnitId, u64>()
+    let oic = Map.new<blood.link.UnitId, ScanInlineClass>()
+    for i in 0..one_n {
+        let name = "app.alpha.f_${i}"
+        let uid = blood.link.unit_id_name(compiler.public_symbol(name))
+        ou.push(DirectFnUnit { id: uid, ..ed_dummy_fn_unit("oh_${i}", 16 + i) })
+        ol.push((uid, name)); ow.insert(uid, 1000); oic.insert(uid, .Always)
+    }
+    let otbl = EmitFrozenTable { labels: ol, ..base }
+    let ohints = ReleaseShardHints { wops: ow, calls: Map.new(), inline_class: oic }
+    let (_, _, oshards, _, _) = emit_fn_shards_from_units_core(
+        otbl, emit_label_map_from_pairs(otbl.labels.view_of()), ou.view_of(), Map.new(),
+        .Release, .Some(ohints), 1, false, .None, false, true,
+    )
+    assert oshards.len() > 256 && oshards.len() <= 512
+    for sp in oshards {
+        let .FnShard(bucket) = sp.kind else { assert false; return }
+        assert bucket.class is .Hub
+    }
 }
 
 priv fn spt_has_hub_shard(plan: ShardPlan) -> bool {
