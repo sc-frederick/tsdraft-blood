@@ -19,7 +19,7 @@ pub const DEFAULT_EXPORT_TIMEOUT_MS: u64 = 30_000u64;
 pub struct SpanData {
     pub context: TraceContext,
     pub parent_span_id: Option<std.log.SpanId> = .None,
-    pub parent_is_remote: bool = false,
+    pub parent_locality: Locality = .Local,
     pub name: str = "",
     pub kind: SpanKind = .Internal,
     pub start_time_unix_nano: u64 = 0u64,
@@ -37,7 +37,7 @@ pub struct SpanData {
 /// Encodes the OTLP v1.3+ `Span.flags` 32-bit word for `s`.
 @inline(always)
 pub fn SpanData.otlp_flags(s: SpanData) -> u32 {
-    encode_otlp_flags(s.context.span.flags, s.parent_is_remote)
+    encode_otlp_flags(s.context.span.flags, s.parent_locality)
 }
 
 /// Elapsed duration of `s` in nanoseconds (clamped to `0` if end < start).
@@ -56,7 +56,7 @@ pub fn SpanData.duration_ns(s: SpanData) -> u64 {
 pub struct Span {
     pub context: TraceContext,
     pub parent_span_id: Option<std.log.SpanId> = .None,
-    pub parent_is_remote: bool = false,
+    pub parent_locality: Locality = .Local,
     pub name: str = "",
     pub kind: SpanKind = .Internal,
     pub start_time_unix_nano: u64 = 0u64,
@@ -140,7 +140,13 @@ pub fn Span.set_status(mut s: Span, move status: SpanStatus) {
     s.status.update(move status)
 }
 
-/// Moves `attributes` into a bounded, deduplicated attribute list, moving attribute values without cloning while `upsert_attribute` clones kept keys.
+/// Largest kept-attribute bound handled by the linear `upsert_attribute` scan before
+/// `collect_bounded_attributes` indexes first-seen key positions with `std.BTreeMap`.
+priv const LINEAR_ATTR_DEDUP_MAX: u64 = 64
+
+/// Moves `attributes` into a bounded, deduplicated attribute list (first-seen order, last value
+/// wins, empty keys ignored). When `max_val_len == 0`, values move without cloning; the linear
+/// path clones keys on each kept write, and the indexed path clones each distinct kept key once.
 priv fn collect_bounded_attributes(
     move attributes: Vec<Attribute>,
     max_attrs: u32,
@@ -150,13 +156,36 @@ priv fn collect_bounded_attributes(
     if src_len == 0u64 {
         return ([], 0u32)
     }
-    let cap: u64 = std.num.min<u64>(src_len, max_attrs.to_u64())
+    let limit: u64 = max_attrs.to_u64()
+    let cap: u64 = std.num.min<u64>(src_len, limit)
     let kept: Vec<Attribute> = if cap > 0u64 { Vec.with_capacity<Attribute>(cap) } else { [] }
     let dropped: u32 = 0u32
+    if cap <= LINEAR_ATTR_DEDUP_MAX {
+        for attr in move attributes {
+            let Attribute { key, value } = move attr
+            let non_empty: bool = key.len() > 0u64
+            if !upsert_attribute(mut kept, key, move value, max_attrs, max_val_len) && non_empty {
+                dropped = dropped.saturating_add(1u32)
+            }
+        }
+        return (move kept, dropped)
+    }
+    // BTreeMap keeps worst-case O(n log k) key lookups without needing a Random seed.
+    let index: std.BTreeMap<str, u64> = std.BTreeMap.new()
     for attr in move attributes {
         let Attribute { key, value } = move attr
-        let non_empty: bool = key.len() > 0u64
-        if !upsert_attribute(mut kept, key, move value, max_attrs, max_val_len) && non_empty {
+        if key.len() == 0u64 {
+            continue
+        }
+        if index.get_cloned(key) is .Some(pos) {
+            let clamped = clamp_attr_value(move value, max_val_len)
+            kept.set(pos, Attribute { key: move key, value: move clamped }) ?? ()
+        } else if kept.len() < limit {
+            let pos = kept.len()
+            let clamped = clamp_attr_value(move value, max_val_len)
+            index.insert(key.clone(), pos)
+            kept.push(Attribute { key: move key, value: move clamped })
+        } else {
             dropped = dropped.saturating_add(1u32)
         }
     }
@@ -221,7 +250,7 @@ pub fn Span.finish(move s: Span, end_time_unix_nano: u64) -> Option<SpanData> {
     let Span {
         context,
         parent_span_id,
-        parent_is_remote,
+        parent_locality,
         name,
         kind,
         start_time_unix_nano,
@@ -239,7 +268,7 @@ pub fn Span.finish(move s: Span, end_time_unix_nano: u64) -> Option<SpanData> {
     .Some(SpanData {
         context,
         parent_span_id,
-        parent_is_remote,
+        parent_locality,
         name,
         kind,
         start_time_unix_nano,
@@ -348,14 +377,14 @@ pub fn Tracer.start_span(
     if !decision.is_recording() {
         return Span.non_recording(move ctx)
     }
-    let (parent_span_id, parent_is_remote): (Option<std.log.SpanId>, bool) = match parent_span {
-        .Some(p) => (.Some(p.span_id), p.is_remote),
-        .None => (.None, false),
+    let (parent_span_id, parent_locality): (Option<std.log.SpanId>, Locality) = match parent_span {
+        .Some(p) => (.Some(p.span_id), known_locality(p.is_remote)),
+        .None => (.None, .Local),
     }
     Span {
         context: move ctx,
         parent_span_id,
-        parent_is_remote,
+        parent_locality,
         name: name.clone(),
         kind,
         start_time_unix_nano,
