@@ -27,6 +27,14 @@ struct QueryStd {
     /// In-process memo of verified, aged, read-only `std.names` and `std.sources` stats.
     /// Left bare so cross-namespace `QueryStd {}` literals stay valid; `K2TablesMemo` is `priv`.
     verified_tables: Option<K2TablesMemo> = .None
+    /// Target checkout root used to keep host `k2-tables` memo reads and writes outside the
+    /// checkout (in addition to `cwd`). Left bare so cross-namespace `QueryStd {}` literals stay
+    /// valid.
+    checkout_root: Option<str> = .None
+}
+
+priv fn query_std_bind_checkout_root(mut lib: QueryStd, root: str) {
+    lib.checkout_root = if root != "" { .Some(root.clone()) } else { .None }
 }
 
 priv const STD_ROWS_DOMAIN: str = "b2.drive.std-file.v8"
@@ -411,6 +419,7 @@ priv fn query_std_stage_profiled(lib: QueryStd, delta: blood.ingest.IngestDelta,
         cand.rule = .WhenClean
         return cand
     }
+    let sm_hasher = blood.ingest.sourcemap_hasher_new()
     for f in files {
         if f.checkout is .Some(checkout) { cand.checkout_files.push(checkout.clone()) }
         for row in f.rows {
@@ -421,7 +430,15 @@ priv fn query_std_stage_profiled(lib: QueryStd, delta: blood.ingest.IngestDelta,
             cand.records.push(blood.ingest.Record { kind: .SlotForm, key: b.form, payload: row.form.clone() })
             if b.text is .Some(t) {
                 cand.records.push(blood.ingest.Record { kind: .Text, key: t, payload: row.snippet.clone() })
-                if row.source_map is .Some(sm) { cand.records.push(blood.ingest.sourcemap_record(sm)) }
+                if row.source_map is .Some(sm) {
+                    let rec = blood.ingest.sourcemap_record_with(mut sm_hasher, sm)
+                    let def_tag: Option<blood.codec.DefTag> = match qv2_peek_slot_form_bytes(row.form.view_of()) {
+                        .Some((tag, _)) => blood.codec.def_tag_of(tag)
+                        .None => .None
+                    }
+                    rec.key = blood.ingest.staged_sourcemap_key(def_tag, b.targets.len(), t, b.def, rec.key)
+                    cand.records.push(move rec)
+                }
             }
         }
     }
@@ -582,6 +599,11 @@ const STD_SOURCES_DOMAIN: str = "b2.drive.std-sources.v3"
 
 fn StdOverlay.records(s: StdOverlay) -> u64 {
     if s.catalog is .Some(c) { c.catalog_count } else { 0u64 }
+}
+
+/// Library records newly staged by this overlay (0 when reusing a backed store).
+priv fn std_overlay_added_records(s: StdOverlay) -> u64 {
+    if s.origin is .Backed { 0u64 } else { s.records() }
 }
 
 /// Verify that `spans` exactly partition `body[decls_start..body_len]` in strictly ascending
@@ -1218,13 +1240,13 @@ priv fn read_std_table_bytes(
 /// Descriptor-bound verification of `std.names` and `std.sources` under a pinned
 /// `k2-std/<row_key_hex>` directory descriptor. Delegates to `verify_k2_tables_at_in` using
 /// [[guarded_std_tables_memo_dir]] (read-only when `lib.frozen`, non-fatal on unusable or
-/// cwd-checkout caches) and the current wall-clock second, reusing a `K2TablesMemo` when eligible.
+/// in-checkout caches) and the current wall-clock second, reusing a `K2TablesMemo` when eligible.
 /// Returns `false` when `lib` is unsealed (zero digests) or
 /// either table is missing, non-regular, symlinked, oversized, mutated mid-read, or fails digest
 /// verification. On a memo miss, both files are read before comparing digests.
 priv fn verify_k2_tables_at(lib: QueryStd, bundle_fd: std.os.DirFd) -> bool needs { std.os.Libc } {
     let access: blood.host.CacheAccess = if lib.frozen { .ReadOnly } else { .ReadWrite }
-    let cache_dir = guarded_std_tables_memo_dir(.None, access)
+    let cache_dir = guarded_std_tables_memo_dir(lib.checkout_root, access)
     verify_k2_tables_at_in(lib, bundle_fd, cache_dir, std.rt.wall_ns() / NS_PER_SEC)
 }
 
@@ -1255,16 +1277,21 @@ priv fn close_pinned_names(move pinned: Option<PinnedNamesFd>) needs { std.sys.F
 
 /// Streaming verification of `std.names` and `std.sources` under `dir` that
 /// keeps the single verified `std.names` descriptor open for callers that may
-/// read it on a cache miss. When `now_sec` is supplied and both opened files
-/// match `lib.verified_tables` (aged, read-only, unchanged `ctime`), skips
-/// re-reading and re-hashing the table bytes. Otherwise both files are read
-/// before comparing digests. Matches `read_std_tables_sealed` acceptance:
-/// returns `.Some(.Unsealed)` for zero digests and `.None` on any refusal.
+/// read it on a cache miss. When `now_sec` is supplied, `BLOOD_VERIFY` is
+/// inactive (`VerifyMode.Remember`), and both opened files are native, aged,
+/// read-only POSIX regular files with unchanged `ctime`, reuses
+/// `lib.verified_tables` or `memo_cache`'s pinned `0700` `k2-tables` directory
+/// to skip reading and hashing both tables; an unfrozen in-process hit or
+/// verified miss (with unchanged post-read `ctime`) warms `k2-tables/` when
+/// absent. Otherwise both files are read before comparing digests. Matches
+/// `read_std_tables_sealed` acceptance: returns `.Some(.Unsealed)` for zero
+/// digests and `.None` on any refusal.
 priv fn verify_k2_tables_open(
     lib: QueryStd,
     dir: str,
     now_sec: Option<i64>,
-) -> Option<K2TablesCheck> needs { std.sys.Fs } {
+    memo_cache: StdMemoCache = .Off,
+) -> Option<K2TablesCheck> needs { std.os.Libc, std.sys.Fs } {
     if lib.catalog.is_zero() || lib.sources.is_zero() { return .Some(.Unsealed) }
     let (names_fd, names_lstat, names_before) =
         open_std_table_fd("$dir/std.names", STD_PACK_LIMIT) ?? return .None
@@ -1274,14 +1301,23 @@ priv fn verify_k2_tables_open(
         std.sys.close_quiet(move names_fd)
         return .None
     }
-    if now_sec is .Some(now)
-        && lib.verified_tables is .Some(memo)
-        && std.sys.Fs.native_fd(names_fd) is .Some(_)
-        && std.sys.Fs.native_fd(sources_fd) is .Some(_)
-        && names_lstat.changed == names_before.changed
-        && sources_lstat.changed == sources_before.changed
-        && std_tables_memo_for(lib, names_before, sources_before, now) == .Some(memo)
-    {
+    let names_pre = stable_native_table_stat(names_fd, names_lstat, names_before, names_before)
+    let sources_pre =
+        stable_native_table_stat(sources_fd, sources_lstat, sources_before, sources_before)
+    let lookup = std_tables_memo_lookup(lib, now_sec, names_pre, sources_pre, memo_cache)
+    let memo_hit = match lookup {
+        .Hit(_) => true
+        .Miss { expected, cache_dir } => {
+            if lib.verified_tables == .Some(expected) {
+                if !lib.frozen { std_tables_memo_store(cache_dir, expected) }
+                true
+            } else {
+                false
+            }
+        }
+        .Ineligible => false
+    }
+    if memo_hit {
         std.sys.close_quiet(move sources_fd)
         return .Some(.Verified(PinnedNamesFd { fd: move names_fd, stat: names_before }))
     }
@@ -1295,12 +1331,24 @@ priv fn verify_k2_tables_open(
     } else {
         .None
     }
+    let sources_stable = match sources_res {
+        .Some((_, after)) =>
+            stable_native_table_stat(sources_fd, sources_lstat, sources_before, after) is .Some(_)
+        .None => false
+    }
     std.sys.close_quiet(move sources_fd)
-    if names_res is .Some((names_digest, _))
+    if names_res is .Some((names_digest, names_after))
         && sources_res is .Some((sources_digest, _))
         && names_digest == lib.catalog
         && sources_digest == lib.sources
     {
+        if !lib.frozen
+            && sources_stable
+            && stable_native_table_stat(names_fd, names_lstat, names_before, names_after) is .Some(_)
+            && lookup is .Miss { expected, cache_dir }
+        {
+            std_tables_memo_store(cache_dir, expected)
+        }
         .Some(.Verified(PinnedNamesFd { fd: move names_fd, stat: names_before }))
     } else {
         std.sys.close_quiet(move names_fd)
@@ -1434,13 +1482,26 @@ priv fn query_std_verify_full() -> bool needs { std.os.Libc } {
     blood.drive_core.VerifyMode.from_env() is blood.drive_core.VerifyMode.Verify
 }
 
+priv fn std_tables_host_memo(
+    lib: QueryStd,
+    disk: blood.drive_core.Disk,
+    read_cache: bool,
+) -> (Option<i64>, StdMemoCache) needs { std.os.Libc } {
+    let memo_now: Option<i64> = if read_cache { std_tables_memo_now() } else { .None }
+    let memo_cache: StdMemoCache = if memo_now is .Some(_) && disk.is_system() {
+        .Host(lib.checkout_root.clone())
+    } else {
+        .Off
+    }
+    (memo_now, memo_cache)
+}
+
 fn QueryStd.genesis(
     mut lib: QueryStd,
     mut disk: blood.drive_core.Disk,
     dir: str,
     location: Option<str>,
     emit: bool,
-    checkout_root: Option<str> = .None,
 ) -> Option<(StdOverlay, StdNames)> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     lib.verified_tables = .None
     let bundle = std_bundle(lib.dir, lib.key)
@@ -1450,7 +1511,7 @@ fn QueryStd.genesis(
     // still materializes without reading cached genesis while honoring `lib.frozen`.
     let sealing = lib.catalog.is_zero() && lib.sources.is_zero() && bundle == dir && lib.files is .Some(_)
     if verify && !sealing { return Option<(StdOverlay, StdNames)>.None }
-    lib.genesis_at(mut disk, dir, location, emit, !verify, checkout_root)
+    lib.genesis_at(mut disk, dir, location, emit, !verify)
 }
 
 priv fn QueryStd.genesis_at(
@@ -1460,19 +1521,13 @@ priv fn QueryStd.genesis_at(
     location: Option<str>,
     emit: bool,
     read_cache: bool,
-    checkout_root: Option<str>,
 ) -> Option<(StdOverlay, StdNames)> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     lib.verified_tables = .None
     let bundle = std_bundle(lib.dir, lib.key)
     let verified_memo: Option<K2TablesMemo> = .None
     let preloaded: Option<StdTables> = if lib.k2 {
         let sources_mode = if emit { StdSourcesLoad.ReadBytes } else { StdSourcesLoad.DigestOnly }
-        let memo_now: Option<i64> = if read_cache { std_tables_memo_now() } else { .None }
-        let memo_cache: StdMemoCache = if memo_now is .Some(_) && disk.is_system() {
-            .Host(checkout_root.clone())
-        } else {
-            .Off
-        }
+        let (memo_now, memo_cache) = std_tables_host_memo(lib, disk, read_cache)
         let loaded = read_std_tables_sealed(lib, bundle, sources_mode, memo_now, memo_cache)
             ?? return Option<(StdOverlay, StdNames)>.None
         match move loaded {
@@ -1485,8 +1540,9 @@ priv fn QueryStd.genesis_at(
     } else { .None }
     if read_cache && lib.dir != "" && bundle != dir {
         // Only a sealed, immutable toolchain sysroot opens lazily (mid-pack damage fails closed
-        // on demand, `BLOOD_VERIFY=1|full`, `Session.audit`, `Session.admit_image`, and compaction;
-        // `BLOOD_VERIFY=1|full` also bypasses cached genesis). Mutable user-cache capsules stay
+        // on demand, `BLOOD_VERIFY=1|full`, `Session.audit`, compaction, and `Session.admit_image`
+        // while the lazy prefix stays mounted before publish; `BLOOD_VERIFY=1|full` also bypasses
+        // cached genesis). Mutable user-cache capsules stay
         // eager so mid-pack damage self-heals and pruning cannot race.
         let mode = if query_std_is_sealed(lib) {
             if query_std_backing(lib).dir() is .Some(sd) && sd == bundle {
@@ -1607,11 +1663,11 @@ priv fn query_std_check_selects_hit(names: Vec<str>, selects: blood.ingest.Froze
     false
 }
 
-/// Whether an overlay may run only on an empty store or also on a genesis-backed published store.
+/// Whether `query_std_overlay_with` retains a verified `StdNames` table in `memo`.
 @derive(Copy)
-priv enum OverlayBase {
-    GenesisOnly
-    AllowBacked
+priv enum OverlayMemo {
+    Discard
+    Retain
 }
 
 /// In-memory memo of a verified `StdNames` table for one mounted `QueryStd`.
@@ -1725,16 +1781,16 @@ fn QueryStd.overlay(mut lib: QueryStd, mut disk: blood.drive_core.Disk, root: st
     let memo: Option<StdNamesMemo> = .None
     query_std_overlay_with(
         mut lib, mut disk, root, location, cmd, mut owner, delta, workers, packages,
-        mut registry, mut sites, test_paths, .GenesisOnly, mut memo,
+        mut registry, mut sites, test_paths, mut memo, .Discard,
     )
 }
 
-/// Stage only local checkout files against the frozen `std` index. Under `OverlayBase.AllowBacked`,
-/// a published session whose pinned backing genesis matches `lib` with no touched library rows
-/// keeps its existing library rows in place (`prefix` is `.None`, `origin` is `.Backed`).
-/// `memo` retains the verified `StdNames` keyed by `(key, catalog, sources)` across backed non-emit
-/// calls so repeat edits avoid re-reading and re-hashing `backing.pack`, `std.names`, and
-/// `std.sources`.
+/// Stage only local checkout files against the frozen `std` index. A published session whose
+/// pinned backing genesis matches `lib` with no touched library rows keeps its existing library
+/// rows in place (`prefix` is `.None`, `origin` is `.Backed`).
+/// When `memo_mode` is `.Retain`, `memo` keeps the verified `StdNames` keyed by
+/// `(key, catalog, sources)` across backed non-emit calls so repeat edits avoid re-reading and
+/// re-hashing `backing.pack`, `std.names`, and `std.sources`.
 priv fn query_std_overlay_with(
     mut lib: QueryStd,
     mut disk: blood.drive_core.Disk,
@@ -1748,13 +1804,12 @@ priv fn query_std_overlay_with(
     mut registry: Vec<V2Decl>,
     mut sites: ImportSites,
     test_paths: Set<str>,
-    base: OverlayBase,
     mut memo: Option<StdNamesMemo>,
+    memo_mode: OverlayMemo = .Retain,
 ) -> Option<Vec<blood_core.EditOp>> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     let dir = std.path.parent(location ?? return .None) ?? return .None
     let backed = owner.owner().generation.value != 0
-    if (backed && base is .GenesisOnly) ||
-        blood.drive_core.env_value_disabled(blood.drive_core.env_text("BLOOD_STD_SNAPSHOT")) ||
+    if blood.drive_core.env_value_disabled(blood.drive_core.env_text("BLOOD_STD_SNAPSHOT")) ||
         query_std_verify_full() { return .None }
     let selectors: Vec<str> = []
     let emit = match cmd {
@@ -1799,7 +1854,7 @@ priv fn query_std_overlay_with(
         if blood.ingest.pkg_id_of_path(lib.packages, path) != blood.ingest.pkg_id_of_path(delta.pkgs, path) { return .None }
     }
     let started = std.rt.monotonic_ns()
-    let can_memo = backed && !emit
+    let can_memo = memo_mode is .Retain && backed && !emit
         && !lib.key.is_zero() && !lib.catalog.is_zero() && !lib.sources.is_zero()
     let memo_tree: Option<blood_core.SnapshotId> = match memo {
         .Some(m) if can_memo && m.key == lib.key
@@ -1812,6 +1867,7 @@ priv fn query_std_overlay_with(
         }
         .Some | .None => .None
     }
+    query_std_bind_checkout_root(mut lib, root)
     let (overlay, table) = match memo_tree {
         .Some(want_tree) => {
             let .Some(m) = memo else { return .None }
@@ -1821,8 +1877,7 @@ priv fn query_std_overlay_with(
             (StdOverlay { origin: .Backed, catalog_source: move src }, m.table.clone())
         }
         .None => {
-            let checkout: Option<str> = if root != "" { .Some(root.clone()) } else { .None }
-            let (ov, tbl) = lib.genesis(mut disk, dir, location, emit, checkout) ?? return .None
+            let (ov, tbl) = lib.genesis(mut disk, dir, location, emit) ?? return .None
             if query_std_selects_blocked(cmd, selectors, tbl) { return .None }
             if backed {
                 let (want_tree, got_catalog) = match ov.prefix {
@@ -1870,9 +1925,8 @@ priv fn query_std_overlay_with(
 /// A second independent seal covers the stage domains, cache format,
 /// target and package policy. Rebuilding it never re-imports the rows.
 fn QueryStd.proofs(lib: QueryStd, disk: blood.drive_core.Disk, location: Option<str>, move prefetch: Set<u64>, mut request: blood.query.QueryRequest) needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
-    let _ = disk
     if query_std_verify_full() { return }
-    let _ = lib.proofs_at(location, move prefetch, mut request, true)
+    let _ = lib.proofs_at(disk, location, move prefetch, mut request, true)
 }
 
 priv fn std_files_present(dir: str, leaves: [str]) -> bool needs { std.sys.Fs } {
@@ -1938,7 +1992,12 @@ priv fn query_std_aliases_user_cache(dir: str) -> bool needs { std.os.Libc } {
 /// and trusted. Normal runs verify the pack stamp, header/footer, and slot-table
 /// metadata at pin time and each demanded frame's `blob_id` on read; undemanded frames
 /// are verified in full under `BLOOD_VERIFY=1|full` (`BackingVerify.Audit`),
-/// `Session.audit`, `Session.admit_image`, and compaction.
+/// `Session.audit`, compaction, and `Session.admit_image` only while a lazy genesis
+/// prefix remains mounted before publish (after publish, `Session.admit_image` loads and
+/// checks via `blob_id` only the subset documented on `Session.admit_image`: `head.indexes`,
+/// the `definitions`/`bindings`/`names`/`candidates` radix trees, the `ix.members` and
+/// `head.image.assets` root pages only (not their descendant pages, asset blobs, or
+/// `ix.retired`/`ix.references`/`ix.asset_paths`), and definition form blobs).
 priv fn query_std_backing(lib: QueryStd) -> blood.store_v2.StdBacking needs { std.os.Libc } {
     let verify = if query_std_verify_full() {
         blood.store_v2.BackingVerify.Audit
@@ -2066,6 +2125,7 @@ priv fn std_runtime_matches_pinned(
 /// certified.
 priv fn QueryStd.proofs_at(
     lib: QueryStd,
+    disk: blood.drive_core.Disk,
     location: Option<str>,
     move prefetch: Set<u64>,
     mut request: blood.query.QueryRequest,
@@ -2076,17 +2136,14 @@ priv fn QueryStd.proofs_at(
     // Check request eligibility and compute its proof key before reading the
     // manifest-sealed K2 tables so ineligible requests (e.g. `dev_image`
     // direct execution) perform zero table I/O; eligible requests always
-    // authenticate both tables on disk (reusing `lib.verified_tables` only for
-    // native, aged, read-only matches under `VerifyMode.Remember`) before
-    // consulting any proof, retaining `std.names` for miss-path runtime checks.
+    // authenticate both tables on disk (reusing `lib.verified_tables` or the
+    // guarded host `k2-tables` memo only for native, aged, read-only matches
+    // under `VerifyMode.Remember`) before consulting any proof, retaining
+    // `std.names` for miss-path runtime checks.
     let packaged = blood.query.StdSource.for_request(request, bundle) ?? return false
     let names_fd: Option<PinnedNamesFd> = if lib.k2 {
-        let memo_now: Option<i64> = if read_cache && lib.verified_tables is .Some(_) {
-            std_tables_memo_now()
-        } else {
-            .None
-        }
-        let checked = verify_k2_tables_open(lib, bundle, memo_now) ?? return false
+        let (memo_now, memo_cache) = std_tables_host_memo(lib, disk, read_cache)
+        let checked = verify_k2_tables_open(lib, bundle, memo_now, memo_cache) ?? return false
         match move checked {
             .Verified(pinned) => if !lib.frozen && lib.dir != "" {
                 .Some(move pinned)

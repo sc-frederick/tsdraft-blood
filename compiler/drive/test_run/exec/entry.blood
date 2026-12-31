@@ -462,13 +462,19 @@ priv struct K2TestStdProofs {
     cold_reach: Option<blood.query.StdSource>
 }
 
+@derive(Copy, Eq)
+priv enum K2ColdReachProbe { Skip, Probe }
+
 /// Resolve the execution and cold-reach `std` proofs for a `test` admission using
 /// `k2_test_wants_std_proofs`. The execution probe targets scratch `dir` under `--frozen` or
-/// the store's `k2-tests` cache otherwise; cold reach always probes scratch `dir`.
+/// the store's `k2-tests` cache otherwise. Because `reach_want` implies `exec_want`,
+/// `QueryStd.proofs` ignores `cache_dir`, and `StdSource.for_request` normalizes
+/// `CloseTarget.dev_image = false` for `.Roots(_)` (the only field `k2_reach_request` clears),
+/// `.Probe` reuses `exec` directly without re-reading `std.names` or `std.sources`.
 priv fn k2_test_resolve_std_proofs(
     disk: blood.drive_core.Disk, lib: QueryStd, sites: ImportSites, q: blood.query.QueryRequest,
     dir: str, frozen: bool, inv_db: str, pre_edit_pin: blood.query.CacheStamp,
-    staged_only: bool, direct: bool, prior_none: bool, unaccepted_reach: bool, generation: u64
+    staged_only: bool, direct: bool, cold_probe: K2ColdReachProbe,
 ) -> K2TestStdProofs needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     let exec_cache_dir = if frozen { k2_exec_cache_dir(dir, direct) } else if inv_db == "" { "" } else { k2_exec_cache_dir(inv_db, direct) }
     let (exec_want, reach_want) = k2_test_wants_std_proofs(inv_db, frozen, pre_edit_pin, q, sites, staged_only, exec_cache_dir, k2_test_cohort_enabled())
@@ -480,14 +486,7 @@ priv fn k2_test_resolve_std_proofs(
         lib.proofs(disk, lib.pack_path(probe.mode), sites.library.prefetch.clone(), mut probe)
         move probe.proofs
     } else { .None }
-    let cold_reach: Option<blood.query.StdSource> = if prior_none && (unaccepted_reach || generation == 0) && reach_want {
-        let probe = blood.query.QueryRequest {
-            scope: .Roots([]), index: .BranchGreen, copy_answers: false,
-            cache_dir: dir.clone(), ..k2_reach_request(q)
-        }
-        lib.proofs(disk, lib.pack_path(probe.mode), sites.library.prefetch.clone(), mut probe)
-        move probe.proofs
-    } else { .None }
+    let cold_reach: Option<blood.query.StdSource> = if cold_probe is .Probe && reach_want { exec_proofs.clone() } else { .None }
     K2TestStdProofs { exec: move exec_proofs, cold_reach: move cold_reach }
 }
 
@@ -865,7 +864,10 @@ priv fn k2_test_checkout_once(
         .Err(.WrongBranch) => fail HostRefusal { text: K2_WRONG_BRANCH_MESSAGE }
         .Err(.StaleBacking) => fail HostRefusal { text: STALE_BACKING_MESSAGE }
         .Err(.Superseded) => fail HostRefusal { text: SUPERSEDED_MSG }
-        .Err(.OpenFailed { message }) => fail HostRefusal { text: "cannot open $store: $message" }
+        .Err(.OpenFailed { message }) => {
+            let safe_store = blood.drive_core.sanitize_terminal_text(store, false, 0u64)
+            fail HostRefusal { text: "cannot open $safe_store: $message" }
+        }
     }
     let open_anchor = owner.anchor()
     observed_anchor = .Some(open_anchor)
@@ -992,9 +994,13 @@ priv fn k2_test_checkout_once(
     let dir = blood.drive_core.scratch_work_dir("k2-plan")?
     defer { std.os.remove_all(dir) ?? () }
     let unaccepted_reach = was_cold || staged_only
+    let cold_probe: K2ColdReachProbe = if (req.targets.len() != 0 || req.cases is .Replay)
+        && reset_roots is .None && !(projection is .Projected(_))
+        && prior is .None && (unaccepted_reach || owner.owner().generation.value == 0)
+    { .Probe } else { .Skip }
     let K2TestStdProofs { exec: exec_proofs, cold_reach: cold_std_proofs } = k2_test_resolve_std_proofs(
         disk, lib, sites, q, dir, inv.read_only_store, inv.db, pre_edit_pin, staged_only,
-        direct, prior is .None, unaccepted_reach, owner.owner().generation.value,
+        direct, cold_probe,
     )
     blood.drive_core.advance_span(mut prof, mut phase, .Select)
     let reach_dir = "${inv.db}/k2-reach"
@@ -1064,7 +1070,11 @@ priv fn k2_test_checkout_once(
         store_env,
     })
     let limits = blood.runner.TimeoutConfig.from_env()
-    let verdicts = k2_verdicts_for(inv, req, identity, k2_run_library(lib), target, policy, direct)
+    let verdicts: K2Verdicts = if selection.plan.picks.is_empty() && !selection.plan.wide {
+        .Off
+    } else {
+        k2_verdicts_for(inv, req, identity, k2_run_library(lib), target, policy, direct)
+    }
     let lazy_sites = match move lazy_seed {
         .Some((pol, cat_key, files)) => if decls.len() != 0 {
             qv2_lazy_sites_seeded(
@@ -1078,7 +1088,7 @@ priv fn k2_test_checkout_once(
         db: inv.db.clone(), root: root.clone(), dir: dir.clone(), target, direct,
         identity: identity.clone(), policy, limits, sites, lazy_sites,
         program: .Some(program), lib: .Some(lib.clone()), sealed_files,
-        workers: run_workers, mode: run_mode, frozen: inv.read_only_store, verdicts, partial, system_fs, failed_replays: run_replays,
+        workers: run_workers, mode: run_mode, frozen: inv.read_only_store, offline: inv.frozen || inv.offline, verdicts, partial, system_fs, failed_replays: run_replays,
         branch: inv.branch.clone(), witness_mode: test_witness_build_mode(req), held_lock_ids: lock_scope.held_lock_ids.clone()
     }
     let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
@@ -1147,8 +1157,21 @@ pub fn dispatch_test_plan_k2(inv: CliInvocation, identity: blood.emit.BinaryIden
         match resolve_test_failed_targets(inv.db, inv.format) {
             FailedTargetsOutcome.Done { rendered } => return rendered
             FailedTargetsOutcome.Targets { targets, replays, head } => {
-                if base_req.cases is .Default && !base_req.list && !base_req.update && !base_req.trace {
+                if base_req.cases is .Default && !base_req.list && !base_req.trace {
                     failed_replays = k2_decode_failed_replays(targets, replays)
+                    if base_req.update {
+                        // Let pure default-ring seeds run the normal 0..TEST_SEED_RING_LEN sweep
+                        // so `--failed --update` can still rewrite their expect snapshots.
+                        for et in targets {
+                            let key = test_run_log_failure_key(et.id, et.name)
+                            let in_ring = match failed_replays.get_view(key) {
+                                .Some(fr) => fr.witness.draws.is_empty()
+                                    && fr.witness.seed < blood.query.TEST_SEED_RING_LEN
+                                .None => false
+                            }
+                            if in_ring { let _ = failed_replays.remove(key) }
+                        }
+                    }
                 }
                 trusted_head = head
                 run_req = TestRequest { targets: [], exact_targets: targets, failed: false, ..base_req.clone() }

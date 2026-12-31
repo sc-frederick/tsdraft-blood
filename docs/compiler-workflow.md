@@ -72,9 +72,9 @@ blood load --stage-only .
 
 | Flag | Use |
 |---|---|
-| `--dev`, `--release` | No optimization, for a quick try; or the default, a release build |
-| `--opt` | Set the optimization level |
-| `--lto`, `--pgo` | Tune a release build |
+| `--dev`, `--release` | Unoptimized build, or release (default) |
+| `--opt` | Optimization level |
+| `--lto`, `--pgo` | Tune release; merge `.profraw` with matching host `llvm-profdata` (not shipped) |
 | `--asan`, `--tsan`, `--ubsan` | One sanitizer at a time. `--ubsan` covers only C and Objective-C sources; Blood checks its own arithmetic and bounds |
 | `--symbols` | Keep symbols. ELF and Mach-O builds include source lines, arguments, locals and struct fields where available. ELF builds get a build ID. On a Mac, programs and dynamic libraries for Apple systems also get `OUT.dSYM` if `dsymutil` works |
 | `--emit cdylib`, `--emit staticlib` | C library. `--emit-header PATH` writes its header; non-`blood` `--rt-prefix NAME` renames runtime hooks and hides `staticlib` internals |
@@ -123,7 +123,7 @@ the checkout).
   `v1/pkgs/`, `v1/run/`, `toolchain/pgo/`, `objs/dev-*`, external overrides, and `--db` stores.
 
 `blood cache prune [--max-gb N] [--dry-run]` also prunes `objs/dev-*` providers, `v1/run/`,
-`toolchain/pgo/`, `v1/pkgs/` and `v1/pkgs/git/` (keeping `.git-*` receipts), `BLOOD_OBJ_CACHE` and
+`toolchain/pgo/`, `v1/pkgs/` (`git/`, `native/`; keeps `.git-*` receipts), `BLOOD_OBJ_CACHE` and
 `BLOOD_PKG_CACHE` overrides, and rebuildable caches in the active store. `--max-gb 0` clears all
 eligible entries; `--dry-run` only reports.
 
