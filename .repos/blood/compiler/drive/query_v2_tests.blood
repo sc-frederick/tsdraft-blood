@@ -254,7 +254,7 @@ test "a repeated --json check answers its full report from the seal: no producer
             let records = edits.len()
             let _ = blood.query.ingest_k2(mut owner, move edits)?
             let cs = blood.query.QuerySession.check(move owner, request)?
-            let full = qv2_json(mut cs, records, request, Map.new(), [])
+            let full = qv2_json_with_output(mut cs, records, request, Map.new(), [])
             assert full.code == 0u8
             let first = std.json.decode<V2Report>(full.text.trim())?
             // A new process at the same pin and checkout: the seal the CLI asks before importing.
@@ -1206,12 +1206,41 @@ test "a body edit adds a private sibling, a qualified call and a new dot member 
         if blood.drive_core.env_text("BLOOD_QUERY_V2_COLD") != "1" { assert edit.files is .None }
 
         // Both files changed, with exactly the same set of public keys and total
-        // count. Moving an owner still requires full admission.
+        // count. Moving an owner declines checkout_edit; incremental mode reuses
+        // the backed overlay while disabled snapshots or cold mode load std.
         ing_put_text(mut disk, "$root/rows.blood", "namespace app; $other $helper")?
         ing_put_text(mut disk, "$root/use.blood", "$call $rows")?
         let moved = query_std(mut disk, "$dir/sysroot", image)?
-        assert qv2_run(inv, root, mut moved, id, mut off)?.code == 0
-        assert moved.files is .Some
+        let p_moved = qv2_test_profile()
+        assert qv2_run(inv, root, mut moved, id, mut p_moved)?.code == 0
+        let snap_off = blood.drive_core.env_value_disabled(blood.drive_core.env_text("BLOOD_STD_SNAPSHOT"))
+        if qv2_cache_mode() is .Cold || snap_off || query_std_verify_full() {
+            assert moved.files is .Some
+        } else {
+            assert p_moved.query is .Some(qm) && !(qm.fallback is .NoFallback)
+            assert moved.files is .None
+            let cache = k2_cache_dir("$dir/db")
+            let .Some(seal) = (try blood.query.read_index(cache, .BranchGreen)).ok() else { assert false; return }
+            let .Some(cat_key) = seal.catalog else { assert false; return }
+            let .Some(cat) = checkout_directory_in(cache, .Accepted, cat_key, query_std_backing(moved)) else { assert false; return }
+            let moved_count = 0u64
+            for d in cat.declarations.view_of() {
+                if d.name.pkg == "app" && (d.name.label == "Row" || d.name.label == "Row.read") {
+                    assert d.path == "use.blood"
+                    moved_count += 1u64
+                }
+            }
+            assert moved_count == 2u64
+            // Moving Row back with snapshots disabled still loads std via full import.
+            let saved_snap = bp_save_env(["BLOOD_STD_SNAPSHOT"])
+            defer { bp_restore_env(saved_snap) }
+            blood.drive_core.host_setenv("BLOOD_STD_SNAPSHOT", "0")
+            ing_put_text(mut disk, "$root/rows.blood", "namespace app; $rows $other $helper")?
+            ing_put_text(mut disk, "$root/use.blood", call)?
+            let full = query_std(mut disk, "$dir/sysroot", image)?
+            assert qv2_run(inv, root, mut full, id, mut off)?.code == 0
+            assert full.files is .Some
+        }
     }
 }
 
@@ -1299,7 +1328,7 @@ test "a dead const stops baking in a scoped check when the same edit removes its
     }
 }
 
-test "a private dot companion or owner follows its file even when the receiver type is inferred" {
+test "a private dot companion follows its file and a private owner follows its namespace even when the receiver type is inferred" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         blood.dev_x64.enable_test_host_override()
         for (vis, method_vis) in [("pub", "priv"), ("priv", "pub")] {
@@ -1325,10 +1354,19 @@ test "a private dot companion or owner follows its file even when the receiver t
             assert qv2_run(inv, root, mut lib, id, mut p)?.code == 0
             let before = blood.store_v2.recover_tip(k2_store_dir(inv.db))?.owner()
 
-            // Only the grouping changed. A bucket shared by the whole package
-            // would still find hidden, even from the file that just lost it.
+            // A `priv` companion stays file-local; a `pub` companion on a `priv` owner is shared
+            // across sibling files in the same `(pkg, ns)` and refused outside that namespace.
             ing_put_text(mut disk, a, closed)?
-            ing_put_text(mut disk, b, "namespace app; $call")?
+            if vis == "priv" {
+                ing_put_text(mut disk, b, "namespace app; $call")?
+                assert qv2_run(inv, root, mut lib, id, mut p)?.code == 0
+                let sib_fresh = CliInvocation { db: "$dir/sib-fresh", branch: "main", format: .Compact, cmd: .Check { names: [] } }
+                assert qv2_run(sib_fresh, root, mut lib, id, mut p)?.code == 0
+                before = blood.store_v2.recover_tip(k2_store_dir(inv.db))?.owner()
+                ing_put_text(mut disk, b, "namespace app.sub; fn value() -> u8 { app.make().hidden() }")?
+            } else {
+                ing_put_text(mut disk, b, "namespace app; $call")?
+            }
             let moved = qv2_run(inv, root, mut lib, id, mut p)?
             assert moved.code == 1 && moved.text.contains("dot_call")
             assert blood.store_v2.recover_tip(k2_store_dir(inv.db))?.owner() == before
@@ -1671,15 +1709,15 @@ test "query root refuses mismatched explicit --db while preferring cwd for impli
 
 test "implicit query root is canonicalized so absolute, parent-bouncing, and mixed targets resolve" {
     provide { std.os.Libc } {
+        let disk = blood.drive_core.system_disk()
+        let .Some(raw_here) = blood.drive_core.pkg_root_above(mut disk, ".") else { std.test.skip("cwd is not inside a Blood package"); return }
         let dir = std.os.temp_dir("/tmp", "b2-qroot-canon")?
         defer { let _ = try std.os.remove_all(dir) }
         let other = "$dir/other"
         let db = "$dir/st"
         std.os.mkdir_all(other)?
-        let disk = blood.drive_core.system_disk()
         blood.drive_core.disk_make_dir_all(mut disk, db)?
         k2_remember_root(mut disk, db, "main", other.clone())
-        let .Some(raw_here) = blood.drive_core.pkg_root_above(mut disk, ".") else { return }
         let want_here = checkout_dir_key(disk, raw_here.clone()) ?? raw_here
         let implicit = query_v2_root_from(mut disk, .Check { names: [] }, db, "main", false, ".")?
         assert implicit == want_here && blood.drive_core.path_is_abs(implicit)
@@ -2293,7 +2331,7 @@ test "explicit --db refuses store verbs on another worktree while load rebinds" 
         blood.dev_x64.enable_test_host_override()
         let quiet = lc_quiet()
         defer { lc_restore(quiet) }
-        let saved_env = bp_save_env(["BLOOD_STD_STORE", "BLOOD_CALLS", "BLOOD_DAEMON"])
+        let saved_env = bp_save_env(["BLOOD_STD_STORE", "BLOOD_CALLS"])
         defer { bp_restore_env(saved_env) }
         let dir = std.os.temp_dir(sse_tmp(), "qv2-db-ws-refuse")?
         defer { std.os.remove_all(dir) ?? () }
@@ -2301,7 +2339,6 @@ test "explicit --db refuses store verbs on another worktree while load rebinds" 
         defer { let _ = try { provide { PfPosixCwd } { PfPosixCwd.chdir(saved_cwd)? } } }
         blood.drive_core.host_setenv("BLOOD_STD_STORE", "0")
         blood.drive_core.host_setenv("BLOOD_CALLS", "$dir/calls.jsonl")
-        blood.drive_core.host_setenv("BLOOD_DAEMON", "0")
 
         let a = "$dir/a"
         let b = "$dir/b"
@@ -2498,12 +2535,14 @@ test "load hints to run from the workspace root when targeting a declared member
     }
 }
 
-test "load member hint sanitizer replaces ASCII and C1 controls" {
+test "load member hint sanitizer replaces ASCII, C1, separator, and BiDi controls" {
     assert qv2_sanitize_ctrl("plain/path") == "plain/path"
     assert qv2_sanitize_ctrl("a\x1bb\x0dc\x0ad\x7fe") == "a?b?c?d?e"
     assert qv2_sanitize_ctrl("x\u{009b}y") == "x?y"
     assert qv2_sanitize_ctrl("x\u{009b}\u{0085}y") == "x??y"
-    assert qv2_sanitize_ctrl("x\u{00a0}y") == "x\u{00a0}y"
+    assert qv2_sanitize_ctrl("x\u{2028}y\u{2029}z") == "x?y?z"
+    assert qv2_sanitize_ctrl("a\u{061c}\u{200e}\u{200f}\u{202a}\u{202e}\u{2066}\u{2069}b") == "a???????b"
+    assert qv2_sanitize_ctrl("x\u{00a0}\u{0627}\u{2026}y") == "x\u{00a0}\u{0627}\u{2026}y"
 }
 
 test "load member hint on Mem walks no sibling directories" {
@@ -3921,8 +3960,8 @@ test "an added file that could reach a sealed lookup takes the full stage and re
             "namespace app;\npub fn extra() -> u64 { 2 }\n",
             // A sealed name as a namespace makes it a dot owner.
             "namespace app.helper;\npub fn tail() -> u64 { 3 }\n",
-            // A nominal, an exported function, a derive and a parse error.
-            "namespace app_shape;\npub struct Pair { a: u64 }\n",
+            // An enum, an exported function, and a parse error.
+            "namespace app_shape;\npub enum Pair { A }\n",
             "namespace app_export;\n@export(\"app_export_go\") pub fn go() -> i64 { 4 }\n",
             "namespace app_broken;\npub fn broken( -> u64 { 5 }\n",
             // Two declarations claiming one label.
@@ -5513,12 +5552,9 @@ test "catalog index sidecar round-trips and fails closed on corruption, truncati
             std.sys.Fs.write(path.clone(), flip_off)?
             assert catalog_index_load("/cache", .Accepted, key, 2u64) is .None
 
-            // Bit flip in header version fails closed, and a re-MAC'd v3 frame also fails closed.
+            // Bit flip in header version fails closed, and a re-MAC'd v4 frame also fails closed.
             let bad_ver = good.clone()
-            bad_ver[8] = 3u8
-            bad_ver[9] = 0u8
-            bad_ver[10] = 0u8
-            bad_ver[11] = 0u8
+            std.bytes.store_u32_le(mut bad_ver.items, 8u64, 4u32)
             std.sys.Fs.write(path.clone(), bad_ver.clone())?
             assert catalog_index_load("/cache", .Accepted, key, 2u64) is .None
             std.sys.Fs.write(path.clone(), qv2_test_remac_index(bad_ver.view_of()))?
@@ -5904,7 +5940,9 @@ test "checkout_edit lazy interior-chunk corruption retries streaming and self-he
         let p_heal = qv2_test_profile()
         assert qv2_run(inv.clone(), root.clone(), mut lib, id.clone(), mut p_heal)?.code == 0u8
         assert p_heal.stats[blood.drive_core.ProfileStage.FallbackFullStage.wire_ordinal()].calls == 0u64
-        assert std.sys.Fs.read(idx_path.clone())? == good_idx
+        let healed_idx = std.sys.Fs.read(idx_path.clone())?
+        assert catalog_index_frame_ok(healed_idx.view_of(), key0)
+        assert catalog_index_read_refs(cache, .Accepted, key0) is .None
 
         // 4. Re-corrupt and run a comment-only edit (`records == 0`, same accepted pin): `save_catalog`
         // still verifies the installed sidecar via `catalog_index_file_ok` and self-heals it.
@@ -5913,7 +5951,7 @@ test "checkout_edit lazy interior-chunk corruption retries streaming and self-he
         let p_noop = qv2_test_profile()
         assert qv2_run(inv.clone(), root.clone(), mut lib, id.clone(), mut p_noop)?.code == 0u8
         assert p_noop.stats[blood.drive_core.ProfileStage.FallbackFullStage.wire_ordinal()].calls == 0u64
-        assert std.sys.Fs.read(idx_path.clone())? == good_idx
+        assert std.sys.Fs.read(idx_path.clone())? == healed_idx
 
         // 5. Subsequent edit against the healed sidecar succeeds and keeps its inode intact.
         let healed_inode = std.sys.Fs.stat(idx_path.clone())?.inode
@@ -5940,7 +5978,7 @@ test "checkout_edit lazy interior-chunk corruption retries streaming and self-he
             let p_row = qv2_test_profile()
             assert qv2_run(inv, root, mut lib, id, mut p_row)?.code == 0u8
             assert p_row.stats[blood.drive_core.ProfileStage.FallbackFullStage.wire_ordinal()].calls == 0u64
-            assert std.sys.Fs.read(idx_path)? == good_idx
+            assert std.sys.Fs.read(idx_path)? == healed_idx
         }
     }
 }
@@ -7166,7 +7204,6 @@ test "std-only read predicate admits only show, defs and signature map lookups o
         assert !qv2_cmd_is_std_only_read(Command.Query { cmd: QueryCmd.Map { req: MapRequest { sig: true, patterns: ["app.*"], paths: ["std"] } } }, [])
         assert !qv2_cmd_is_std_only_read(Command.Query { cmd: QueryCmd.Map { req: MapRequest { deps: true, paths: ["std"] } } }, [])
         assert !qv2_cmd_is_std_only_read(Command.Query { cmd: QueryCmd.Map { req: MapRequest { hotspots: true, paths: ["std"] } } }, [])
-        assert !qv2_cmd_is_std_only_read(Command.Query { cmd: QueryCmd.Map { req: MapRequest { smells: true, paths: ["std"] } } }, [])
         assert !qv2_cmd_is_std_only_read(Command.Query { cmd: QueryCmd.Map { req: MapRequest { outline: true, paths: ["std"] } } }, [])
         assert !qv2_cmd_is_std_only_read(Command.Query { cmd: QueryCmd.Map { req: MapRequest { sig: true, paths: ["std"], files: ["a.blood"] } } }, [])
         assert !qv2_cmd_is_std_only_read(Command.Query { cmd: QueryCmd.Map { req: MapRequest { sig: true, patterns: ["app.foo"] } } }, [])
@@ -7211,7 +7248,7 @@ test "graph flag scan skips value operands and stops at separator" {
     assert !qv2_argv_has_graph_flag(["map", "--db=--deps", "std.*"])
     assert qv2_argv_has_graph_flag(["map", "--deps", "std.*"])
     assert qv2_argv_has_graph_flag(["map", "--hotspots"])
-    assert qv2_argv_has_graph_flag(["map", "--smells"])
+    assert !qv2_argv_has_graph_flag(["map", "--smells"])
     assert qv2_argv_has_graph_flag(["map", "--outline"])
     assert qv2_argv_has_graph_flag(["map", "--format=json", "--deps"])
     assert qv2_argv_has_graph_flag(["map", "--format", "json", "--outline"])

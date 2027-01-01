@@ -62,7 +62,7 @@ pub enum RefSite.Kind { Editable, ObserveOnly }
 /// `is_member` is true), or `0` when a caller leaves segment counting to the span consumer.
 /// `pat_role` is populated on nominal pattern heads (including `catch` arm patterns, which resolve
 /// under `PatRole.Test`) and stays `.None` for expression and type sites.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct RefSite {
     target: Option<blood.Hash> = Option.None
     span: blood.TextSpan
@@ -75,36 +75,8 @@ pub struct RefSite {
 }
 
 @inline
-priv fn opt_hash_eq(a: Option<blood.Hash>, b: Option<blood.Hash>) -> bool {
-    match (a, b) {
-        (.Some(x), .Some(y)) => hash_eq(x, y)
-        (.None, .None) => true
-        _ => false
-    }
-}
-
-@inline
 priv fn pat_role_tag(role: Option<blood.PatRole>) -> u8 {
     match role { .None => 0u8, .Some(.Test) => 1u8, .Some(.Binder) => 2u8 }
-}
-
-impl std.Eq for RefSite {
-    fn eq(a: RefSite, b: RefSite) -> bool {
-        let same_expr = match (a.expr_id, b.expr_id) {
-            (.Some(x), .Some(y)) => x == y
-            (.None, .None) => true
-            _ => false
-        }
-        opt_hash_eq(a.target, b.target)
-            && a.self_ref == b.self_ref
-            && a.span.lo == b.span.lo
-            && a.span.hi == b.span.hi
-            && a.is_member == b.is_member
-            && a.seg_count == b.seg_count
-            && a.kind == b.kind
-            && pat_role_tag(a.pat_role) == pat_role_tag(b.pat_role)
-            && same_expr
-    }
 }
 
 /// Entry-count threshold above which `def_ref` and `push_ref_site` spill from linear scan to hash index.
@@ -157,12 +129,6 @@ priv const LEX_NONE: u32 = 0xFFFF_FFFFu32
 /// can share a parent without sharing a tail. Levels below `Ctx.params` name parameters.
 @derive(Copy)
 pub struct Scope { top: u32 = 0xFFFF_FFFFu32, depth: u32 = 0, bloom: u64 = 0u64, reach: LoopReach = LoopReach.NoLoop }
-
-@inline
-@overflow(wrap)
-priv fn hash_eq(a: blood.Hash, b: blood.Hash) -> bool {
-    a.a == b.a && a.b == b.b && a.c == b.c && a.d == b.d
-}
 
 @inline
 @overflow(wrap)
@@ -315,6 +281,8 @@ pub struct Ctx {
     orig_pats: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
     /// Collected reference sites when `record_refs` is true; stays unallocated otherwise.
     ref_sites: Vec<RefSite> = []
+    /// Bound non-`Copy` `@derive(...)` trait targets when `record_refs` is true.
+    priv derive_targets: Vec<blood.Hash> = []
     /// Lazy dedup set over `ref_sites[0..ref_sites_indexed]` once `ref_sites` exceeds `RESOLVE_INDEX_SPILL`.
     priv ref_site_index: Set<RefSiteKey> = Set.new<RefSiteKey>()
     /// High-water mark of `ref_sites` entries mirrored into `ref_site_index` (`0` while unindexed).
@@ -522,7 +490,7 @@ priv fn def_ref(mut c: Ctx, target: blood.Hash) -> std.meta.Def {
         c.slot_indexed = 0u64
     }
     let slot: u64 = if n <= RESOLVE_INDEX_SPILL {
-        for k in 0..n { if hash_eq(c.d.slots[k].target, target) { break k } } else {
+        for k in 0..n { if c.d.slots[k].target == target { break k } } else {
             if !blood.slot_index_fits(n) {
                 c.slot_overflow = true
                 return push_ref(mut c, blood.DefRef.Open)
@@ -607,12 +575,11 @@ priv fn push_ref_site(mut c: Ctx, target: Option<blood.Hash>, self_ref: bool, at
         c.ref_sites_indexed = 0u64
     }
     if n <= RESOLVE_INDEX_SPILL {
-        let role = pat_role_tag(pat_role)
         let i = n
         while i > 0 {
             i -= 1
             let prev = c.ref_sites[i]
-            if prev.span.lo == at.lo && prev.span.hi == at.hi && prev.self_ref == self_ref && prev.is_member == is_member && prev.kind == kind && pat_role_tag(prev.pat_role) == role && opt_hash_eq(prev.target, target) {
+            if prev.span == at && prev.self_ref == self_ref && prev.is_member == is_member && prev.kind == kind && prev.pat_role == pat_role && prev.target == target {
                 return
             }
         }
@@ -692,7 +659,15 @@ pub fn segments(s: blood.Surface, e: blood.SurfaceExprId) -> Option<Vec<str>> {
     }
 }
 
-pub struct Presented { draft: blood.Draft, presentation: blood.Presentation, expr_offsets: Vec<u32> = [], expr_ends: Vec<u32> = [], ref_sites: Vec<RefSite> = [] }
+pub struct Presented {
+    draft: blood.Draft
+    presentation: blood.Presentation
+    expr_offsets: Vec<u32> = []
+    expr_ends: Vec<u32> = []
+    ref_sites: Vec<RefSite> = []
+    /// Bound non-`Copy` `@derive(...)` trait targets recorded when `Session.record_refs` is true.
+    pub derive_targets: Vec<blood.Hash> = []
+}
 
 /// Document ids in arena order, indexed by their attachment offset. The map is immutable
 /// throughout a batch; a provenance check and a presentation read the same selection.
@@ -785,7 +760,7 @@ priv fn names_first_alias(names: blood.Names, h: blood.Hash) -> Option<str> {
     let keys = names.bindings.keys_view()
     let vals = names.bindings.values_view()
     for i in 0u64..keys.len {
-        if hash_eq(vals[i], h) && !keys[i].contains("\n") {
+        if vals[i] == h && !keys[i].contains("\n") {
             return Option<str>.Some(keys[i].clone())
         }
     }
@@ -1203,7 +1178,7 @@ priv fn resolve_moved_with(move s: blood.Surface, move names: blood.Names, item:
             )
             let doc_text = item_docs_direct(c.s, docs, it_lo, extra_los, it_head)
             let p = blood.Presentation { name: c.name, leaf: c.self_key.leaf, docs: doc_text, doc_form: .Raw, locals: c.binders, slots: [], type_params: c.generics, formats: c.formats }
-            let pres = Presented { draft: blood.Draft { def: c.d, open: c.open, dots }, presentation: p, expr_offsets: c.expr_offsets, expr_ends: c.expr_ends, ref_sites: c.ref_sites }
+            let pres = Presented { draft: blood.Draft { def: c.d, open: c.open, dots }, presentation: p, expr_offsets: c.expr_offsets, expr_ends: c.expr_ends, ref_sites: c.ref_sites, derive_targets: c.derive_targets }
             Resolving { out: ItemOut.Ok { pres }, s: c.s, names: c.names }
         }
         KindRes.Rejected { diags } => {
@@ -1332,7 +1307,14 @@ pub fn resolve_unsealed(s: blood.Surface, item: u32, index: Map<u32, Vec<u64>>, 
 priv fn resolve_indexed(s: blood.Surface, item: u32, index: Map<u32, Vec<u64>>, mut snapshot: DotSnapshot) -> Presented fails { blood.Rejected, blood.Unsupported } {
     let raw = resolve_unsealed(s, item, index, mut snapshot)?
     let d: blood.Def = seal_def(raw.draft.def, s.items[item.to_u64()].span)?
+    let expr_offsets = raw.expr_offsets
+    let expr_ends = raw.expr_ends
+    order_bundle_expr_spans(raw.draft.def, mut expr_offsets, mut expr_ends)
     let slots = slot_names(d, snapshot.names)
     let p = blood.Presentation { slots, ..raw.presentation }
-    Presented { draft: blood.Draft { def: d, open: raw.draft.open, dots: raw.draft.dots }, presentation: p, expr_offsets: raw.expr_offsets, expr_ends: raw.expr_ends, ref_sites: raw.ref_sites }
+    Presented {
+        draft: blood.Draft { def: d, open: raw.draft.open, dots: raw.draft.dots },
+        presentation: p, expr_offsets, expr_ends, ref_sites: raw.ref_sites,
+        derive_targets: raw.derive_targets,
+    }
 }

@@ -238,6 +238,36 @@ pub fn rt_nominal_box_bits(nom: NominalLayout) -> u64 {
     } else { 0u64 }
 }
 
+/// Reports whether enum `nom` carries at least one recursive cell variant (`Enum` matching `id`
+/// or in `group`, or `Struct` in `group`), matching [[compiler.has_cells]]; non-enums return
+/// `Some(false)`. Returns `None` when `nom` carries an out-of-bounds type or nominal index so
+/// callers fail closed.
+pub fn nominal_has_rec_cells(nom: NominalLayout) -> Option<bool> {
+    let NominalLayout.Enum { id, variants, group, types, defs } = nom else { return Option.Some(false) }
+    let gv = group.view_of()
+    let tv = types.view_of()
+    let dv = defs.view_of()
+    for v in variants {
+        for f in v.fields {
+            match nom_is_cell_field(id, gv, tv, dv, f.ty) {
+                Option.None => return Option.None
+                Option.Some(true) => return Option.Some(true)
+                Option.Some(false) => ()
+            }
+        }
+    }
+    Option.Some(false)
+}
+
+/// Optional runtime helper bits supplied to units reaching a recursive-enum cell so the 16-byte
+/// cell fast path (`compiler.rec_cell_uses_box16`) sees both `std.rt.box_alloc_cell` and
+/// `std.rt.buf_free_sized` whenever the target runtime provides them.
+pub fn rt_nominal_rec_cell_bits(nom: NominalLayout) -> u64 {
+    if nominal_has_rec_cells(nom) is Option.Some(true) {
+        rt_need_bit(RtNeed.BoxAlloc) | rt_need_bit(RtNeed.BufGlue)
+    } else { 0u64 }
+}
+
 /// Non-print runtime needs from `RT_HELPERS` not yet supplied in `bound`.
 pub fn rt_unmet_active_mask(bound: Set<str>) -> u64 {
     let active: u64 = 0
@@ -334,7 +364,7 @@ pub fn rt_ccall_utf8_sites(f: compiler.BirFunction, sig: compiler.CSignature, ar
         match cp {
             compiler.CParam.Callback { index } | compiler.CParam.Block { index, .. } => if index.to_u64() < sig.callbacks.len() { k = k + sig.callbacks[index.to_u64()].captures }
             compiler.CParam.StructPtr { writable: true, nullable: false } => {
-                if k < args.len() && args[k] is compiler.BirCallArg.ByPlace { place, .. } { pools.push(compiler.place_type(f, place)) }
+                if k < args.len() && args[k] is compiler.BirCallArg.ByPlace { place, .. } { pools.push(compiler.place_ty(f, place)) }
                 k = k + 1
             }
             _ => k = k + 1
@@ -378,21 +408,26 @@ priv fn rt_tramp_utf8(m: compiler.BirModule, target: u32, j: u64) -> bool {
 pub fn rt_nominal_string_pool(nominals: Map<LayoutId, NominalLayout>, id: LayoutId) -> bool {
     let .Some(nom) = nominals.get_view(id) else { return true }
     let NominalLayout.Struct { fields, types, defs, repr, align, .. } = nom else { return false }
-    if !(repr is compiler.BirRepr.Default || repr is compiler.BirRepr.C { .. } || repr is compiler.BirRepr.Transparent) || align != 0 { return false }
-    if fields.len() != 1 || fields[0].align != 0 || fields[0].ty.to_u64() >= types.len() { return false }
-    let compiler.BirTypeNode.Struct { def } = types[fields[0].ty.to_u64()] else { return false }
+    let .Some(def) = compiler.c_string_pool_inner_def(repr, align, fields, types) else {
+        return false
+    }
     if def.to_u64() >= defs.len() { return false }
     let .Some(inner) = nominals.get_view(defs[def.to_u64()]) else { return true }
-    rt_nominal_bytes(inner)
+    rt_nominal_bytes(nominals, inner)
 }
 
-/// `compiler.is_bytes_ty` over a layout: `{ data: buf<u8>, len: u64 }`, unaligned.
-priv fn rt_nominal_bytes(nom: NominalLayout) -> bool {
-    let NominalLayout.Struct { fields, types, repr, align, .. } = nom else { return false }
-    if !(repr is compiler.BirRepr.Default || repr is compiler.BirRepr.C { .. }) || align != 0 { return false }
-    if fields.len() != 2 || fields[0].align != 0 || fields[1].align != 0 || fields[0].ty.to_u64() >= types.len() || fields[1].ty.to_u64() >= types.len() { return false }
-    let data_ok = types[fields[0].ty.to_u64()] is compiler.BirTypeNode.Buf { elem } && elem.to_u64() < types.len() && types[elem.to_u64()] is compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 }
-    data_ok && types[fields[1].ty.to_u64()] is compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 }
+/// `compiler.is_bytes_struct` over a layout: unaligned `{ Vec<u8> }`. A missing inner `Vec<u8>`
+/// layout answers true so the UTF-8 helper stays bound.
+priv fn rt_nominal_bytes(nominals: Map<LayoutId, NominalLayout>, nom: NominalLayout) -> bool {
+    let NominalLayout.Struct { fields, types, defs, repr, align, .. } = nom else { return false }
+    let .Some(def) = compiler.c_bytes_inner_def(repr, align, fields, types) else { return false }
+    if def.to_u64() >= defs.len() { return false }
+    let .Some(vec_nom) = nominals.get_view(defs[def.to_u64()]) else { return true }
+    let NominalLayout.Struct {
+        fields: vf, field_ranges, types: vt, repr: vr, align: va, linear, interior_mut, copy, ..
+    } = vec_nom else { return false }
+    let attrs = compiler.BirStructAttrs { repr: vr, align: va, linear, interior_mut, copy }
+    compiler.is_bytes_vec_row(attrs, vf, field_ranges, vt)
 }
 
 /// `rt_op_utf8_bits` over a decoded unit, for any op: `types` and `refs` are the unit's own type
@@ -603,17 +638,32 @@ pub fn rt_refs_const_u8_slices(refs: [Option<DefRef>], const_by_id: Map<UnitId, 
     out
 }
 
+/// Append `(ref_index, u8_value)` to `out` when `dref` names a unit present in `const_u8_by_id`.
+@inline
+pub fn rt_ref_const_u8_into(
+    ref_index: u32,
+    dref: Option<DefRef>,
+    const_u8_by_id: Map<UnitId, u8>,
+    mut out: Vec<(u32, u8)>,
+) {
+    if dref is Option.Some(DefRef.Unit { id }) {
+        if const_u8_by_id.lookup(id) is .Some(slot) {
+            out.push((ref_index, slot))
+        }
+    }
+}
+
 /// Clear `out` and fill it with `(ref_index, u8_value)` entries for unit refs present in a
 /// pre-extracted `UnitId -> u8` map.
-pub fn rt_refs_const_u8_map_into(refs: [Option<DefRef>], const_u8_by_id: Map<UnitId, u8>, mut out: Vec<(u32, u8)>) {
+pub fn rt_refs_const_u8_map_into(
+    refs: [Option<DefRef>],
+    const_u8_by_id: Map<UnitId, u8>,
+    mut out: Vec<(u32, u8)>,
+) {
     out.clear()
     if const_u8_by_id.len() == 0u64 { return }
     for i in 0..refs.len() {
-        if refs[i] is Option.Some(DefRef.Unit { id }) {
-            if const_u8_by_id.lookup(id) is .Some(slot) {
-                out.push((i.to_u32(), slot))
-            }
-        }
+        rt_ref_const_u8_into(i.to_u32(), refs[i], const_u8_by_id, mut out)
     }
 }
 
@@ -765,8 +815,11 @@ priv fn rt_binding_def(m: compiler.BirModule, name: str) -> Option<u32> {
 /// and `PerfCounter.NowNs` into direct `BirOp.Call`s, and mark `m.uses_process` on marker helper
 /// calls or ambient `BirOp.RtStateGet` reads (via `rt_state_slot_reads_process`, failing closed).
 /// Returns the function row indices whose frames must be re-encoded.
-pub fn rt_args(mut m: compiler.BirModule) -> Vec<u64> fails { blood.Unsupported } {
-    let clock = rt_binding_def(m, RT_CLOCK)
+pub fn rt_args(
+    mut m: compiler.BirModule, now_ns_policy: NowNsPolicy = .Rewrite,
+) -> Vec<u64> fails { blood.Unsupported } {
+    let clock: Option<u32> =
+        if now_ns_policy is .Rewrite { rt_binding_def(m, RT_CLOCK) } else { .None }
     let arg_def = rt_binding_def(m, RT_MARKERS[0].helper)
     let changed: Vec<u64> = []
     let uses_process = false
@@ -785,7 +838,8 @@ pub fn rt_args(mut m: compiler.BirModule) -> Vec<u64> fails { blood.Unsupported 
                             Option.Some(compiler.BirOp.Call { dst, callee: def, args: args.clone() })
                         }
                     }
-                    compiler.BirOp.PerfCounter { dst, counter } if counter is compiler.PerfCounter.NowNs => {
+                    compiler.BirOp.PerfCounter { dst, counter }
+                        if now_ns_policy is .Rewrite && counter is compiler.PerfCounter.NowNs => {
                         let def = clock ?? fail link_stop(LinkStop.MissingRuntime)
                         Option.Some(compiler.BirOp.Call { dst, callee: def, args: [] })
                     }

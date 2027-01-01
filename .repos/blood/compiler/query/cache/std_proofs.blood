@@ -48,9 +48,11 @@ struct StdProof {
     summary_size: u64
     /// Packed 32-byte-per-chunk `ChunkAuth` digest table for the trailing hint slab.
     hints: Vec<u8>
+    /// Authenticated trailing slab of transitive `close_target_key`/`instance_target_key` readers.
+    targets: StdTargetSpan
 }
 
-priv const STD_PROOF_DOMAIN: str = "blood.query.std-proof.v8"
+priv const STD_PROOF_DOMAIN: str = "blood.query.std-proof.v12"
 priv const STD_PROOF_ENV_MAX: u64 = 4 * 1024 * 1024
 priv const STD_PROOF_HEAD_READ: u64 = 8192u64
 priv const STD_PROOF_CHUNK_LEN: u64 = blood.ingest.CHUNK_AUTH_MAX_BYTES
@@ -436,11 +438,24 @@ pub fn StdSource.certify(s: StdSource, move owner: blood.store_v2.Session, reque
             extra.push(member_product(id, .Emit))
         }
     }
+    // Seed direct runtime roots in the main wave so they instantiate alongside
+    // the rest of the library; `run_frontier` drains their live transitive
+    // `.Calls` cone before clearing wave scratch.
+    let follow: Option<FollowInstances> = if target.runtime.len() != 0 {
+        .Some(follow_instances_from_runtime(
+            target.runtime.view_of(), close_target_mask(target), members, mut extra,
+        )?)
+    } else {
+        .None
+    }
     roots.append_move(move extra)
     q.scope = .Roots(move roots)
     let view = pin_delta(mut owner, .None)?
-    let wave = run_wave(mut cache, mut owner, QueryStage<WaveRecorder> {}, q, .WhenClean, move view)?
-    if wave.issues.len() != 0 || wave.pending.len() != 0 || wave.gap is .Some(_) || cache.stats.completed != members || cache.stats.failed_roots != 0 {
+    let wave = run_wave_seeded(
+        mut cache, mut owner, QueryStage<WaveRecorder> {}, q, q.scope, q.durable.view_of(),
+        .WhenClean, move view, false, move follow,
+    )?
+    if wave.follow.unsettled || wave.issues.len() != 0 || wave.pending.len() != 0 || wave.gap is .Some(_) || cache.stats.completed != members || cache.stats.failed_roots != 0 {
         if cache.stats.prof.on {
             let sample = ""
             let shown: u64 = 0
@@ -475,7 +490,7 @@ pub fn StdSource.certify(s: StdSource, move owner: blood.store_v2.Session, reque
                 if shown >= 3 { break }
             }
             provide { std.sys.SystemStdio } {
-                std.sys.Stdio.eprintln("certify std unsettled: issues=${wave.issues.len()} pending=${wave.pending.len()} gap=${wave.gap is .Some(_)} completed=${cache.stats.completed}/$members failed_roots=${cache.stats.failed_roots} sample=[$sample]")
+                std.sys.Stdio.eprintln("certify std unsettled: rt_unsettled=${wave.follow.unsettled} issues=${wave.issues.len()} pending=${wave.pending.len()} gap=${wave.gap is .Some(_)} completed=${cache.stats.completed}/$members failed_roots=${cache.stats.failed_roots} sample=[$sample]")
             }
         }
         fail QueryFault.Unsettled
@@ -522,8 +537,10 @@ pub fn StdSource.certify(s: StdSource, move owner: blood.store_v2.Session, reque
     if owner.owner() != pin.fence { fail QueryFault.Source(.Superseded) }
     let moved: Vec<Relocation> = []
     try { install_log(mut cache, q, owner.owner(), mut wave, mut moved)? } catch { fault => { cache.close(); fail QueryFault.Cache(fault) } }
+    let (targets, target_data) = try { std_target_readers(mut cache, q.domains)? } catch { fault => { cache.close(); fail QueryFault.Cache(fault) } }
     // Release active pack mappings before renaming `$work/*.pack` (required on Windows).
     cache.close()
+    if target_data.len() > blood.codec.DERIVED_FRAME_MAX - hints_data.len() { fail QueryFault.Cache(.Exhausted) }
     let seal = cache.parent ?? fail QueryFault.MissingSeal
     if seal.pin != CacheStamp.of(owner) || !seal_shape_ok(seal) || seal.image.length != seal.image.base { fail QueryFault.Invalid }
     let st = std.sys.Fs.lstat("$work/intern.pack") ?? fail QueryFault.Cache(.Storage)
@@ -539,9 +556,9 @@ pub fn StdSource.certify(s: StdSource, move owner: blood.store_v2.Session, reque
     let proof = StdProof {
         key: s.key, tree: base.id(), prefix, library: seal.library, root: seal.image.root,
         programs, summaries: summary_digest, summary_size: stat.len,
-        hints: hints_table,
+        hints: hints_table, targets,
     }
-    let body = std_proof_frame(proof, hints_data.view_of())
+    let body = std_proof_frame(proof, hints_data.view_of(), target_data.view_of())
     try { std_require_dir(s.dir)? } catch { fault => fail QueryFault.Cache(fault) }
     // Rename atomically so concurrent readers of prior packs are never mutated in place.
     for name in staged.view_of() {
@@ -678,7 +695,7 @@ priv const STD_PROOF_LEASE_NONE: i32 = -1i32
 /// (always a real host descriptor verified via `Fs.native_fd`). Safe to call repeatedly.
 priv fn std_proof_lease_release(mut raw: i32) {
     if raw < 0i32 { return }
-    let fd = std.os.from_raw(raw)
+    let fd = provide { std.os.Libc } { std.os.from_raw(raw) }
     raw = STD_PROOF_LEASE_NONE
     provide { std.sys.SystemFs } {
         std.sys.Fs.lock(fd, .Unlock) ?? ()
@@ -736,7 +753,12 @@ priv fn std_proof_lease_acquire(
 
 /// K2 derives the difference from the mounted roots. It is not a history
 /// edge, and the conductor still runs a Reconcile at the project's own pin.
-fn seed_std(mut cache: Cache, mut owner: blood.store_v2.Session, request: QueryRequest) -> Option<QueryRequest> needs { std.sys.Fs } {
+fn seed_std(
+    mut cache: Cache,
+    mut owner: blood.store_v2.Session,
+    request: QueryRequest,
+    verify: Option<blood.drive_core.VerifyMode> = .None,
+) -> Option<QueryRequest> needs { std.sys.Fs } {
     if cache.parent is .Some(_) { return .None }
     cache.std_front = .None
     owner.clear_backing_genesis_table()
@@ -792,10 +814,12 @@ fn seed_std(mut cache: Cache, mut owner: blood.store_v2.Session, request: QueryR
         owner.clear_backing_genesis_table()
         return .None
     }
-    let map_mode = std_map_mode(owner.std_backing_dir(), source.dir)
+    let verify_mode = verify ?? blood.drive_core.VerifyMode.from_env()
+    let map_mode = std_map_mode(owner.std_backing_dir(), source.dir, verify_mode)
     let hint_digests = std.mem.replace<Vec<u8>>(mut proof.hints, [])
     let .Some(hints) = open_std_hints_fd(
         proof_fd, proof_st, hints_off, hints_slots, move hint_digests, map_mode,
+        std_target_byte_len(proof.targets),
     ) else {
         owner.clear_backing_genesis_table()
         ordinals.close()
@@ -811,6 +835,20 @@ fn seed_std(mut cache: Cache, mut owner: blood.store_v2.Session, request: QueryR
         ordinals.close()
         return .None
     }
+    let seeded_mask: PrefixMaskState = if options_changed || instance_changed {
+        let select: StdTargetSelect = if instance_changed { .CloseAndInstance } else { .Close }
+        let target_off = hints_off + hints_slots * 8u64
+        let .Some(words) = read_std_target_words(
+            proof_fd, proof_st, target_off, proof.targets, p.intern_len, select,
+        ) else {
+            owner.clear_backing_genesis_table()
+            ordinals.close()
+            return .None
+        }
+        .Seeded { words: move words }
+    } else {
+        .Idle
+    }
     if request.staged_genesis is .Some(_) && std_source_root(source.dir) is .None && source.genesis_dir == "" {
         owner.clear_backing_genesis_table()
         front_spec = .None
@@ -823,6 +861,7 @@ fn seed_std(mut cache: Cache, mut owner: blood.store_v2.Session, request: QueryR
     cache.std_proof_lease = lease_guard
     lease_guard = STD_PROOF_LEASE_NONE
     cache.std_front = move front_spec
+    cache.prefix_mask = move seeded_mask
     cache.seed = .Some(p)
     // Match `borrow_workspace_seal_at`: the caller's live wave keeps its own
     // `CloseTarget`, while `std.proof` was certified at `dev_image: false, exports: [], ffi_packages: [], native_callbacks: [], state: .None`.
@@ -1012,11 +1051,12 @@ priv fn std_hints(
     (move table, move digests)
 }
 
-/// Encode `std.proof` as `[envelope(STD_PROOF_DOMAIN, packed(proof))][hints_data]` so the header
-/// (including the `ChunkAuth` digest table) and trailing hint slab publish in one atomic write.
-priv fn std_proof_frame(proof: StdProof, hints_data: [u8]) -> Vec<u8> {
+/// Encode `std.proof` as `[envelope(STD_PROOF_DOMAIN, packed(proof))][hints_data][target_data]` so
+/// the header (including `ChunkAuth` and `StdTargetSpan`) and trailing slabs publish atomically.
+priv fn std_proof_frame(proof: StdProof, hints_data: [u8], target_data: [u8] = []) -> Vec<u8> {
     let body = blood.store_v2.envelope(STD_PROOF_DOMAIN, blood_core.packed(proof))
     body.push_bytes(hints_data)
+    if target_data.len != 0u64 { body.push_bytes(target_data) }
     body
 }
 
@@ -1080,9 +1120,14 @@ priv fn read_std_proof_header(
         fail CacheFault.Stale
     }
     if proof.root != p.memo_root { fail CacheFault.Damaged }
+    if !std_target_valid(proof.targets, p.intern_len) { fail CacheFault.Damaged }
+    let target_len = std_target_byte_len(proof.targets)
     let (slots, data_len, table_len) = std_hints_layout(p.intern_len, p.members)
         ?? fail CacheFault.Damaged
-    if proof.hints.len() != table_len || before.len - env_len != data_len {
+    if proof.hints.len() != table_len ||
+        target_len > blood.codec.DERIVED_FRAME_MAX - data_len ||
+        before.len - env_len != data_len + target_len
+    {
         fail CacheFault.Damaged
     }
     let after = std.sys.Fs.stat_fd(fd) ?? fail CacheFault.Damaged
@@ -1090,8 +1135,14 @@ priv fn read_std_proof_header(
     (move proof, env_len, slots)
 }
 
-priv fn std_map_mode(backing_dir: Option<str>, source_dir: str) -> StdMapMode {
-    if backing_dir is .Some(bd) && std_source_root(source_dir) is .Some(sr) && sr == bd {
+priv fn std_map_mode(
+    backing_dir: Option<str>,
+    source_dir: str,
+    verify: blood.drive_core.VerifyMode,
+) -> StdMapMode {
+    if !(verify is .Verify) && backing_dir is .Some(bd) &&
+        std_source_root(source_dir) is .Some(sr) && sr == bd
+    {
         .TrustedInstall
     } else {
         .Eager
@@ -1104,8 +1155,7 @@ priv fn std_can_lazy_map(fd: std.os.Fd, st: std.sys.Stat, mode: StdMapMode) -> b
     mode is .TrustedInstall && (std.os.target() is .Linux | .MacOs) &&
         std.sys.Fs.native_fd(fd) is .Some(_) &&
         st.file_id() is .Some(_) &&
-        st.mode != 0u16 && (st.mode & blood.host.GROUP_OTHER_WRITE_MASK) == 0u16 &&
-        !query_verify_audit()
+        st.mode != 0u16 && (st.mode & blood.host.GROUP_OTHER_WRITE_MASK) == 0u16
 }
 
 priv fn std_stat_still_mappable(st: std.sys.Stat, post: std.sys.Stat) -> bool {
@@ -1114,12 +1164,12 @@ priv fn std_stat_still_mappable(st: std.sys.Stat, post: std.sys.Stat) -> bool {
         (post.mode & blood.host.GROUP_OTHER_WRITE_MASK) == 0u16
 }
 
-/// Map `fd` read-only via [[pack_try_mmap_fd]] and re-check `stat_fd` against `st` (including
+/// Map `fd` read-only via [[mmap_ro_fd_exact]] and re-check `stat_fd` against `st` (including
 /// `file_id` and `GROUP_OTHER_WRITE_MASK`). Returns `.None` only when `mmap_ro_fd` is unsupported.
 priv fn std_try_map_ro_fd(fd: std.os.Fd, st: std.sys.Stat) -> Option<std.ReadMap>
     needs { std.sys.Fs } fails { CacheFault }
 {
-    let .Some(map) = pack_try_mmap_fd(fd, st.len)? else { return .None }
+    let .Some(map) = mmap_ro_fd_exact(fd, st.len)? else { return .None }
     let post = std.sys.Fs.stat_fd(fd) ?? {
         std.ReadMap.close(move map) ?? ()
         fail CacheFault.Damaged
@@ -1131,7 +1181,7 @@ priv fn std_try_map_ro_fd(fd: std.os.Fd, st: std.sys.Stat) -> Option<std.ReadMap
     .Some(move map)
 }
 
-/// Open the trailing `[data_lo, st.len)` hint slab from an already-validated `std.proof`
+/// Open the `[data_lo, st.len - tail_len)` hint slab from an already-validated `std.proof`
 /// descriptor against the envelope-authenticated `digests` table. Maps lazily via
 /// [[std_try_map_ro_fd]] and [[blood.ingest.ChunkAuth]] when [[std_can_lazy_map]] holds; otherwise
 /// reads and verifies every chunk eagerly from the same `fd`.
@@ -1142,14 +1192,13 @@ priv fn open_std_hints_fd(
     slots: u64,
     move digests: Vec<u8>,
     mode: StdMapMode,
+    tail_len: u64 = 0u64,
 ) -> Option<StdHints> needs { std.sys.Fs } {
-    if !(st.kind is .File) || slots == 0u64 || data_lo >= st.len ||
-        slots > (st.len - data_lo) / 8u64
-    {
-        return .None
-    }
+    if !(st.kind is .File) || slots == 0u64 || tail_len > st.len { return .None }
+    let data_hi = st.len - tail_len
+    if data_lo >= data_hi || slots > (data_hi - data_lo) / 8u64 { return .None }
     let data_len = slots * 8u64
-    if st.len - data_lo != data_len { return .None }
+    if data_hi - data_lo != data_len { return .None }
     if std_can_lazy_map(fd, st, mode) {
         let .Ok(mapped) = try std_try_map_ro_fd(fd, st) else { return .None }
         if move mapped is .Some(map) {
@@ -1158,7 +1207,7 @@ priv fn open_std_hints_fd(
                 defer { if !keep { let _ = try std.rt.ReadView.close(rv) } }
                 if rv.len() != st.len { return .None }
                 let auth = blood.ingest.ChunkAuth.new(
-                    blood.STD_PROOF_CHUNK_DOMAIN, data_lo, st.len,
+                    blood.STD_PROOF_CHUNK_DOMAIN, data_lo, data_hi,
                     STD_PROOF_CHUNK_LEN, std.bytes.Bytes.from_vec(move digests),
                 )?
                 keep = true
@@ -1230,7 +1279,11 @@ priv enum StdFrontPrepared {
 
 /// Wave-scoped lazily verified `std.front` mapping shared across pure worker threads via
 /// `Shared<Mutex<StdFrontState>>` (`std.ReadMap` is `Portable` and needs no `Fs`/`Libc` cap,
-/// while `std.rt.ReadView` is `Pinned`). Rows are copied out before hashing or decoding.
+/// while `std.rt.ReadView` is `Pinned`). `ChunkAuth.verify_slice` authenticates 8 KiB
+/// (`STD_PROOF_CHUNK_LEN`) chunks in place on the mapped slice, and the header count and slot
+/// offsets are read directly from it, assuming an immutable `.TrustedInstall` backing image; row
+/// payloads are copied out afterward before releasing the mutex for downstream facet-digest
+/// hashing and decoding.
 priv linear struct StdFrontState {
     priv map: std.ReadMap
     priv data_len: u64
@@ -1250,7 +1303,7 @@ priv fn std_front_state_close(move s: StdFrontState) {
 priv fn std_front_release(move held: Option<std.sync.Shared<std.sync.Mutex<StdFrontState>>>) {
     match move held {
         .Some(sh) => std.sync.Shared.release_mutex_with<StdFrontState>(
-            move sh, |move s: StdFrontState| { std_front_state_close(move s) },
+            move sh, { move s: StdFrontState => std_front_state_close(move s) },
         )
         .None => ()
     }
@@ -1383,14 +1436,14 @@ priv linear enum StdFrontMounted {
     Owned(Vec<u8>)
 }
 
-priv fn std_front_open_mounted(move spec: StdFrontSpec) -> StdFrontMounted
+priv fn std_front_open_mounted(move spec: StdFrontSpec, mode: StdMapMode) -> StdFrontMounted
     needs { std.sys.Fs } fails { CacheFault }
 {
     let fd = std.sys.Fs.open(spec.path, .ReadNonBlockNoFollow) ?? fail CacheFault.Damaged
     defer std.sys.close_quiet(move fd)
     let before = std.sys.Fs.stat_fd(fd) ?? fail CacheFault.Damaged
     if !std_stat_still_mappable(spec.st, before) { fail CacheFault.Damaged }
-    let mapped: Option<std.ReadMap> = if std_can_lazy_map(fd, spec.st, .TrustedInstall) {
+    let mapped: Option<std.ReadMap> = if std_can_lazy_map(fd, spec.st, mode) {
         std_try_map_ro_fd(fd, spec.st)?
     } else { .None }
     match move mapped {
@@ -1445,7 +1498,8 @@ priv fn std_front_mount(
     if !owner.allows_genesis_table_at(spec.at) {
         return .None
     }
-    match std_front_open_mounted(move spec)? {
+    // `StdFrontSpec` is only produced when `std_map_mode` already resolved `.TrustedInstall`.
+    match std_front_open_mounted(move spec, .TrustedInstall)? {
         .Mapped(sh) => .Some(move sh)
         .Owned(raw) => {
             let _ = owner.swap_table(move raw)
@@ -1566,8 +1620,8 @@ priv fn std_front_mask(raw: u64, affected: Set<blood_core.Product>) {
     if raw == 0u64 { return }
     std.rt.shared_with_at<std.sync.Mutex<StdFrontState>, ()>(
         raw,
-        |m: std.sync.Mutex<StdFrontState>| {
-            std.sync.Mutex.with<StdFrontState, ()>(m, |mut s: StdFrontState| {
+        { m: std.sync.Mutex<StdFrontState> =>
+            std.sync.Mutex.with<StdFrontState, ()>(m, { mut s: StdFrontState =>
                 for idx in std_front_affected_slots(affected, s.count) {
                     let _ = s.masked.insert(idx)
                 }
@@ -1580,9 +1634,9 @@ priv fn std_front_is_corrupt(raw: u64) -> bool {
     if raw == 0u64 { return false }
     std.rt.shared_with_at<std.sync.Mutex<StdFrontState>, bool>(
         raw,
-        |m: std.sync.Mutex<StdFrontState>| -> bool {
+        { (m: std.sync.Mutex<StdFrontState>) -> bool =>
             std.sync.Mutex.with<StdFrontState, bool>(
-                m, |mut s: StdFrontState| -> bool { s.auth.is_corrupt() },
+                m, { (mut s: StdFrontState) -> bool => s.auth.is_corrupt() },
             )
         },
     )
@@ -1636,10 +1690,10 @@ priv fn std_front_copy_row(
     let (lo, col) = std_front_key_slot(key, std.u64.MAX)?
     std.rt.shared_with_at<std.sync.Mutex<StdFrontState>, Option<Vec<u8>>>(
         raw,
-        |m: std.sync.Mutex<StdFrontState>| -> Option<Vec<u8>> {
+        { (m: std.sync.Mutex<StdFrontState>) -> Option<Vec<u8>> =>
             std.sync.Mutex.with<StdFrontState, Option<Vec<u8>>>(
                 m,
-                |mut s: StdFrontState| -> Option<Vec<u8>> {
+                { (mut s: StdFrontState) -> Option<Vec<u8>> =>
                     if !std_front_slot_live(s, at, lo, col) { return .None }
                     if col == FRONT_COL_BEHAVIOR { return s.behaviors.get_cloned(lo) }
                     let (pos, end) = std_front_state_span(s, lo, col)?
@@ -1662,10 +1716,10 @@ priv fn std_front_has(
     let .Some((lo, col)) = std_front_key_slot(key, std.u64.MAX) else { return false }
     std.rt.shared_with_at<std.sync.Mutex<StdFrontState>, bool>(
         raw,
-        |m: std.sync.Mutex<StdFrontState>| -> bool {
+        { (m: std.sync.Mutex<StdFrontState>) -> bool =>
             std.sync.Mutex.with<StdFrontState, bool>(
                 m,
-                |mut s: StdFrontState| -> bool {
+                { (mut s: StdFrontState) -> bool =>
                     if !std_front_slot_live(s, at, lo, col) { return false }
                     if col == FRONT_COL_BEHAVIOR { return s.behaviors.contains(lo) }
                     std_front_state_span(s, lo, col) is .Some(_)
