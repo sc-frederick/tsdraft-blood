@@ -123,6 +123,13 @@ priv struct SendFaultState {
     priv then_reset: bool = false,
 }
 
+priv fn sim_net_fd_id(fd: std.os.BorrowedFd) -> i32 {
+    match fd.virtual_id() {
+        .Some(id) => id.to_i32(),
+        .None => -1i32,
+    }
+}
+
 priv layer SendBackpressureNet(state: std.sync.Shared<std.sync.Mutex<SendFaultState>>): std.sim.NetCtrl needs { std.sim.NetCtrl } {
     fn send_chunk(fd: i32, bytes: Vec<u8>, now_ns: u64, dec: std.sim.NetDecision) -> u64 fails { std.sys.IoError } {
         let fault: Option<i32> = std.sync.Shared.with_mutex<SendFaultState, Option<i32>>(state, { mut st =>
@@ -188,7 +195,7 @@ priv layer FixedReadyPoll(state: std.sync.Shared<std.sync.Mutex<FixedPollState>>
     ..
 }
 
-priv fn step_tls_waiting(move hs: tls.io.Handshake) -> tls.io.Handshake needs { std.sys.Net } fails { Error } {
+priv fn step_tls_waiting(move hs: tls.io.Handshake) -> tls.io.Handshake needs { std.sys.Net, tls.Tls } fails { Error } {
     let drive = try { hs.advance()? } catch { err => fail map_tls_err(err) }
     match move drive {
         .Waiting { hs: next } => next,
@@ -199,7 +206,7 @@ priv fn step_tls_waiting(move hs: tls.io.Handshake) -> tls.io.Handshake needs { 
     }
 }
 
-priv fn step_tls_open(move hs: tls.io.Handshake) -> tls.io.Stream needs { std.sys.Net } fails { Error } {
+priv fn step_tls_open(move hs: tls.io.Handshake) -> tls.io.Stream needs { std.sys.Net, tls.Tls } fails { Error } {
     let drive = try { hs.advance()? } catch { err => fail map_tls_err(err) }
     match move drive {
         .Open { stream } => stream,
@@ -211,16 +218,16 @@ priv fn step_tls_open(move hs: tls.io.Handshake) -> tls.io.Stream needs { std.sy
 }
 
 priv fn open_tls_pair(ca_der: [u8], leaf_der: [u8], leaf_key: [u8; 32], now: std.time.Timestamp) -> (TlsTransport, tls.io.Stream)
-    needs { std.sys.Net, std.sys.Poll }
-    fails { Error, std.sys.IoError, tls.ServerConfigError, tls.CertRejected }
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+    fails { Error, std.sys.IoError, tls.Error, tls.ServerConfigError, tls.CertRejected }
 {
     let key = tls.ServerKey.p256(leaf_key)?
-    let identity = tls.TlsServer.from_config(tls.ServerConfig {
+    let identity = tls.Tls.open_server(tls.ServerConfig {
         identities: [tls.ServerIdentity { chain: [std.slice.to_vec(leaf_der)], key, names: ["example.test"] }],
         fallback: .Some(0),
         alpn: [],
     })?
-    defer identity.close()
+    defer tls.Tls.close_server(move identity)
     let roots = tls.TrustStore.new()
     roots.insert_der(ca_der)?
     let cfg = tls.ClientConfig { server_name: tls.ServerName.Dns { name: "example.test" }, roots }
@@ -235,8 +242,22 @@ priv fn open_tls_pair(ca_der: [u8], leaf_der: [u8], leaf_key: [u8; 32], now: std
         std.sys.Net.close_quiet(move sfd)
         fail err
     }
-    let client_hs = tls.io.Handshake.client_manual(move cfg, move cfd, [7u8; 32], now)
-    let server_hs = tls.io.Handshake.server_manual(identity, move sfd, [9u8; 32])
+    let client_hs = try {
+        tls.io.Handshake.client_manual(move cfg, move cfd, [7u8; 32], now)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move sfd)
+            fail err
+        }
+    }
+    let server_hs = try {
+        tls.io.Handshake.server_manual(identity, move sfd, [9u8; 32])?
+    } catch {
+        err => {
+            client_hs.close()
+            fail err
+        }
+    }
     let c_wait = try { step_tls_waiting(move client_hs)? } catch { err => { server_hs.close(); fail err } }
     let s_wait = try { step_tls_waiting(move server_hs)? } catch { err => { c_wait.close(); fail err } }
     let c_stream = try { step_tls_open(move c_wait)? } catch { err => { s_wait.close(); fail err } }
@@ -278,7 +299,7 @@ priv fn run_plain_write(
 ) -> Result<(), Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let (cfd, sfd) = sim_pair()?
     defer std.sys.Net.close_quiet(move sfd)
-    let raw = cfd.borrow().raw_fd()
+    let raw = sim_net_fd_id(cfd.borrow())
     set_send_fault(net_state, SendFaultState { client_raw: raw, block_sends, then_reset: flags.writable })
     set_poll_state(poll_state, flags, advance_ns)
     let dl = compute_deadline_ns(1_000)
@@ -294,6 +315,7 @@ priv fn assert_poll_calls(state: std.sync.Shared<std.sync.Mutex<FixedPollState>>
 }
 
 test "write-only poll waits fail on non-writable hangup or error without spinning" {
+    provide { tls.Unaudited } {
     let sec: i64 = 1_000_000_000
     let validity = tls.CertValidity {
         not_before: std.time.Timestamp { ns: 1_700_000_000 * sec },
@@ -351,7 +373,10 @@ test "write-only poll waits fail on non-writable hangup or error without spinnin
                         let sname = tls.ServerName.parse("example.test")?
                         let (cfd, sfd) = sim_pair()?
                         defer std.sys.Net.close_quiet(move sfd)
-                        set_send_fault(net_state, SendFaultState { client_raw: cfd.borrow().raw_fd(), block_sends: 10 })
+                        set_send_fault(net_state, SendFaultState {
+                            client_raw: sim_net_fd_id(cfd.borrow()),
+                            block_sends: 10,
+                        })
                         set_poll_state(poll_state, hup)
                         let res: Result<(), Error> = match try upgrade_tls(TcpTransport.new(move cfd), move sname, tls.TrustStore.new(), std.u64.MAX) {
                             .Ok(tls_t) => { tls_close(move tls_t, true); .Ok(()) }
@@ -371,7 +396,10 @@ test "write-only poll waits fail on non-writable hangup or error without spinnin
                         set_send_fault(net_state, SendFaultState {})
                         set_poll_state(poll_state, flags)
                         let (client, server) = open_tls_pair(ca_der.view_of(), leaf_der.view_of(), leaf_key, now)?
-                        set_send_fault(net_state, SendFaultState { client_raw: client.stream.borrow_fd().raw_fd(), block_sends: 10 })
+                        set_send_fault(net_state, SendFaultState {
+                            client_raw: sim_net_fd_id(client.stream.borrow_fd()),
+                            block_sends: 10,
+                        })
                         let dl = if bounded { compute_deadline_ns(1_000) } else { std.u64.MAX }
                         let res = try tls_write_all_deadline(mut client, b"PING\r\n", dl)
                         tls_close(move client, true)
@@ -422,7 +450,10 @@ test "write-only poll waits fail on non-writable hangup or error without spinnin
                     for i in 0..flush_flags.len() {
                         let (cfd, sfd) = sim_pair()?
                         defer std.sys.Net.close_quiet(move sfd)
-                        set_send_fault(net_state, SendFaultState { client_raw: cfd.borrow().raw_fd(), block_sends: 10 })
+                        set_send_fault(net_state, SendFaultState {
+                            client_raw: sim_net_fd_id(cfd.borrow()),
+                            block_sends: 10,
+                        })
                         set_poll_state(poll_state, flush_flags[i], 2_000_000_000)
                         let tcp = TcpTransport.new(move cfd)
                         defer tcp.close()
@@ -435,7 +466,10 @@ test "write-only poll waits fail on non-writable hangup or error without spinnin
                         set_send_fault(net_state, SendFaultState {})
                         set_poll_state(poll_state, hup, 2_000_000_000)
                         let (client, server) = open_tls_pair(ca_der.view_of(), leaf_der.view_of(), leaf_key, now)?
-                        set_send_fault(net_state, SendFaultState { client_raw: client.stream.borrow_fd().raw_fd(), block_sends: 10 })
+                        set_send_fault(net_state, SendFaultState {
+                            client_raw: sim_net_fd_id(client.stream.borrow_fd()),
+                            block_sends: 10,
+                        })
                         let rx = std.bytes.Bytes.new()
                         let res = try tls_flush_interleaved(mut client, b"PING\r\n", mut rx, 0, compute_deadline_ns(1_000))
                         tls_close(move client, true)
@@ -448,6 +482,7 @@ test "write-only poll waits fail on non-writable hangup or error without spinnin
                 }
             }
         }
+    }
     }
 }
 

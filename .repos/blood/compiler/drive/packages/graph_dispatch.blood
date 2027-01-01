@@ -161,7 +161,7 @@ priv fn pkg_resolve_graph(root: blood.drive_core.PackageManifest, cache: str, pr
         if blood.drive_core.pkg_locked_internal_refusal(parent, dep) is Option.Some(why) {
             fail PkgFault { why }
         }
-        let manifest = pkg_read("${pkg_cached(cache, dep.hash)?}/package.blood")?
+        let manifest = pkg_read_external("${pkg_cached(cache, dep.hash)?}/package.blood")?
         if manifest.name != dep.name {
             let why = if parent_name != "" {
                 "package name mismatch for transitive dependency '${dep.name}' of '${parent_name}': fetched package.blood declares '${manifest.name}'"
@@ -454,9 +454,17 @@ priv fn pkg_fetch_locked_with(cache: str, root: blood.drive_core.PackageManifest
                     break
                 }
             }
+            if blood.drive_core.root_grant_for(direct_root, dep) is Option.Some(g)
+                && g.source is blood.drive_core.GrantSource.Blood
+            {
+                let expected = pkg_resolve_member_path(mut pass, cache, dep, dep.name, sib_commit, false, true)?
+                if dep.path != expected {
+                    fail PkgFault { why: "official package '${dep.name}' locked path '${dep.path}' does not match workspace.blood path '${expected}'" }
+                }
+            }
         }
         let dir = "$cache/${dep.hash[7..dep.hash.len()]}"
-        let manifest = pkg_read("$dir/package.blood")?
+        let manifest = pkg_read_external("$dir/package.blood")?
         for child in manifest.deps {
             if is_mono && pkg_is_ws_sibling_edge(child) {
                 let _ = pkg_resolve_sibling_path(mut pass, cache, dep, child.name, sib_commit)?
@@ -484,6 +492,59 @@ priv fn pkg_fetch_locked_with(cache: str, root: blood.drive_core.PackageManifest
     }
 }
 
+/// Resolve the host archive target on first non-empty archive list and ensure matching entries.
+priv fn pkg_ensure_native_archives(
+    cache: str,
+    pkg_name: str,
+    archives: [blood.drive_core.NativeArchiveSpec],
+    fetch: blood.drive_core.NativeArchiveFetch,
+    mut want: Option<str>,
+) needs { std.os.Libc } fails { PkgFault } {
+    if archives.len() == 0u64 { return }
+    if want is .None {
+        let host = match (try blood.drive_core.try_host_target()) {
+            .Ok(h) => h,
+            .Err(blood.drive_core.TargetInvalid.Unrecognized { text }) => {
+                let safe = blood.drive_core.sanitize_terminal_text(text, false, 0u64)
+                fail PkgFault { why: blood.drive_core.unrecognized_target_message(safe) }
+            }
+        }
+        want = .Some(blood.drive_core.native_archive_target_name(host))
+    }
+    let .Some(target) = want else { return }
+    for a in archives {
+        if a.target != target { continue }
+        if blood.drive_core.native_archive_ensure(cache, a, fetch) is .Err(why) {
+            fail PkgFault { why: "$pkg_name: $why" }
+        }
+    }
+}
+
+/// Prefetch (or verify when offline/frozen) host-target `Ffi.archives` declared by local workspace
+/// members and `allow_ffi`-granted locked dependencies.
+priv fn pkg_fetch_native_archives(
+    cache: str,
+    local_pkgs: [blood.drive_core.PkgFound],
+    lock: blood.drive_core.PackageLock,
+    found: [blood.drive_core.PkgFound],
+    fetch: blood.drive_core.NativeArchiveFetch,
+) needs { std.os.Libc } fails { PkgFault } {
+    let want: Option<str> = .None
+    for f in local_pkgs {
+        let .Some(ffi) = f.manifest.ffi else { continue }
+        pkg_ensure_native_archives(cache, f.manifest.name, ffi.archives.view_of(), fetch, mut want)?
+    }
+    for f in found {
+        let .Some(ffi) = f.manifest.ffi else { continue }
+        if ffi.archives.len() == 0u64 { continue }
+        let allowed = for d in lock.deps {
+            if d.name == f.manifest.name && d.allow_ffi { break true }
+        } else { false }
+        if !allowed { continue }
+        pkg_ensure_native_archives(cache, f.manifest.name, ffi.archives.view_of(), fetch, mut want)?
+    }
+}
+
 /// Whether checkout discovery may fetch strictly missing `package.lock` entries on a miss.
 @derive(Copy, Eq)
 priv enum PkgAutoFetch { Off, MissingLocked }
@@ -499,12 +560,13 @@ priv fn pkg_offline_effective(offline_flag: bool) -> bool needs { std.os.Libc } 
     offline_flag || blood.drive_core.env_switch_on(blood.drive_core.env_text(blood.drive_core.TOOLCHAIN_OFFLINE_ENV))
 }
 
-/// Auto-fetch policy for `inv`. Restricted to direct `check`, `build` (including workspace
-/// `blood run`, which forwards `verb: "build"`), and `test` invocations so synthetic
-/// `Command.Check` wrappers (such as `blood lint`) never trigger fetches.
+/// Auto-fetch policy for `inv`. Restricted to direct `check`, `lint` (including its synthetic
+/// `Command.Check` wrapper), `build` (including workspace `blood run`, which forwards
+/// `verb: "build"`), and `test` invocations so other or empty-verb callers never trigger fetches.
 priv fn pkg_auto_fetch_policy(inv: CliInvocation, store_frozen: bool) -> PkgAutoFetch needs { std.os.Libc } {
     let verb_ok = match inv.cmd {
-        .Check { .. } => inv.verb == "check",
+        .Check { .. } => inv.verb == "check" || inv.verb == "lint",
+        .Lint { .. } => inv.verb == "lint",
         .Build { .. } => inv.verb == "build",
         .Test { .. } => inv.verb == "test",
         _ => false,
@@ -556,8 +618,8 @@ priv fn pkg_discover_checkout_for_run(
 ) -> RunDiscover needs { std.os.Libc } {
     match checkout_discover_with_manifest_typed(mut disk, root, mut stats, reuse, include_tests, need_manifest, image) {
         .Ok(value) => .Ready { value }
-        .Err(.Refused { text }) => .Refused { text }
-        .Err(.MissingLocked { text }) => {
+        .Err(.Refused { text, .. }) => .Refused { text }
+        .Err(.MissingLocked { text, .. }) => {
             if !(policy is .MissingLocked) || !disk.is_system() {
                 return .Refused { text }
             }
@@ -568,7 +630,7 @@ priv fn pkg_discover_checkout_for_run(
             }
             match checkout_discover_with_manifest_typed(mut disk, root, mut stats, false, include_tests, need_manifest, image) {
                 .Ok(value) => .Ready { value }
-                .Err(.MissingLocked { text: again } | .Refused { text: again }) => .Refused { text: again }
+                .Err(.MissingLocked { text: again, .. } | .Refused { text: again, .. }) => .Refused { text: again }
             }
         }
     }
@@ -638,6 +700,8 @@ priv fn pkg_req_name(req: PkgRequest) -> str {
         PkgRequest.Why { .. } => "why"
         PkgRequest.Info { .. } => "info"
         PkgRequest.Search { .. } => "search"
+        PkgRequest.Show { .. } => "show"
+        PkgRequest.Graph => "graph"
     }
 }
 
@@ -689,7 +753,8 @@ priv fn pkg_render_err(req: PkgRequest, frozen: bool, fmt: blood.diag.RenderForm
             error: why.clone(),
         }, 1u8)
     }
-    blood.diag.Rendered { text: "pkg: $why\n", code: 1u8 }
+    let safe_lines: Vec<str> = [blood.drive_core.sanitize_terminal_text(ln, false, 0) for ln in why.split("\n")]
+    blood.diag.Rendered { text: "pkg: ${std.text.join(safe_lines, "\n")}\n", code: 1u8 }
 }
 
 priv fn pkg_merge_caps(mut into: Vec<blood.drive_core.Cap>, from: Vec<blood.drive_core.Cap>) {
@@ -951,6 +1016,16 @@ priv fn exec_pkg_in_with_opts(root_dir: str, req: PkgRequest, frozen: bool, offl
         } else if frozen && req is PkgRequest.Fetch {
             try { pkg_check_locked_graph(cache, root, lock, found, false)? } catch {
                 PkgFault { why } => fail PkgFault { why: "cannot fetch with --frozen: $why" }
+            }
+        }
+        if req is PkgRequest.Fetch {
+            let af: blood.drive_core.NativeArchiveFetch = if frozen || offline { .Offline } else { .OnDemand }
+            if frozen {
+                try { pkg_fetch_native_archives(cache, all_local.view_of(), lock, found.view_of(), af)? } catch {
+                    PkgFault { why } => fail PkgFault { why: "cannot fetch with --frozen: $why" }
+                }
+            } else {
+                pkg_fetch_native_archives(cache, all_local.view_of(), lock, found.view_of(), af)?
             }
         }
         if !frozen {

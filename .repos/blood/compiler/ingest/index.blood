@@ -11,11 +11,6 @@ priv fn ix_generic_index(generics: Vec<blood.SurfaceGeneric>, name: str) -> Opti
     }
 }
 
-/// Whether `name` is a builtin type that names the same type in every namespace.
-priv fn ix_builtin_name(name: str) -> bool {
-    blood.type_scalar(name) is Option.Some || name == "str" || name == "bool"
-}
-
 /// Per-node share of `blood.codec.MAX_SCOPE_WORK` for one `ImplTypeKey` tree (at most 1,024 nodes
 /// and 64 KiB of normalized path bytes plus generic-lookup steps per `trait_key` or `head_key`).
 priv const IMPL_KEY_NODE_COST: u64 = 64
@@ -111,7 +106,7 @@ priv fn ix_impl_type_key(
                 return if args.len() == 0 { ImplTypeKey.Param { index: i } }
                 else { ImplTypeKey.Unknown }
             }
-            if ix_builtin_name(name) {
+            if blood.primitive_type(name) is .Some {
                 return if args.len() == 0 { ImplTypeKey.Prim { name: name.clone() } }
                 else { ImplTypeKey.Unknown }
             }
@@ -209,32 +204,49 @@ priv fn ix_impl_trait_key(
     }
 }
 
-pub fn impl_bind_key(s: blood.Surface, lex: str, generics: Vec<blood.SurfaceGeneric>, trait_ty: blood.SurfaceTyId, for_ty: blood.SurfaceTyId) -> BindKey {
+pub fn impl_bind_key(
+    s: blood.Surface,
+    pkg: blood.PackageId,
+    lex: str,
+    generics: Vec<blood.SurfaceGeneric>,
+    trait_ty: blood.SurfaceTyId,
+    for_ty: blood.SurfaceTyId,
+) -> BindKey {
     let trait_budget = blood.codec.MAX_SCOPE_WORK - IMPL_KEY_NODE_COST
     let head_budget = blood.codec.MAX_SCOPE_WORK - IMPL_KEY_NODE_COST
     BindKey.Impl {
+        pkg
         trait_key: ix_impl_trait_key(s, lex, generics, trait_ty, for_ty, mut trait_budget)
         head_key: ix_impl_type_key(s, lex, generics, .None, for_ty, 0, mut head_budget)
     }
 }
 
-/// The normalized written head, independent of whether it will bind by
+/// The normalized written head scoped to `pkg`, independent of whether it will bind by
 /// that head or by marker. For example `p.T` and `T` coincide inside `p`.
-pub fn surface_impl_key(s: blood.Surface, it: blood.SurfaceItem) -> Option<BindKey> {
+pub fn surface_impl_key(
+    s: blood.Surface,
+    pkg: blood.PackageId,
+    it: blood.SurfaceItem,
+) -> Option<BindKey> {
     match it.kind {
         blood.SurfaceItemKind.Impl { generics, trait_ty, for_ty, .. }
         | blood.SurfaceItemKind.DerivedImpl { generics, trait_ty, for_ty } => {
             let lex = if it.ns != "" { it.ns.clone() } else { s.ns.clone() }
-            .Some(impl_bind_key(s, lex, generics, trait_ty, for_ty))
+            .Some(impl_bind_key(s, pkg, lex, generics, trait_ty, for_ty))
         }
         _ => .None
     }
 }
 
-/// Named items and public impl heads. `fb_item_key` takes private impls and derive
-/// stubs from their store markers before reaching this fallback.
-priv fn item_bind_key(s: blood.Surface, file: str, it: blood.SurfaceItem) -> Option<BindKey> {
-    if it.name == "" { return surface_impl_key(s, it) }
+/// Named items and written impl heads. `fb_item_key` takes derive stubs from their
+/// store markers before reaching this fallback.
+priv fn item_bind_key(
+    s: blood.Surface,
+    file: str,
+    pkg: blood.PackageId,
+    it: blood.SurfaceItem,
+) -> Option<BindKey> {
+    if it.name == "" { return surface_impl_key(s, pkg, it) }
     let lex = if it.ns != "" { it.ns.clone() } else { s.ns.clone() }
     let (bind_ns, short) = blood.declared_binding(it, lex, it.name)
     let scope: VisScope = if it.private_item { VisScope.Private { unit_path: file.clone() } } else { VisScope.Public }
@@ -265,6 +277,29 @@ priv fn bind_store_name(key: BindKey) -> Option<str> {
         BindKey.Item { scope: VisScope.Public, ns, name } => Option<str>.Some(blood.declared_join(ns, name))
         BindKey.Item { scope: VisScope.Private { unit_path: file }, ns, name } => Option<str>.Some(vis_private_key(file, blood.declared_join(ns, name)))
         BindKey.Impl { .. } => Option<str>.None
+    }
+}
+
+/// Store binding name for an indexed `(key, lineage)` row, reading retained written-impl spellings
+/// from `ix.impl_names` when `key` is `BindKey.Impl`.
+priv fn ix_entry_store_name(ix: NameIndex, key: BindKey, lineage: Lineage) -> Option<str> {
+    match key {
+        BindKey.Impl { .. } => {
+            if ix.impl_names.len() == 0 { .None } else { ix.impl_names.get_cloned(lineage) }
+        }
+        _ => bind_store_name(key)
+    }
+}
+
+/// Store binding name for `key` in `ix`, including retained written-impl spellings.
+priv fn ix_store_name(ix: NameIndex, key: BindKey) -> Option<str> {
+    match key {
+        BindKey.Impl { .. } => {
+            if ix.impl_names.len() == 0 { return .None }
+            let .Some(entry) = ix.entries.get_view(key) else { return .None }
+            ix.impl_names.get_cloned(entry.lineage)
+        }
+        _ => bind_store_name(key)
     }
 }
 
@@ -349,12 +384,13 @@ priv fn ix_has_new_external_name(before_pkgs: view Vec<blood.PkgMeta>, after_pkg
     false
 }
 
-/// True when `ix.entries` retains an unstaged declaration whose external-package validity cannot
-/// be verified from `NameIndex` alone after `before_pkgs -> after_pkgs`: an external `BindKey.Impl`
-/// whose external package name changed or became external, a non-external `BindKey.Impl` when a
-/// new external package name is introduced or its file left an external package, or a
-/// `BindKey.Item` whose bare name newly matches an external package head from another package
-/// (since `NameIndex` does not store whether an item is a function).
+/// True when `ix.entries` retains an unstaged declaration whose package identity or
+/// external-package validity cannot be verified or re-keyed from `NameIndex` alone after
+/// `before_pkgs -> after_pkgs`: a `BindKey.Impl` whose owning `PackageId` changed, an external
+/// `BindKey.Impl` whose external package name changed or became external, a non-external
+/// `BindKey.Impl` when a new external package name is introduced or its file left an external
+/// package (while any external package remains), or a `BindKey.Item` whose bare name newly matches
+/// an external package head from another package (since `NameIndex` does not store function kind).
 priv fn ix_has_reclassified_external_impl(
     ix: NameIndex,
     staged: Set<str>,
@@ -364,14 +400,18 @@ priv fn ix_has_reclassified_external_impl(
     let has_staged = staged.len() > 0
     let keys = ix.entries.keys_view()
     let vals = ix.entries.values_view()
-    let new_ext_name = ix_has_new_external_name(before_pkgs, after_pkgs)
+    let any_ext = pkgs_any_external(after_pkgs)
+    let new_ext_name = any_ext && ix_has_new_external_name(before_pkgs, after_pkgs)
     for i in 0..keys.len() {
         let file = UnitOrigin.path(vals[i].owner)
         if file != "" && has_staged && staged.contains_str(file) { continue }
         let aslot = dir_pkg_slot(after_pkgs, file)
         let bslot = dir_pkg_slot(before_pkgs, file)
         match keys[i] {
-            BindKey.Impl { .. } => {
+            BindKey.Impl { pkg, .. } => {
+                let apkg = if aslot != 0 { after_pkgs[aslot - 1].id } else { package_of_path(file) }
+                if pkg != apkg { return true }
+                if !any_ext { continue }
                 if aslot == 0 || !after_pkgs[aslot - 1].is_external {
                     if new_ext_name || (bslot != 0 && before_pkgs[bslot - 1].is_external) { return true }
                     continue
@@ -381,6 +421,7 @@ priv fn ix_has_reclassified_external_impl(
                 if !same_ext { return true }
             }
             BindKey.Item { name, .. } => {
+                if !any_ext { continue }
                 if !new_ext_name && (bslot == 0 || !before_pkgs[bslot - 1].is_external) { continue }
                 if external_head_clash_match(after_pkgs, aslot, name) is Option.Some
                     && external_head_clash_match(before_pkgs, bslot, name) is Option.None
@@ -548,16 +589,18 @@ priv fn ix_drop_key_binding_side_tables(mut ix: NameIndex, key: BindKey) {
 }
 
 /// Drop every immediately evicted `NameIndex` side table for `(key, lineage)` without touching
-/// `entries` or `by_file`, in order: `used_lineages`, `trait_attr_roles`, `service_ops`, `reserved_members`, `test_lineages`, owner-lineage tables
+/// `entries` or `by_file`, in order: `used_lineages`, `trait_attr_roles`, `service_ops`,
+/// `reserved_members`, `impl_names`, `test_lineages`, owner-lineage tables
 /// (`type_owners`, `owner_homes`, `owner_seeds`), `priv_fold_lex`/`priv_fold_deps`, and `privs`.
 ///
-/// Eviction classification for all 26 `NameIndex` fields:
+/// Eviction classification for all 27 `NameIndex` fields:
 /// - Primary / immutable / config (managed outside side-table eviction): `frozen`, `pkgs`,
 ///   `entries`, `by_file`, `restage`.
 /// - Key-scoped, evicted immediately (here via `ix_drop_key_binding_side_tables`):
 ///   `priv_fold_lex`, `priv_fold_deps`, `privs`.
 /// - Lineage-scoped, evicted immediately when `lineage` retires (here; skipped by
-///   `adopt_binding_key`): `used_lineages`, `trait_attr_roles`, `type_owners`, `service_ops`, `reserved_members`, `test_lineages`, `owner_homes`, `owner_seeds` (callers
+///   `adopt_binding_key`): `used_lineages`, `trait_attr_roles`, `type_owners`, `service_ops`,
+///   `reserved_members`, `impl_names`, `test_lineages`, `owner_homes`, `owner_seeds` (callers
 ///   that must keep `type_owners`, such as `sv3_fold_and_stage_records`, use
 ///   `ix_forget_owner_cache` instead).
 /// - Key-scoped, deferred to `sv3_refresh_expand_leaf_digests` (`sv3_prune_digests`):
@@ -574,6 +617,7 @@ priv fn ix_drop_key_side_tables(mut ix: NameIndex, key: BindKey, lineage: Lineag
     if ix.trait_attr_roles.len() > 0 { let _ = ix.trait_attr_roles.remove(lineage) }
     if ix.service_ops.len() > 0 { let _ = ix.service_ops.remove(lineage) }
     if ix.reserved_members.len() > 0 { let _ = ix.reserved_members.remove(lineage) }
+    if ix.impl_names.len() > 0 { let _ = ix.impl_names.remove(lineage) }
     if ix.test_lineages.len() > 0 { let _ = ix.test_lineages.remove(lineage) }
     let _ = ix_forget_owner_lineage(mut ix, lineage)
     ix_drop_key_binding_side_tables(mut ix, key)
@@ -885,6 +929,19 @@ priv fn frozen_probe_catalog_privs(
     .None
 }
 
+/// Highest-index `ix.frozen.privs` candidate for `(ns, short)` in `pkg`, without cloning keys or
+/// the winning path. One owner per package, matching `lookup_priv_over`: callers treat it as final.
+priv fn frozen_priv_owner_in_pkg(
+    ix: NameIndex, pkg: blood.PackageId, ns: str, short: str,
+) -> Option<(str, Lineage)> {
+    if !frozen_lookup_has_rows(ix.frozen.privs) { return .None }
+    let cands = frozen_probe_catalog_privs(ix.frozen.privs, ns, short) ?? return .None
+    while (try cands.pop()).ok() is .Some(cand) {
+        if pkg_id_of_path(ix.pkgs, cand.0) == pkg { return .Some(move cand) }
+    }
+    .None
+}
+
 /// Whether the caller has already verified `pkg == pkg_id_of_path(ix.pkgs, file)`.
 @derive(Copy)
 priv enum FilePkgMatch {
@@ -909,22 +966,10 @@ priv fn lookup_frozen_priv_pkg(
             }
         }
     }
-    if !frozen_lookup_has_rows(ix.frozen.privs) { return .Missing }
-    let .Some(cands) = frozen_probe_catalog_privs(ix.frozen.privs, ns, short) else {
-        return .Missing
-    }
-    // One owner per package, matching `lookup_priv_over`: skip other packages, and treat
-    // the highest-index same-package candidate as final so a denied owner never falls through.
-    let i = cands.len()
-    while i > 0u64 {
-        i -= 1u64
-        let cand = cands[i]
-        if pkg_id_of_path(ix.pkgs, cand.0) != pkg { continue }
-        let owner_trust = sv3_owner_trust(ix.pkgs, cand.0)
-        let gate = ix_priv_gate(cand.0, cand.1, owner_trust, false, false, file, ns, short, trust)
-        return ix_probe_priv_hit(gate) ?? .Missing
-    }
-    .Missing
+    let (owner_file, lineage) = frozen_priv_owner_in_pkg(ix, pkg, ns, short) ?? return .Missing
+    let owner_trust = sv3_owner_trust(ix.pkgs, owner_file)
+    let gate = ix_priv_gate(owner_file, lineage, owner_trust, false, false, file, ns, short, trust)
+    ix_probe_priv_hit(gate) ?? .Missing
 }
 
 @inline
@@ -1140,24 +1185,15 @@ priv fn ix_lookup_other_priv_owner(
             })
         }
     }
-    if scope is .FileOnly || ix.frozen.privs.slots.len() == 0u64 { return Option.None }
-    let .Some(cands) = ix.frozen.privs.probe(CatalogName { ns: ns.clone(), name: short.clone() }) else {
+    if scope is .FileOnly { return Option.None }
+    let (owner_file, lineage) = frozen_priv_owner_in_pkg(ix, pkg, ns, short) ?? return Option.None
+    if ix.test_lineages.contains(lineage) { return Option.None }
+    if file != "" && owner_file == file { return Option.None }
+    let owner_trust = sv3_owner_trust(ix.pkgs, owner_file)
+    if !ix_priv_kin(file, owner_file, blood.declared_join(ns, short), trust, owner_trust) {
         return Option.None
     }
-    let i = cands.len()
-    while i > 0u64 {
-        i -= 1u64
-        let cand = cands[i]
-        if pkg_id_of_path(ix.pkgs, cand.0) != pkg { continue }
-        if ix.test_lineages.contains(cand.1) { return Option.None }
-        if file != "" && cand.0 == file { return Option.None }
-        let owner_trust = sv3_owner_trust(ix.pkgs, cand.0)
-        if !ix_priv_kin(file, cand.0, blood.declared_join(ns, short), trust, owner_trust) {
-            return Option.None
-        }
-        return Option.Some(PrivOwner { file: cand.0.clone(), lineage: cand.1, trust: owner_trust, file_only: false })
-    }
-    Option.None
+    Option.Some(PrivOwner { file: move owner_file, lineage, trust: owner_trust, file_only: false })
 }
 
 /// What the M2 binder asks of the names it binds against: one key and the sibling `priv` owner of `pk`.

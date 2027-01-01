@@ -89,10 +89,9 @@ test "a bgw_alloc tells LLVM the grown block is live and holds the asked capacit
         push_buf_resize(mut out, mut fe, c, m, mut memo, BirOp.BufGrowU8 { place, used: 0, new_cap: 0, bounds: Bounds.Proved })?
         assert out.contains("  %bgw_ok_cap_0 = icmp uge i64 %bgwq_0, %bgwgc_0\n")
         assert out.contains("  call void @llvm.assume(i1 %bgw_ok_cap_0)\n")
-        assert out.contains("  %bgw_ok_len_0 = icmp uge i64 %bgwl_0, %bgwtgt_0\n")
-        assert out.contains("  call void @llvm.assume(i1 %bgw_ok_len_0)\n")
+        assert !out.contains("%bgwl_0") && !out.contains("%bgw_ok_len_")
         assert out.contains("  call void @llvm.assume(i1 true) [ \"nonnull\"(ptr %bgwn_0) ]\n")
-        assert out.contains("  %bgws_0_v1 = insertvalue { ptr, i64, i64 } %bgws_0_v0, i64 %bgwl_0, 1\n")
+        assert out.contains("  %bgws_0_v1 = insertvalue { ptr, i64, i64 } %bgws_0_v0, i64 %bgwtgt_0, 1\n")
     }
 }
 
@@ -102,8 +101,9 @@ test "bounds and grow guards emit cold !prof weights and grow calls stay noinlin
         let (c, fe, memo, m): (FnCtx, FnEmitter, EmitMemo, BirModule) = buf_op_ctx()
         let app = ""
         push_buf_append(mut app, mut fe, c, m, mut memo, place, 0)?
-        assert app.contains("br i1 %bpfull_0, label %bp_grow_0, label %bp_write_0, !prof !0")
-        assert app.contains(") noinline\n") && !app.contains(") cold")
+        let h = site_row_text(fe.traps.sites, "@__blood_buf_push_slot")
+        assert h.contains("br i1 %full, label %grow, label %write, !prof !0")
+        assert h.contains(") noinline\n") && !h.contains(") cold")
         let bnd = ""
         bounds_branch_at(mut bnd, mut fe, 7, "%i", "%n")
         assert bnd.contains("br i1 %oob_7, label %idx_trap_7, label %idx_ok_7, !prof !0")
@@ -116,11 +116,12 @@ test "a push compares len against cap and owes no width overflow edge" {
         let (c, fe, memo, m): (FnCtx, FnEmitter, EmitMemo, BirModule) = buf_op_ctx()
         let out = ""
         push_buf_append(mut out, mut fe, c, m, mut memo, place, 0)?
-        assert out.contains("  %bpfull_0 = icmp uge i64 %bp0_l, %bp0_c\n")
-        assert out.contains("  %bpwant_0 = add nuw i64 %bp0_l, 1\n")
-        assert out.contains("  %bpwh_0 = phi ptr [ %bp0_h, %bp_pre_0 ], [ %bpgrh_0, %bp_alloc_0 ]\n")
-        assert !out.contains("uadd.with.overflow")
-        assert out.contains("  %bpovf_0 = icmp eq i64 %bp0_l, -1\n")
+        let h = site_row_text(fe.traps.sites, "@__blood_buf_push_slot")
+        assert h.contains("  %full = icmp uge i64 %l, %c\n")
+        assert h.contains("  %want = add nuw i64 %l, 1\n")
+        assert h.contains("  %wh = phi ptr [ %h, %entry ], [ %gh, %grow ]\n")
+        assert !h.contains("uadd.with.overflow")
+        assert !h.contains("!dbg") && !h.contains("nounwind") && !h.contains("!range")
     }
 }
 
@@ -132,13 +133,28 @@ test "a push grows through a value-returning helper and stores the fresh handle 
         let (c, fe, memo, m): (FnCtx, FnEmitter, EmitMemo, BirModule) = buf_op_ctx()
         let out = "define fastcc void @f() {\nentry_alloca:\n"
         push_buf_append(mut out, mut fe, c, m, mut memo, place, 0)?
-        assert !out.contains("sret") && !out.contains("%bpt_0")
-        assert out.contains("  %bpv_0 = call fastcc { i64, i64 } ") && out.contains(") noinline\n") && !out.contains(") cold")
-        assert out.contains("  %bpd_0 = extractvalue { i64, i64 } %bpv_0, 0\n")
-        assert out.contains("  %bpc_0 = extractvalue { i64, i64 } %bpv_0, 1\n")
-        assert out.contains("  store ptr %bpgrh_0, ptr %slot_0, align 8\n")
-        assert out.contains("  store i64 %bpc_0, ptr %bpcg_0, align 8\n")
-        assert !out.contains("ptrtoint ptr %slot_0")
+        let h = site_row_text(fe.traps.sites, "@__blood_buf_push_slot")
+        assert !out.contains("sret") && !out.contains("%bpt_0") && !out.contains("ptrtoint ptr %slot_0")
+        assert h.contains("define linkonce_odr hidden fastcc ptr @__blood_buf_push_slot(ptr nonnull nocapture align 8 %p, i64 %elem_size, i64 %site) alwaysinline #0 comdat {")
+        assert h.contains("  %v = call fastcc { i64, i64 } ") && h.contains(") noinline\n") && !h.contains(") cold")
+        assert h.contains("  %d = extractvalue { i64, i64 } %v, 0\n")
+        assert h.contains("  %nc = extractvalue { i64, i64 } %v, 1\n")
+        assert h.contains("  store ptr %gh, ptr %p, align 8\n")
+        assert h.contains("  store i64 %nc, ptr %cp, align 8\n")
+        assert !h.contains("ptrtoint ptr %p")
+        // Mach-O omits COMDAT; borrowed owning push keeps len uncommitted via @__blood_buf_reserve.
+        let (cm, fem, memom, mm): (FnCtx, FnEmitter, EmitMemo, BirModule) = buf_op_ctx_at(2, ["std.rt.buf_grow_val"])
+        fem.target = LlvmTarget.Aarch64MacOs
+        cm.f.reg_types = [1]
+        cm.ownership.regs = [RcFlags { needs_zero: false, borrowed: true }]
+        let mout = ""
+        push_buf_append(mut mout, mut fem, cm, mm, mut memom, BirPlace { root: 0, projections: [] }, 0)?
+        assert mout.contains("@__blood_buf_reserve(") && !mout.contains("@__blood_buf_push_slot(")
+        let ret_at = (try mout.find("@__blood_retain_")).ok() ?? 0u64
+        let st_at = (try mout.find("store i64 %bpwant_")).ok() ?? 0u64
+        assert ret_at > 0u64 && ret_at < st_at
+        let mh = site_row_text(fem.traps.sites, "@__blood_buf_reserve")
+        assert mh.contains("alwaysinline #0 {\n") && !mh.contains("comdat") && !mh.contains("store i64 %want")
     }
 }
 
@@ -181,6 +197,7 @@ test "clang -O3 does not mark functions cold minsize on unconditional empty-buff
         let fl = RcFlags { needs_zero: false, borrowed: false }
 
         let (c, fe, memo, m): (FnCtx, FnEmitter, EmitMemo, BirModule) = buf_op_ctx_at(1, ["std.rt.buf_grow_val", "std.rt.buf_regrow_u8_val"])
+        fe.target = host_comdat_target()
         m.refs.push(tcallee(2))
         m.runtime[0].def = 0
         m.runtime[1].def = 1
@@ -314,8 +331,17 @@ test "clang -O3 folds BufTruncate(0) and byte BufGrowU8-then-BufTruncate lengths
         let dir = std.os.temp_dir("/tmp", "blood-buf-len-fold")?
         defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
         shard_test_write("$dir/in.ll", ll)?
-        let tz = shard_test_command(["-c", "set -e; \"$$1\" -O3 -S -emit-llvm -Wno-override-module -x ir \"$$2/in.ll\" -o - | awk '/^define .*@trunc_zero_len/,/^}/'", "sh", cc.clone(), dir.clone()])?
-        let gt = shard_test_command(["-c", "set -e; \"$$1\" -O3 -S -emit-llvm -Wno-override-module -x ir \"$$2/in.ll\" -o - | awk '/^define .*@grow_trunc_len/,/^}/'", "sh", cc, dir.clone()])?
+        // Write opt.ll separately so POSIX sh `set -e` checks clang's exit status and stderr,
+        // and compile in.ll once instead of once per extracted function.
+        let opt_cmd = "set -e; \"$$1\" -O3 -S -emit-llvm -Wno-override-module"
+        opt_cmd.push(" -x ir \"$$2\" -o \"$$3\"")
+        let _ = shard_test_command(["-c", opt_cmd, "sh", cc, "$dir/in.ll", "$dir/opt.ll"])?
+        let tz = shard_test_command([
+            "-c", "awk '/^define .*@trunc_zero_len/,/^}/' \"$$1\"", "sh", "$dir/opt.ll",
+        ])?
+        let gt = shard_test_command([
+            "-c", "awk '/^define .*@grow_trunc_len/,/^}/' \"$$1\"", "sh", "$dir/opt.ll",
+        ])?
         let tz_ok = tz.contains("ret i64 0") && !tz.contains("icmp eq ptr") && !tz.contains("select ")
         if !tz_ok { let _ = try std.os.eprint(tz) }
         assert tz_ok
@@ -1085,17 +1111,33 @@ test "clang -O3 folds push_buf_slice empty sentinel away in len-guarded loops wh
         shard_test_write("$dir/pos.ll", pos_ll)?
         shard_test_write("$dir/esc.ll", esc_ll)?
 
-        let loop_ir = shard_test_command(["-c", "set -e; \"$$1\" -O3 -S -emit-llvm -Wno-override-module -x ir \"$$2/loop.ll\" -o - | awk '/^define /,/^}/'", "sh", cc.clone(), dir.clone()])?
+        let ir_awk = "set -e; \"$$1\" -O3 -S -emit-llvm -Wno-override-module"
+        ir_awk.push(" -x ir \"$$2\" -o \"$$3\"; awk \"$$4\" \"$$3\"")
+        let loop_ir = shard_test_command([
+            "-c", ir_awk.clone(), "sh", cc.clone(),
+            "$dir/loop.ll", "$dir/loop.opt.ll", "/^define /,/^}/",
+        ])?
         assert loop_ir.contains("@for_row_call") && loop_ir.contains("@for_edges_bfs") && loop_ir.contains("@for_stack_sum")
         assert !loop_ir.contains("__blood_buf_empty")
 
-        let loop_x64 = shard_test_command(["-c", "set -e; \"$$1\" --target=x86_64-unknown-linux-gnu -O3 -S -Wno-override-module -x ir \"$$2/loop.ll\" -o - | awk '/^[[:space:]]+[a-z]/'", "sh", cc.clone(), dir.clone()])?
+        let asm_awk = "set -e; \"$$1\" --target=x86_64-unknown-linux-gnu -O3 -S"
+        asm_awk.push(" -Wno-override-module -x ir \"$$2\" -o \"$$3\";")
+        asm_awk.push(" awk '/^[[:space:]]+[a-z]/' \"$$3\"")
+        let loop_x64 = shard_test_command([
+            "-c", asm_awk, "sh", cc.clone(), "$dir/loop.ll", "$dir/loop.s",
+        ])?
         assert loop_x64.len > 0 && !loop_x64.contains("__blood_buf_empty") && !loop_x64.contains("cmov")
 
-        let pos_ir = shard_test_command(["-c", "set -e; \"$$1\" -O3 -S -emit-llvm -Wno-override-module -x ir \"$$2/pos.ll\" -o - | awk '/^define /,/^}/'", "sh", cc.clone(), dir.clone()])?
+        let pos_ir = shard_test_command([
+            "-c", ir_awk.clone(), "sh", cc.clone(),
+            "$dir/pos.ll", "$dir/pos.opt.ll", "/^define /,/^}/",
+        ])?
         assert pos_ir.contains("@esc_known_pos") && !pos_ir.contains("__blood_buf_empty") && pos_ir.contains("nonnull")
 
-        let esc_ir = shard_test_command(["-c", "set -e; \"$$1\" -O3 -S -emit-llvm -Wno-override-module -x ir \"$$2/esc.ll\" -o - | awk '/^define .*@esc_is_nonnull/,/^}/'", "sh", cc.clone(), dir.clone()])?
+        let esc_ir = shard_test_command([
+            "-c", ir_awk, "sh", cc.clone(),
+            "$dir/esc.ll", "$dir/esc.opt.ll", "/^define .*@esc_is_nonnull/,/^}/",
+        ])?
         assert esc_ir.contains("ret i1 true")
 
         let drv = "#include <assert.h>\n#include <stdbool.h>\n#include <stdint.h>\n#include <stdlib.h>\ntypedef struct { uint64_t *p; uint64_t l; uint64_t c; } Buf;\ntypedef struct { uint64_t *p; uint64_t l; } Slice;\nstatic uint64_t g_sum = 0, g_cnt = 0;\nvoid sink_u64(uint64_t v) { g_sum += v; g_cnt++; }\nvoid __blood_trap_bounds_check(const void *s) { (void)s; abort(); }\nvoid __blood_trap_bounds(const void *s, uint64_t i, uint64_t n) { (void)s; (void)i; (void)n; abort(); }\nvoid *c_cow_fail(void *t, uint64_t a, uint64_t k, void *s) { (void)t; (void)a; (void)k; (void)s; abort(); }\nextern uint8_t *empty_sentinel(void);\nextern Slice esc_view(Buf *);\nextern Slice esc_view_mut(Buf *);\nextern Slice esc_sub(Buf *, uint64_t, uint64_t);\nextern bool esc_is_nonnull(Buf *);\nextern uint64_t *esc_known_pos(Buf *);\nextern void for_row_call(Buf *);\nextern uint64_t for_edges_bfs(Buf *, uint64_t, uint64_t, uint64_t *);\nextern uint64_t for_stack_sum(Buf *);\nint main(void) {\n  uint64_t *sent = (uint64_t *)empty_sentinel();\n  assert(sent != NULL && ((uintptr_t)sent & 63ULL) == 0);\n  Buf emp = { NULL, 0, 0 };\n  Slice s0 = esc_view(&emp); assert(s0.p == sent && s0.l == 0);\n  Slice sw0 = esc_view_mut(&emp); assert(sw0.p == sent && sw0.l == 0);\n  Slice ss0 = esc_sub(&emp, 0, 0); assert(ss0.p == sent && ss0.l == 0);\n  assert(esc_is_nonnull(&emp));\n  uint64_t data[3] = { 10, 20, 30 };\n  Buf cleared = { data, 0, 3 };\n  Slice sc = esc_view(&cleared); assert(sc.p == sent && sc.l == 0);\n  Slice scw = esc_view_mut(&cleared); assert(scw.p == sent && scw.l == 0);\n  Buf full = { data, 3, 3 };\n  Slice sf = esc_view(&full); assert(sf.p == data && sf.l == 3);\n  Slice sm = esc_sub(&full, 1, 1); assert(sm.p == &data[1] && sm.l == 0);\n  assert(esc_known_pos(&full) == data);\n  for_row_call(&emp); for_row_call(&cleared); assert(g_cnt == 0 && g_sum == 0);\n  for_row_call(&full); assert(g_cnt == 3 && g_sum == 60);\n  assert(for_stack_sum(&emp) == 0 && for_stack_sum(&cleared) == 0 && for_stack_sum(&full) == 60);\n  uint64_t parent[4] = { 9, 9, 9, 9 };\n  uint64_t nbrs[2] = { 1, 3 };\n  Buf edges[2] = { emp, { nbrs, 2, 2 } };\n  assert(for_edges_bfs(edges, 2, 0, parent) == 0);\n  assert(for_edges_bfs(edges, 2, 1, parent) == 4 && parent[1] == 1 && parent[3] == 1 && parent[0] == 9);\n  return 0;\n}\n"
@@ -1180,10 +1222,17 @@ test "CAP_LIMIT length assume is restricted to live buf ops and excluded from bu
         push_buf_op(mut sl_out, mut fesl, csl, msl, mut memosl, BirOp.BufSlice { dst: 0, elem_ty: 0, place: p0.clone(), start: 0, end: 0, writable: false, bounds: Bounds.Checked })?
         assert sl_out.contains("  %bsl0_l = load i64, ptr %bsl0_lp, align 8, !range !{i64 0, i64 ${CAP_LIMIT}}, !noundef !{}\n")
 
+        // Inline nofull BufPush keeps the CAP_LIMIT !range; the shared linkonce_odr helper omits it
+        // so union-field and Uninit/Maybe callers never inherit a caller-specific range.
         let (cp, fep, memop, mp): (FnCtx, FnEmitter, EmitMemo, BirModule) = buf_op_ctx()
+        let push_nf = ""
+        push_buf_append(mut push_nf, mut fep, cp, mp, mut memop, p0, 0, true)?
+        assert push_nf.contains("  %bp0_l = load i64, ptr %bp0_lp, align 8, !range !{i64 0, i64 ${CAP_LIMIT}}, !noundef !{}\n") && !push_nf.contains("_lr") && !push_nf.contains("call void @llvm.assume(i1 %")
         let push_out = ""
         push_buf_op(mut push_out, mut fep, cp, mp, mut memop, BirOp.BufPush { place: p0.clone(), elem: 0 })?
-        assert push_out.contains("  %bp0_l = load i64, ptr %bp0_lp, align 8, !range !{i64 0, i64 ${CAP_LIMIT}}, !noundef !{}\n") && !push_out.contains("_lr") && !push_out.contains("call void @llvm.assume(i1 %")
+        let push_h = site_row_text(fep.traps.sites, "@__blood_buf_push_slot")
+        assert push_out.contains("@__blood_buf_push_slot(") && !push_out.contains("!range")
+        assert push_h.contains("  %l = load i64, ptr %lp, align 8\n") && !push_h.contains("!range")
 
         // Thin `view buf<u64>` (`ParamBorrow`) and `inout buf<u64>` (`ParamInout`) emit the assume
         // on live initialized slots, while `Uninit`/`Maybe` root slots suppress it.
