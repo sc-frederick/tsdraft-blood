@@ -45,7 +45,7 @@ function parsePackedStruct(src, name) {
   for (const raw of m[1].split('\n')) {
     const line = raw.replace(/\/\/.*$/, '').trim()
     if (!line) continue
-    const fm = line.match(/^([a-z0-9_]+)\s*:\s*([a-z0-9_]+)/)
+    const fm = line.match(/^(?:pub\s+)?([a-z0-9_]+)\s*:\s*([a-z0-9_]+)/)
     assert.ok(fm, `Unrecognized field in ${name}: ${line}`)
     const spec = SCALAR_LAYOUT[fm[2]]
     assert.ok(spec, `Unsupported scalar type ${fm[2]} in ${name}.${fm[1]}`)
@@ -252,8 +252,12 @@ export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(imp
   assert.equal(abi.NO_CLIP, 0xffffffff)
   assert.equal(abi.NO_CLIP, gpuConsts.get('NO_CLIP'))
   assert.equal(abi.RUN_OVERLAY, 128)
-  assert.match(gpuAbi, /bit 7 overlay/, 'TextRun.align overlay bit comment drift')
-  assert.match(gpuEncode, /if (?:st\.)?overlay \{ 128u8 \} else \{ 0u8 \}/, 'gpu_encode RUN_OVERLAY bit drift')
+  assert.equal(abi.RUN_OVERLAY, gpuConsts.get('RUN_OVERLAY'))
+  assert.match(
+    gpuEncode,
+    /if (?:st\.)?overlay \{ ui\.engine\.RUN_OVERLAY \} else \{ 0u8 \}/,
+    'gpu_encode RUN_OVERLAY bit drift',
+  )
   assert.equal(abi.ICON_CLIP_INDEX, gpuConsts.get('ICON_CLIP_INDEX'))
   for (const [k, c] of [
     ['regular', 'FACE_REGULAR'], ['medium', 'FACE_MEDIUM'], ['semibold', 'FACE_SEMIBOLD'],

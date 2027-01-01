@@ -497,8 +497,8 @@ priv fn bake_runtime_kind(names: Option<Set<str>>) -> BakeRuntime {
 /// `runtime` is `.Whole` (the same `bake_runtime_whole` contract as `bake_direct_at`), link with
 /// `RuntimePolicy.OmitImplicit` because the BIR VM reads `m.runtime` only for `rt_task_box_roots`
 /// (still required at link time) and never reads `m.uses_process`, and
-/// `const_nondet_fault` walks only the const's reachable cone; `rt_args` still refuses marker and
-/// clock rewrites without their helper, and `deriver_link_stub` refuses `BirOp.SiteHere` (whose
+/// `const_nondet_fault` walks only the const's reachable cone; `rt_args` still refuses marker
+/// rewrites (`NowNs` uses `.Keep`), and `deriver_link_stub` refuses `BirOp.SiteHere` (whose
 /// token depends on function index). Under `.Partial`, `RuntimePolicy.Require` checks implicit
 /// needs and skips the bare cone when `bake_cone_needs` sees `SiteHere` (or an undecodable unit).
 /// Only a link-stage refusal (including `RtMissing`, `SiteHere`, or `rt_args`) widens through
@@ -900,20 +900,23 @@ priv fn inst_def_syms<R: blood_core.Reads + FrontReads>(mut ctx: R, defs: [blood
 
 /// Source-derived specialization hash (`spec`, present iff `key.specialization` is `Some`)
 /// and instantiation type-arg shard digest (`inst_digest`, present iff `origin` is `Instance`).
-priv fn inst_source_digests<R: blood_core.Reads + FrontReads>(
-    mut ctx: R,
+/// `qualified` must name `origin`'s owning definition (`c.def`, the declaring trait for an
+/// inherited derived default), because `inst_key_spec_hash` omits `c.def`. `def_syms` is demanded
+/// before solving in `inst_specialize` so missing bindings never discard a completed solve.
+priv fn inst_source_digests(
     key: DevKey,
     qualified: str,
     lifted: Option<(blood.Hash, u32)>,
     origin: InstOriginWire,
+    def_syms: [compiler.SymbolHash],
 ) -> (Option<blood.Hash>, Option<blood.Hash>) fails { blood_core.ReadFault } {
     match origin {
         .Instance { key: okey } => {
-            let def_syms = inst_def_syms(mut ctx, okey.defs.view_of())?
+            if def_syms.len() != okey.defs.len() { fail blood_core.ReadFault.Inconsistent }
             let buf: Vec<u8> = Vec.with_capacity_u8(128u64)
-            let inst_dig = blood.link.inst_args_digest_with(okey, def_syms.view_of(), mut buf)
+            let inst_dig = blood.link.inst_args_digest_with(okey, def_syms, mut buf)
             let spec: Option<blood.Hash> = if key.specialization is .Some(_) {
-                .Some(blood.link.inst_key_spec_hash(qualified, okey, def_syms.view_of()))
+                .Some(blood.link.inst_key_spec_hash(qualified, okey, def_syms))
             } else {
                 .None
             }
@@ -935,7 +938,7 @@ priv fn inst_source_digests<R: blood_core.Reads + FrontReads>(
 
 /// Domain tag for the packed specialization request digest (inst_memo_of), shared by the
 /// query cache proofs, reach certificate, and wave replay checks.
-priv const INSTANCE_DOMAIN: str = "b2.query.instance.v4"
+priv const INSTANCE_DOMAIN: str = "b2.query.instance.v6"
 
 /// Digest of a packed specialization request. A closed argument list is immutable, including the
 /// signatures checked while closing it; distinct from the symbol's lineage-only id. A producer
@@ -959,6 +962,9 @@ struct InstanceBody {
     spec: Option<blood.Hash> = .None
     inst_digest: Option<blood.Hash> = .None
     pub cond_rt_bits: Option<u64> = .None
+    /// Sorted, deduplicated spliced receivers and `Check`-time folded owners for this body (or the
+    /// selected op of an `ImplOps` or inherited derived default).
+    spliced: Vec<blood_core.DefId> = []
 }
 
 /// Decode a checked unit answer via `decode_answer` (`QUERY_UNPACK_LIMIT`).
@@ -1051,6 +1057,7 @@ struct SolvedInstance {
     deterministic: bool
     host_reach: u32 = 0u32
     function: Option<compiler.BirFunction>
+    priv infer: Option<blood.prove.InferHints>
 }
 
 fn inst_solve<R: blood_core.Reads + FrontReads>(mut ctx: R, move input: blood.link.InstanceInput, own: Option<u32>) -> SolvedInstance fails { blood_core.ReadFault, ConductFault } {
@@ -1098,10 +1105,20 @@ fn inst_solve<R: blood_core.Reads + FrontReads>(mut ctx: R, move input: blood.li
     if waiting is .Some(fault) { fail fault }
     // The single-member solver borrows the environment. Take that same
     // row space back for planning, rather than cloning all its layouts.
+    let stub = body_header_cfg(cfg.header)
     let one: Vec<blood.own.SccMemberInput> = [blood.own.SccMemberInput {
-        cfg, env, base_callees: loans, slot_to_member: [], self_row: own, host_reach_masked, target_os_mask
+        cfg: move stub, env, base_callees: loans, slot_to_member: [], self_row: own,
+        host_reach_masked, target_os_mask,
     }]
-    let checked = match body_solve_one(one) {
+    // Lifted callbacks (`own is .None`) carry their `env` inside `InstCallbackEntry` rather than
+    // reading it from `ctx` in this attempt: still move `cfg` in, without sharing the lane's
+    // snapshot-scoped `NominalOwnCache`.
+    let judged = if own is .Some {
+        FrontReads.solve_one(mut ctx, one, .Some(move cfg))
+    } else {
+        body_solve_one_in(one, .Some(move cfg))
+    }
+    let checked = match move judged {
         .Ok(value) => value
         .Err(error) => fail error
     }
@@ -1115,7 +1132,12 @@ fn inst_solve<R: blood_core.Reads + FrontReads>(mut ctx: R, move input: blood.li
     if timed && timing.bir_verify_ns != 0 {
         FrontReads.note_access(mut ctx, blood.drive_core.AccessPhaseStats {}, timing.bir_verify_ns)
     }
-    SolvedInstance { unit, cfg: checked.cfg, env: move entry.env, deterministic: checked.facts.sig.deterministic, host_reach: checked.facts.sig.host_reach, function: .Some(function) }
+    SolvedInstance {
+        unit, cfg: checked.cfg, env: move entry.env,
+        deterministic: checked.facts.sig.deterministic,
+        host_reach: checked.facts.sig.host_reach,
+        function: .Some(function), infer: .None,
+    }
 }
 
 /// The checker allows one ambient need on a test: a helper can forward Asserts
@@ -1156,8 +1178,32 @@ fn inst_test_key<R: blood_core.Reads + FrontReads>(mut ctx: R, subject: blood.De
     (key, blood.DefSubject.Definition { hi: svc_lin.hi, lo: svc_lin.lo })
 }
 
-priv fn inst_specialize<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_core.DefId, key: blood.link.CanonInstKey, move graph: blood.cfg.Cfg, slots: Vec<Option<blood.ingest.Lineage>>, has_contract_bounds: bool, expected_asserts: Option<blood.DefSubject>, dispatch_names: bool) -> SolvedInstance fails { blood_core.ReadFault, ConductFault } {
-    let (env, own) = inst_env(mut ctx, id, key, slots, dispatch_names)?
+priv fn inst_specialize<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    id: blood_core.DefId,
+    key: blood.link.CanonInstKey,
+    move graph: blood.cfg.Cfg,
+    slots: Vec<Option<blood.ingest.Lineage>>,
+    has_contract_bounds: bool,
+    expected_asserts: Option<blood.DefSubject>,
+    dispatch_names: bool,
+) -> (SolvedInstance, Vec<compiler.SymbolHash>) fails { blood_core.ReadFault, ConductFault } {
+    // Batch `.Instance` origin binding reads with `inst_env` so missing `.Binding` or `std` trust
+    // rows join the same retry and never discard a finished `inst_solve`. Plain `.Test` roots
+    // (`expected_asserts` is `.Some`) emit `.Plain` origin and skip `inst_def_syms`.
+    let waiting: Option<blood_core.ReadFault> = .None
+    let env_pair: Option<(blood.Sigs, u32)> = .None
+    try { env_pair = .Some(inst_env(mut ctx, id, key, slots, dispatch_names)?) } catch {
+        fault => record_need(mut ctx, mut waiting, fault)?
+    }
+    let def_syms: Vec<compiler.SymbolHash> = []
+    if expected_asserts is .None && key.defs.len() != 0u64 {
+        try { def_syms = inst_def_syms(mut ctx, key.defs.view_of())? } catch {
+            fault => record_need(mut ctx, mut waiting, fault)?
+        }
+    }
+    if waiting is .Some(fault) { fail fault }
+    let .Some((env, own)) = move env_pair else { fail blood_core.ReadFault.Inconsistent }
     if expected_asserts is .Some(want) {
         for i in 0..env.sig_count() {
             if blood.check.test_asserts_sig(env.sig_view(i)) && env.lineages[i] != want {
@@ -1180,19 +1226,30 @@ priv fn inst_specialize<R: blood_core.Reads + FrontReads>(mut ctx: R, id: blood_
                 catch { gap => fail inst_unsupported(gap) }
         }
     }
-    inst_solve(mut ctx, move abi, .Some(own))?
+    (inst_solve(mut ctx, move abi, .Some(own))?, move def_syms)
 }
 
-/// Solved instance paired with its canonical origin, optional pre-run reference scan, and the
-/// source-owning definition (`source_id`, `source_def_hash`). Normally `source_id` equals the
-/// dispatch `key.id`; for an inherited derived trait default, the CFG belongs to the declaring
-/// trait rather than the derived impl, so closures and trap/debug source maps follow the trait.
+/// Solved instance paired with its canonical origin, pre-demanded `origin` symbol hashes, optional
+/// pre-run reference scan, and the source-owning definition (`source_id`, `source_name` when
+/// `source_id` differs from the dispatch `key.id`, `source_def_hash`). For an inherited derived
+/// trait default, the CFG belongs to the declaring trait rather than the derived impl, so closures
+/// and trap/debug source maps follow the trait.
 priv struct InstOutcome {
     priv solved: SolvedInstance
     priv origin: InstOriginWire
+    priv def_syms: Vec<compiler.SymbolHash> = []
     priv scanned: Option<blood.link.InstanceScan>
     priv source_id: blood_core.DefId
+    priv source_name: Option<blood_core.DefName> = .None
     priv source_def_hash: blood.Hash
+    priv spliced: Vec<blood_core.DefId>
+}
+
+priv fn inst_take_op(mut ops: Vec<Vec<u8>>, mut op_spliced: Vec<Vec<blood_core.DefId>>, idx: u64) -> (blood.cfg.Cfg, Vec<blood_core.DefId>) fails { blood_core.ReadFault, ConductFault } {
+    if op_spliced.len() != ops.len() { fail .Inconsistent }
+    let raw = ops.swap_remove(idx) ?? fail inst_gap()
+    let prov = op_spliced.swap_remove(idx) ?? fail inst_gap()
+    (decode_answer<blood.cfg.Cfg>(raw.view_of())?, move prov)
 }
 
 /// A lifted callback's solve. The request carries the callback's whole graph and row table, so
@@ -1219,6 +1276,8 @@ priv fn inst_lifted<R: blood_core.Reads + FrontReads>(
         scanned: .None
         source_id: as_id(row.lin)
         source_def_hash: row.def_hash
+        // Lifted callbacks are only reached from their parent unit, which carries their provenance.
+        spliced: []
     }
 }
 
@@ -1243,22 +1302,47 @@ priv fn inst_derived_default<R: blood_core.Reads + FrontReads>(
         blood.link.close_derived_default_key(req_key, impl_row.to_u64(), impl_env)?
     } catch { gap => fail inst_unsupported(gap) }
     let default_idx = trait_key.op ?? fail inst_gap()
-    let unit_bytes = required(mut ctx, .Output(output_key(member_product(trait_id, .Access), .CheckedUnit)))?
-    let trait_access = decode_answer<AccessUnit>(unit_bytes)?
+    // Demand the declaring trait's binding alongside its sealed body before specializing.
+    let waiting: Option<blood_core.ReadFault> = .None
+    let unit_bytes: Option<Vec<u8>> = .None
+    let trait_unit = output_key(member_product(trait_id, .Access), .CheckedUnit)
+    try { unit_bytes = .Some(required(mut ctx, .Output(trait_unit))?) } catch {
+        fault => record_need(mut ctx, mut waiting, fault)?
+    }
+    let source_name: Option<blood_core.DefName> = .None
+    if trait_id != id {
+        try {
+            let sn = inst_binding(mut ctx, trait_id)?
+            let is_std = sn.pkg == "std"
+            source_name = .Some(move sn)
+            // Pre-demand std trust so post-solve `qualified_name` never discards a finished solve.
+            if is_std { let _ = std_pkg_trusted(mut ctx)? }
+        } catch {
+            fault => record_need(mut ctx, mut waiting, fault)?
+        }
+    }
+    if waiting is .Some(fault) { fail fault }
+    let .Some(raw_unit) = move unit_bytes else { fail .Inconsistent }
+    let trait_access = decode_answer<AccessUnit>(raw_unit)?
     let .Solved(trait_member) = move trait_access else { fail .Inconsistent }
-    if trait_member.lin != as_lineage(trait_id) || trait_member.def_hash != trait_def_hash {
+    let BodyMemberSealed { lin: tlin, def_hash: thash, kind: tkind, .. } = move trait_member
+    if tlin != as_lineage(trait_id) || thash != trait_def_hash {
         fail .Inconsistent
     }
-    let .ImplOps { ops: trait_ops, slot_lineages: trait_slots, .. } = move trait_member.kind else { fail inst_gap() }
-    let raw = trait_ops.swap_remove(default_idx.to_u64()) ?? fail inst_gap()
-    let body = decode_answer<blood.cfg.Cfg>(raw.view_of())?
-    let solved = inst_specialize(mut ctx, trait_id, trait_key, move body, trait_slots, false, .None, false)?
+    let .ImplOps { ops: trait_ops, slot_lineages: trait_slots, op_spliced: trait_op_spliced, .. } = move tkind else { fail inst_gap() }
+    let (body, trait_spliced) = inst_take_op(mut trait_ops, mut trait_op_spliced, default_idx.to_u64())?
+    let (solved, def_syms) = inst_specialize(
+        mut ctx, trait_id, trait_key, move body, trait_slots, false, .None, false,
+    )?
     InstOutcome {
         solved
         origin: .Instance { key: move trait_key }
+        def_syms
         scanned: .None
         source_id: trait_id
+        source_name
         source_def_hash: trait_def_hash
+        spliced: move trait_spliced
     }
 }
 
@@ -1272,8 +1356,9 @@ priv fn inst_apply<R: blood_core.Reads + FrontReads>(
     let id = as_id(row.lin)
     let subject = blood.DefSubject.Definition { hi: id.hi, lo: id.lo }
     if req_key.def != subject { fail .Inconsistent }
-    let (graph, slots, has_contract_bounds) = match move member.kind {
-        .Concrete { cfg, slot_lineages, unit } => {
+    let BodyMemberSealed { kind: mkind, facts_sig: mfacts, spliced, .. } = move member
+    let (graph, slots, has_contract_bounds) = match move mkind {
+        .Concrete { cfg, slot_lineages, unit, infer } => {
             if !req_key.is_plain() { fail inst_gap() }
             let lean: Option<LeanInstance> = if cfg.blocks.rows.len() != 0 { .None } else { inst_concrete_lean(mut ctx, id, row, req_key, unit, slot_lineages)? }
             let scan: Option<blood.link.InstanceScan> = .None
@@ -1287,67 +1372,79 @@ priv fn inst_apply<R: blood_core.Reads + FrontReads>(
                     full
                 }
             }
-            let facts = member.facts_sig.sig ?? fail .Inconsistent
+            let facts = mfacts.sig ?? fail .Inconsistent
             return InstOutcome {
-                solved: SolvedInstance { unit, cfg, env, deterministic: facts.deterministic, host_reach: facts.host_reach, function: .None }
+                solved: SolvedInstance {
+                    unit, cfg, env, deterministic: facts.deterministic,
+                    host_reach: facts.host_reach, function: .None, infer,
+                }
                 origin: .Plain
                 scanned: scan
                 source_id: id
                 source_def_hash: row.def_hash
+                spliced: move spliced
             }
         }
         .Template { cfg, slot_lineages, has_contract_bounds } => (cfg, slot_lineages, has_contract_bounds)
         .Deferred { cfg, slot_lineages, has_contract_bounds } => (cfg, slot_lineages, has_contract_bounds)
-        .ImplOps { ops, slot_lineages, written_ops } => {
+        .ImplOps { ops, slot_lineages, written_ops, op_spliced } => {
             // Decode only the requested method; sibling ops stay packed.
             let op = req_key.op ?? fail inst_gap()
-            if written_ops is .Some(wops) {
+            let idx = if written_ops is .Some(wops) {
                 match blood.impl_dense_op(wops, op) {
-                    .Some(dense) => {
-                        let raw = ops.swap_remove(dense.to_u64()) ?? fail inst_gap()
-                        let body = decode_answer<blood.cfg.Cfg>(raw.view_of())?
-                        (move body, slot_lineages, false)
-                    }
+                    .Some(dense) => dense.to_u64()
                     .None => return inst_derived_default(mut ctx, row, move req_key)?
                 }
-            } else {
-                let raw = ops.swap_remove(op.to_u64()) ?? fail inst_gap()
-                let body = decode_answer<blood.cfg.Cfg>(raw.view_of())?
-                (move body, slot_lineages, false)
-            }
+            } else { op.to_u64() }
+            let (body, op_prov) = inst_take_op(mut ops, mut op_spliced, idx)?
+            spliced = move op_prov
+            (move body, slot_lineages, false)
         }
         .Header { .. } | .Intrinsic { .. } => fail inst_gap()
     }
     if row.sig.node is .Test { .. } && req_key.is_plain() && blood.drive_core.has_open_evidence(graph) {
         let (key, asserts) = inst_test_key(mut ctx, subject)?
+        let (solved, _) = inst_specialize(
+            mut ctx, id, key, move graph, slots, has_contract_bounds, .Some(asserts), true,
+        )?
         return InstOutcome {
-            solved: inst_specialize(mut ctx, id, key, move graph, slots, has_contract_bounds, .Some(asserts), true)?
+            solved
             origin: .Plain
             scanned: .None
             source_id: id
             source_def_hash: row.def_hash
+            spliced: move spliced
         }
     }
     if row.sig.node is .Fn { .. } && req_key.is_plain() {
         let entry_key = inst_entry_key(mut ctx, id, subject, row)?
         if move entry_key is .Some(key) {
-            let solved = inst_specialize(mut ctx, id, key, move graph, slots, has_contract_bounds, .None, false)?
+            let (solved, def_syms) = inst_specialize(
+                mut ctx, id, key, move graph, slots, has_contract_bounds, .None, false,
+            )?
             return InstOutcome {
                 solved
                 origin: .Instance { key: move key }
+                def_syms
                 scanned: .None
                 source_id: id
                 source_def_hash: row.def_hash
+                spliced: move spliced
             }
         }
     }
-    let solved = inst_specialize(mut ctx, id, req_key, move graph, slots, has_contract_bounds, .None, row.sig.node is .Test { .. })?
+    let is_test = row.sig.node is .Test { .. }
+    let (solved, def_syms) = inst_specialize(
+        mut ctx, id, req_key, move graph, slots, has_contract_bounds, .None, is_test,
+    )?
     InstOutcome {
         solved
         origin: .Instance { key: move req_key }
+        def_syms
         scanned: .None
         source_id: id
         source_def_hash: row.def_hash
+        spliced: move spliced
     }
 }
 
@@ -1359,7 +1456,8 @@ struct LeanInstance { env: blood.Sigs, scan: blood.link.InstanceScan }
 /// could tell the difference. A plain key names no definitions, so the lean table holds the own
 /// row and the body slots at the indices `inst_env` gives them. `complete` only appends signature
 /// hops after those rows and fills edges that were absent. The readers that follow edges are these:
-/// - `prepare_unit` takes the own row's tier, which `inst_row_tier_settled` checks, and for a
+/// - `prepare_unit` takes the own row's tier, which `inst_row_tier_settled` checks, reads the
+///   nominal rows from `instance_scan` (no edge hops) for target-ABI structs, and for a
 ///   test normalizes the whole table for dispatch.
 /// - `inst_lift_closures` hands the table to every closure the unit lifts.
 /// - `instance_scan` fails on an absent edge (`edge_walk`), so a lean scan that succeeds is the
@@ -1407,7 +1505,7 @@ priv fn inst_access<R: blood_core.Reads + FrontReads>(
             inst_apply(mut ctx, row, move req_key, move member)?
         }
         .Some(.Value(body)) => {
-            let ValueBody { lin, def_hash, cfg, slot_lineages, slot_hashes } = move body
+            let ValueBody { lin, def_hash, cfg, slot_lineages, slot_hashes, spliced } = move body
             let own_sub: blood.DefSubject = .Definition { hi: id.hi, lo: id.lo }
             if lin != row.lin || def_hash != row.def_hash || !req_key.is_plain() ||
                 req_key.def != own_sub { fail .Inconsistent }
@@ -1420,6 +1518,7 @@ priv fn inst_access<R: blood_core.Reads + FrontReads>(
                 scanned: .None
                 source_id: id
                 source_def_hash: row.def_hash
+                spliced: move spliced
             }
         }
         .None => fail .Inconsistent
@@ -1552,6 +1651,29 @@ priv fn inst_is_vm_vec_cap(
     true
 }
 
+/// Whether `f`'s nondeterministic BIR ops stay strictly within the `ops` profile recorded in
+/// `AUDITED_ENGINE_BOUND_STD` (`closed_bundle.blood`), with no `.Interrupt` terminator and no
+/// `.CCall`. Ordinary `.Call` / `.CallFn` edges stay allowed and are traversed during close.
+// compat: expires: 2027-01-28 (#8953, #3015) delete once PackageTrust.Std engine-bound marker and is_vm intrinsic land after seed bump
+priv fn inst_engine_bound_ops_ok(ops: EngineBoundOps, f: compiler.BirFunction) -> bool {
+    for block in f.blocks {
+        if block.term is .Interrupt { return false }
+        for inst in block.insts {
+            if inst.op is .CCall { return false }
+            if !inst_bir_op_nondet(inst.op) { continue }
+            let ok = match ops {
+                .SlotView => inst.op is .AtomicAddr | .CellLoad
+                .StepsSlotView => inst.op is .PerfCounter { counter: .Steps, .. } | .AtomicAddr | .CellLoad
+                .SortU64 => inst.op is .PerfCounter { counter: .Steps, .. } | .RtSlicePtr
+                .SortStr => inst.op is .PerfCounter { counter: .Steps, .. } | .RtSlicePtr | .RtLoadU8 | .RtLoadU64 | .RtMemcpy
+                .Zeroize => inst.op is .PerfCounter { counter: .Steps, .. } | .AtomicAddr | .RtLoadU64 | .RtStoreU64
+            }
+            if !ok { return false }
+        }
+    }
+    true
+}
+
 /// Declared formal parameter count of a written `Layer` op or `Service` default op (`body_idx`),
 /// excluding trailing layer-state parameters appended by checking and specialization.
 priv fn inst_impl_op_explicit_params(env: blood.Sigs, own: u64, body_idx: u64) -> Option<u64> {
@@ -1639,10 +1761,21 @@ pub fn stage_inst<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_c
         blood_core.ReadFault.Unavailable => fail .Unavailable
         error => return [inst_failed(label, error)]
     }
-    let InstOutcome { solved, origin, scanned, source_id, source_def_hash } = move outcome
-    let SolvedInstance { unit, cfg, env, deterministic, host_reach, function } = move solved
-    let source_name: Option<blood_core.DefName> = if source_id == id { .None } else { .Some(inst_binding(mut ctx, source_id)?) }
-    let (spec, inst_digest) = inst_source_digests(mut ctx, key, label, lifted_spec_in, origin)?
+    let InstOutcome {
+        solved, origin, def_syms, scanned, source_id, source_name, source_def_hash, spliced,
+    } = move outcome
+    if source_id != id && source_name is .None { fail blood_core.ReadFault.Inconsistent }
+    let SolvedInstance { unit, cfg, env, deterministic, host_reach, function, infer } = move solved
+    // Hash `spec` under the source owner's qualified name (the declaring trait for an inherited
+    // derived default) while keeping the impl's `label` for `close_symbol`.
+    let (spec, inst_digest) = match source_name {
+        .Some(sn) => inst_source_digests(
+            key, qualified_name(mut ctx, sn)?, lifted_spec_in, origin, def_syms.view_of(),
+        )?
+        .None => inst_source_digests(
+            key, label, lifted_spec_in, origin, def_syms.view_of(),
+        )?
+    }
     let own_sh = compiler.symbol_hash(close_symbol(key, label, spec ?? inst_id))
     let own_source = blood.Hash { a: own_sh.a, b: own_sh.b, c: own_sh.c, d: own_sh.d }
     let lifted = try { inst_lift_closures(inst_id, own_source, source_def_hash, cfg, env, unit)? }
@@ -1689,6 +1822,14 @@ pub fn stage_inst<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_c
                     && !shell.is_private
                 {
                     flags = flags | UNIT_FLAG_TARGET_ABI | UNIT_FLAG_ENGINE_BOUND
+                // compat: expires: 2027-01-28 (#8953, #3015) delete once PackageTrust.Std engine-bound marker and is_vm intrinsic land after seed bump
+                } else if !is_lifted && req_op is .None && source_id == id
+                    && row.sig.node is .Fn { .. }
+                    && audited_engine_bound_ops(label) is .Some(eb_ops)
+                    && reused is .Some(f)
+                    && inst_engine_bound_ops_ok(eb_ops, f)
+                {
+                    flags = flags | UNIT_FLAG_TARGET_ABI | UNIT_FLAG_ENGINE_BOUND
                 } else {
                     flags = flags | UNIT_FLAG_RUN_DEPENDENT
                 }
@@ -1706,19 +1847,40 @@ pub fn stage_inst<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_c
     let out = Vec.with_capacity<blood_core.Output>(4)
     let target = decode_answer<InstanceTarget>(required(mut ctx, .Input(instance_target_key()))?)?
     let probe = blood.link.LinkUnit { id: inst_id, unit: move raw_unit, refs: move raw_refs }
-    let decoded_fn = try {
-        blood.link.unit_body_or_decode(probe, move planned_fn)?
-    } catch {
-        std.Malformed { .. } => return close_refused(label, "malformed BIR")
-        blood.Unsupported { feature, site, rule } => {
-            let gap = blood.Unsupported { feature, site, rule }
-            return [inst_failed(label, inst_unsupported(gap))]
+    let decoded_fn = match move infer {
+        .Some(hints) => {
+            let timed = FrontReads.profile_on(mut ctx)
+            let (f_inf, infer_ns) = try {
+                blood.link.infer_unit_body(mut probe, move planned_fn, move hints, timed)?
+            } catch {
+                std.Malformed { .. } => return close_refused(label, "malformed BIR")
+                blood.Unsupported { feature, site, rule } => {
+                    let gap = blood.Unsupported { feature, site, rule }
+                    return [inst_failed(label, inst_unsupported(gap))]
+                }
+                compiler.InvalidBir { rule } => {
+                    return [inst_failed(label, body_invalid_bir_fault(blood.Site.Whole, rule))]
+                }
+            }
+            if timed && infer_ns != 0 {
+                FrontReads.note_access(mut ctx, blood.drive_core.AccessPhaseStats {}, infer_ns)
+            }
+            f_inf
+        }
+        .None => try {
+            blood.link.unit_body_or_decode(probe, move planned_fn)?
+        } catch {
+            std.Malformed { .. } => return close_refused(label, "malformed BIR")
+            blood.Unsupported { feature, site, rule } => {
+                let gap = blood.Unsupported { feature, site, rule }
+                return [inst_failed(label, inst_unsupported(gap))]
+            }
         }
     }
     let cond_rt_bits = Option.Some(blood.link.rt_fn_conditional_bits(decoded_fn))
     let raw = InstanceBody {
         id: inst_id, unit: move probe.unit, refs: move probe.refs,
-        nominals, origin, spec, inst_digest, cond_rt_bits,
+        nominals, origin, spec, inst_digest, cond_rt_bits, spliced,
     }
     let checked_bytes = blood_core.packed(raw)
     let checked_digest = if target.dev_image { blood.zero_hash() } else { blood.digest(CHECKED_UNIT_DOMAIN, checked_bytes.view_of()) }

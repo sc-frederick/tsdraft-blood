@@ -166,6 +166,14 @@ pub fn byte(bytes: [u8], mut r: Reader) -> u8 fails { Malformed } {
 pub trait Pack {
     fn pack(x: Self, mut out: buf<u8>);
     fn unpack(bytes: [u8], mut r: Reader) -> Self from {} fails { Malformed };
+    /// Sealed bulk-buffer hook overridden only by `u8` in `scalars.blood`. Returns `false` by
+    /// default so `buf<T>`/`Vec<T>` use `pack_buf_default` while keeping `Self` `?Discard`.
+    priv fn pack_buf_bulk(_x: buf<Self>, mut _out: buf<u8>) -> bool { false }
+    /// Sealed bulk-buffer hook overridden only by `u8` in `scalars.blood`. Returns `.None` by
+    /// default so `buf<T>`/`Vec<T>` fall back to `unpack_buf_slow` without dropping `Self`.
+    priv fn unpack_buf_bulk(
+        _bytes: [u8], mut _r: Reader,
+    ) -> Option<buf<Self>> fails { Malformed } { .None }
 }
 
 /// Packs the low 7 bits of each byte in `w` into bits `0..56` via a 3-stage scalar butterfly.
@@ -416,20 +424,34 @@ priv fn unpack_buf_slow<T: Pack>(bytes: [u8], mut r: Reader) -> buf<T> fails { M
 @overflow(wrap)
 priv fn unpack_buf<T: Pack>(bytes: [u8], mut r: Reader) -> buf<T> fails { Malformed } {
     if take_empty_list(bytes, mut r) { return std.buf.new<T>() }
+    if std.mem.same_type<T, u8>() {
+        let bulk: Option<buf<T>> = Pack.unpack_buf_bulk(bytes, mut r)?
+        if bulk is .Some(b) { return move b }
+    }
     unpack_buf_slow<T>(bytes, mut r)?
 }
 
-impl<T: Pack> Pack for buf<T> {
-    fn pack(x: Self, mut out: buf<u8>) {
-        let n: u64 = x.len()
-        n.pack(mut out)
-        if n > 0 {
-            if n >= 4 { let sz: u64 = std.mem.size_of<T>(); if sz > 0 { out.reserve(if sz <= 8 { n } else if sz <= 64 { n * (sz >> 1) } else { n * 32 }) } }
-            {
-                let xs: [T] = x.view_of()
-                for i in 0..n { Pack.pack(xs[i], mut out) }
+priv fn pack_buf_default<T: Pack>(x: buf<T>, mut out: buf<u8>) {
+    let n: u64 = x.len()
+    n.pack(mut out)
+    if n > 0 {
+        if n >= 4 {
+            let sz: u64 = std.mem.size_of<T>()
+            if sz > 0 {
+                let hint = if sz <= 8 { n } else if sz <= 64 { n * (sz >> 1) } else { n * 32 }
+                out.reserve(hint)
             }
         }
+        let xs: [T] = x.view_of()
+        for i in 0..n { Pack.pack(xs[i], mut out) }
+    }
+}
+
+impl<T: Pack> Pack for buf<T> {
+    @inline
+    fn pack(x: Self, mut out: buf<u8>) {
+        if std.mem.same_type<T, u8>() && Pack.pack_buf_bulk(x, mut out) { return }
+        pack_buf_default(x, mut out)
     }
     @inline
     fn unpack(bytes: [u8], mut r: Reader) -> buf<T> fails { Malformed } {
@@ -438,6 +460,7 @@ impl<T: Pack> Pack for buf<T> {
 }
 
 impl<T: Pack> Pack for Vec<T> {
+    @inline
     fn pack(x: Self, mut out: buf<u8>) { Pack.pack(x.items, mut out) }
     @inline
     fn unpack(bytes: [u8], mut r: Reader) -> Vec<T> fails { Malformed } {
@@ -445,14 +468,48 @@ impl<T: Pack> Pack for Vec<T> {
     }
 }
 
-priv fn keys_sorted<K: std.Ord>(ks: [K]) -> bool { for i in 1..ks.len { if !(std.Ord.cmp(ks[i - 1], ks[i]) is Ordering.Less) { break false } } else { true } }
+/// Length of the longest strictly ascending prefix of `ks`.
+priv fn sorted_prefix_len<K: std.Ord>(ks: [K]) -> u64 {
+    for i in 1..ks.len {
+        if !(std.Ord.cmp(ks[i - 1], ks[i]) is Ordering.Less) { break i }
+    } else {
+        ks.len
+    }
+}
 
 /// Indices `0..ks.len` sorted by `ks[i]` in ascending `std.Ord` order without cloning keys.
-priv fn sorted_key_order<K: std.Ord>(ks: [K]) -> Vec<u64> {
+/// `split` is a strictly ascending prefix length (`split <= ks.len`). When the prefix has at least
+/// 2 keys and is at least as long as the unsorted tail, only `split..ks.len` is sorted and merged
+/// back with `0..split`; otherwise all indices are sorted directly in one buffer so unsorted inputs
+/// (even with a short ascending start) pay no second allocation or merge pass.
+priv fn sorted_key_order<K: std.Ord>(ks: [K], split: u64) -> Vec<u64> {
     let n: u64 = ks.len
+    if split < 2 || split < n - split {
+        let order: Vec<u64> = Vec.with_capacity<u64>(n)
+        for i in 0..n { order.push(i) }
+        order.sort_unstable_by(|a: u64, b: u64| -> Ordering { std.Ord.cmp(ks[a], ks[b]).then(a.cmp(b)) })
+        return order
+    }
+    let tail_len: u64 = n - split
+    let tail: Vec<u64> = Vec.with_capacity<u64>(tail_len)
+    for i in split..n { tail.push(i) }
+    tail.sort_unstable_by(|a: u64, b: u64| -> Ordering { std.Ord.cmp(ks[a], ks[b]).then(a.cmp(b)) })
     let order: Vec<u64> = Vec.with_capacity<u64>(n)
-    for i in 0..n { order.push(i) }
-    order.sort_unstable_by(|a: u64, b: u64| -> Ordering { std.Ord.cmp(ks[a], ks[b]).then(a.cmp(b)) })
+    let li: u64 = 0
+    let ri: u64 = 0
+    while li < split && ri < tail_len {
+        let ti: u64 = tail[ri]
+        // `li < split <= ti`, so ties pick `li` to match `.then(a.cmp(b))`.
+        if std.Ord.cmp(ks[li], ks[ti]) is Ordering.Greater {
+            order.push(ti)
+            ri += 1
+        } else {
+            order.push(li)
+            li += 1
+        }
+    }
+    while li < split { order.push(li); li += 1 }
+    while ri < tail_len { order.push(tail[ri]); ri += 1 }
     order
 }
 
@@ -466,10 +523,11 @@ impl<K: std.Eq + std.Hash + std.Ord + Pack, V: Pack> Pack for Map<K, V> {
             {
                 let ks: [K] = x.keys_view()
                 let vs: [V] = x.values_view()
-                if keys_sorted(ks) {
+                let split: u64 = sorted_prefix_len(ks)
+                if split == n {
                     for i in 0..n { Pack.pack(ks[i], mut out); Pack.pack(vs[i], mut out) }
                 } else {
-                    let order: Vec<u64> = sorted_key_order(ks)
+                    let order: Vec<u64> = sorted_key_order(ks, split)
                     for i in 0..n { let idx: u64 = order[i]; Pack.pack(ks[idx], mut out); Pack.pack(vs[idx], mut out) }
                 }
             }
@@ -515,10 +573,11 @@ impl<T: std.Eq + std.Hash + std.Ord + Pack> Pack for Set<T> {
         if n > 0 {
             {
                 let ks: [T] = x.map.keys_view()
-                if keys_sorted(ks) {
+                let split: u64 = sorted_prefix_len(ks)
+                if split == n {
                     for i in 0..n { Pack.pack(ks[i], mut out) }
                 } else {
-                    let order: Vec<u64> = sorted_key_order(ks)
+                    let order: Vec<u64> = sorted_key_order(ks, split)
                     for i in 0..n { Pack.pack(ks[order[i]], mut out) }
                 }
             }

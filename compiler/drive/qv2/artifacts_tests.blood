@@ -496,3 +496,314 @@ pub struct Todo { id: u64 }
         assert joined.contains("run `blood show --expanded d.TodoPatch` to inspect the expanded definition")
     }
 }
+
+test "qv2_host_roots narrows multi-decl .blood build targets to a single fn main" {
+    provide { std.os.Libc, std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let disk = blood.drive_core.mem_files()
+            let ws_mf = std.bytes.of_str("Workspace { members: [\"app\"] }\n")
+            let pkg_mf = std.bytes.of_str("Package { name: \"app\" }\n")
+            blood.drive_core.disk_replace(mut disk, "ws/workspace.blood", ws_mf)?
+            blood.drive_core.disk_replace(mut disk, "ws/app/package.blood", pkg_mf)?
+            let files: Vec<(str, str, bool)> = [
+                (
+                    "app/main.blood",
+                    "namespace m1\npub fn helper() {}\npub fn main() {}\ntest \"t\" {}\n",
+                    true,
+                ),
+                ("app/solo.blood", "namespace m2\npub fn run() {}\n", true),
+                ("app/nomain.blood", "namespace m3\npub fn a() {}\npub fn b() {}\n", true),
+                (
+                    "app/two.blood",
+                    "namespace m4a\npub fn main() {}\nnamespace m4b\npub fn main() {}\n",
+                    true,
+                ),
+                (
+                    "app/struct_main.blood",
+                    "namespace m5\npub struct main {}\npub fn helper() {}\n",
+                    true,
+                ),
+                (
+                    "app/const_main.blood",
+                    "namespace m6\npub const main: u64 = 1\npub fn helper() {}\n",
+                    true,
+                ),
+                (
+                    "app/mixed.blood",
+                    "namespace m7a\npub const main: u64 = 1\nnamespace m7b\npub fn main() {}\n",
+                    true,
+                ),
+                (
+                    "app/ghost.blood",
+                    "namespace m8\npub fn helper() {}\npub fn main() {}\n",
+                    false,
+                ),
+                (
+                    "app/folded.blood",
+                    "namespace m9\npub struct Page {}\npub fn Page.main() {}\npub fn helper() {}\n",
+                    true,
+                ),
+                (
+                    "app/folded_pair.blood",
+                    "namespace m9b\npub struct Page {}\npub fn Page.main() {}\npub fn main() {}\n",
+                    true,
+                ),
+                (
+                    "app/unfolded.blood",
+                    "namespace m10.Unfolded\npub fn main() {}\npub fn helper() {}\n",
+                    true,
+                ),
+                (
+                    "app/unfolded_pair.blood",
+                    "namespace m11\npub fn main() {}\nnamespace m11.Unfolded\npub fn main() {}\n",
+                    true,
+                ),
+                (
+                    "app/under.blood",
+                    "namespace m12._util\npub fn main() {}\npub fn helper() {}\n",
+                    true,
+                ),
+                (
+                    "app/priv_pair.blood",
+                    "namespace m13a\npub fn main() {}\nnamespace m13b\npriv fn main() {}\n",
+                    true,
+                ),
+                (
+                    "app/priv_only.blood",
+                    "namespace m14\npriv fn main() {}\npub fn helper() {}\n",
+                    true,
+                ),
+            ]
+            let ops: Vec<blood.ingest.DeltaOp> = []
+            for (path, text, on_disk) in files {
+                if on_disk {
+                    blood.drive_core.disk_replace(
+                        mut disk, "ws/$path", std.bytes.of_str(text),
+                    )?
+                }
+                ops.push(.Upsert {
+                    unit: blood.ingest.SourceUnit {
+                        path: path.clone(), batch: "app", text: text.clone(),
+                    },
+                })
+            }
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 13, "main", mut cuts)?
+            let owner = blood.store_v2.recover_tip("/store")?
+            let app = blood.PkgMeta {
+                id: blood.PackageId.of_root("app"),
+                root: "app",
+                entry: "",
+                trust: .User,
+                allow_ffi: false,
+            }
+            let pkg_names = Map.new<blood.PackageId, str>()
+            pkg_names.insert(app.id, "app")
+            let program = blood.drive_core.PkgProgram {
+                root: .None, files: [], pkgs: [app], names: pkg_names,
+            }
+            let delta = blood.ingest.IngestDelta { pkgs: program.pkgs.clone(), ops }
+            let sites = ImportSites {}
+            let decls: Vec<V2Decl> = []
+            let edits = import_query_edits(
+                mut owner, QueryStd {}, delta, .WhenClean, [], 1,
+                program.names, mut decls, mut sites,
+            )?
+            let _ = blood.query.ingest_k2(mut owner, move edits)?
+            let target_bytes = blood_core.packed(
+                blood.query.CloseTarget { triple: "aarch64-apple-darwin" },
+            )
+            let ok_cases: Vec<(str, str)> = [
+                ("app/main.blood", "m1.main"),
+                ("app/solo.blood", "m2.run"),
+                ("app/mixed.blood", "m7b.main"),
+                ("app/folded_pair.blood", "m9b.main"),
+                ("app/unfolded_pair.blood", "m11.main"),
+                ("app/priv_pair.blood", "m13a.main"),
+            ]
+            for (entry, want_name) in ok_cases {
+                let cmd = Command.Build { entry: entry.clone(), out: "out" }
+                let req = blood.query.cutoff_request()
+                req.scope = qv2_scope(cmd, program, [], .None)
+                req.parameters.insert(blood.query.close_target_key(), target_bytes.clone())
+                let (sel, _) = qv2_host_roots(
+                    mut disk, "ws", mut owner, mut req, cmd,
+                    decls, V2BuildShape {}, program.purpose,
+                )?
+                assert sel.len() == 1
+                assert sel[0].name == want_name
+            }
+            let bad_entries = [
+                "app/nomain.blood",
+                "app/two.blood",
+                "app/struct_main.blood",
+                "app/const_main.blood",
+                "app/ghost.blood",
+                "app/folded.blood",
+                "app/unfolded.blood",
+                "app/under.blood",
+                "app/priv_only.blood",
+            ]
+            for entry in bad_entries {
+                let cmd = Command.Build { entry: entry.clone(), out: "out" }
+                let req = blood.query.cutoff_request()
+                req.scope = qv2_scope(cmd, program, [], .None)
+                req.parameters.insert(blood.query.close_target_key(), target_bytes.clone())
+                let res = try qv2_host_roots(
+                    mut disk, "ws", mut owner, mut req, cmd,
+                    decls, V2BuildShape {}, program.purpose,
+                )
+                let .Err(refusal) = res else { assert false; return }
+                assert refusal.text == "expected exactly one build entry: $entry"
+            }
+            let dylib_cmd = Command.Build { entry: "app/main.blood", out: "out", kind: .Dylib }
+            let dylib_req = blood.query.cutoff_request()
+            dylib_req.scope = qv2_scope(dylib_cmd, program, [], .None)
+            dylib_req.parameters.insert(blood.query.close_target_key(), target_bytes.clone())
+            let dylib_res = try qv2_host_roots(
+                mut disk, "ws", mut owner, mut dylib_req, dylib_cmd,
+                decls, V2BuildShape { kind: .Dylib }, program.purpose,
+            )
+            let .Err(dylib_refusal) = dylib_res else { assert false; return }
+            assert dylib_refusal.text == "expected exactly one build entry: app/main.blood"
+            let chk_cmd = Command.Check { names: ["app/main.blood"] }
+            let chk_req = blood.query.cutoff_request()
+            chk_req.scope = qv2_scope(chk_cmd, program, [], .None)
+            chk_req.parameters.insert(blood.query.close_target_key(), target_bytes)
+            let (chk_sel, _) = qv2_host_roots(
+                mut disk, "ws", mut owner, mut chk_req, chk_cmd,
+                decls, V2BuildShape {}, program.purpose,
+            )?
+            assert chk_sel.len() == 0
+            let .Roots(chk_roots) = chk_req.scope else { assert false; return }
+            assert chk_roots.len() == 3
+        }
+    }
+}
+
+test "qv2_plan_thinlto_cache_dir enables shared host cache for Wasm Release ThinLTO" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc } {
+        let root = blood.drive_core.scratch_work_dir("qv2-wasm-thinlto")?
+        defer { std.os.remove_all(root) ?? () }
+        let hc = "$root/hc"
+        let objs = "$root/objs"
+        std.os.mkdir_all(hc)?
+        std.os.mkdir_all(objs)?
+        let wasm = blood.drive_core.WASM32_UNKNOWN
+        let wasm_cc = blood.emit.CcIdentity {
+            version: "clang version 23.1.0",
+            target: wasm.triple(),
+            flags: ["-O3", "-flto=thin"],
+        }
+        let (w_dir, w_shared) = qv2_plan_thinlto_cache_dir(
+            .Release, .CDylib, wasm, wasm_cc, objs, .Some(hc.clone()), .ReadWrite,
+        )
+        assert w_shared && w_dir is .Some(d) && d.starts_with("$hc/thinlto/")
+        let (ro_dir, ro_shared) = qv2_plan_thinlto_cache_dir(
+            .Release, .CDylib, wasm, wasm_cc, objs, .Some(hc.clone()), .ReadOnly,
+        )
+        assert !ro_shared && ro_dir is .None
+        let mac = blood.drive_core.MACOS_ARM64
+        let mac_cc = blood.emit.CcIdentity {
+            version: "clang version 23.1.0",
+            target: mac.triple(),
+            flags: ["-O3", "-flto=thin"],
+        }
+        let (m_dir, m_shared) = qv2_plan_thinlto_cache_dir(
+            .Release, .Executable, mac, mac_cc, objs, .Some(hc), .ReadWrite,
+        )
+        assert !m_shared && m_dir is .None
+    }
+}
+
+test "release executable skips stage_ids and duplicate cc probe for non-compiler apps" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "qv2-release-single-cc-probe")?
+        defer { std.os.remove_all(dir) ?? () }
+        let tc_cache = "$dir/tc-cache"
+        std.os.mkdir(tc_cache, 0o700)?
+        let saved_inc = isolate_incremental_env(tc_cache)
+        defer { bp_restore_env(saved_inc) }
+        let saved_env = bp_save_env([
+            "BLOOD_CC", "BLOOD_CPU", "BLOOD_NATIVE_TARGET", "BLOOD_OBJ_CACHE", "BLOOD_RELEASE_CC",
+            "BLOOD_PGO_USE", "BLOOD_PGO_GENERATE", "BLOOD_VERIFY", "BLOOD_VERIFY_INCREMENTAL",
+        ])
+        defer { bp_restore_env(saved_env) }
+
+        let host_cc = blood.drive_core.cc_program()
+        let .Some(real_cc) = blood.drive_core.host_tool_find_in_path_with(
+            host_cc, blood.drive_core.env_text("PATH"), "", [], .Posix,
+        ) else { assert false; return }
+        let log = "$dir/native-probes.log"
+        std.sys.Fs.write(log, [])?
+        let q_log = std.os.shell_quote(log)
+        let q_real_cc = std.os.shell_quote(real_cc)
+        let wrap = "$dir/probe-clang"
+        let wrap_body = std.text.join([
+            "#!/bin/sh",
+            "case \"$$1\" in",
+            "  -march=native|-mcpu=native)",
+            "    for a in \"$$@\"; do",
+            "      if [ \"$$a\" = \"-###\" ]; then printf 'native\\n' >> $q_log; break; fi",
+            "    done",
+            "    ;;",
+            "esac",
+            "exec $q_real_cc \"$$@\"",
+            "",
+        ], "\n")
+        std.sys.Fs.write(wrap, std.bytes.of_str(wrap_body))?
+        kv_make_exec(wrap)?
+
+        bp_unsetenv("BLOOD_PGO_USE")
+        bp_unsetenv("BLOOD_PGO_GENERATE")
+        bp_unsetenv("BLOOD_VERIFY")
+        bp_unsetenv("BLOOD_VERIFY_INCREMENTAL")
+        bp_unsetenv("BLOOD_NATIVE_TARGET")
+        bp_unsetenv("BLOOD_RELEASE_CC")
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "0")
+        blood.drive_core.host_setenv("BLOOD_CPU", "native")
+        blood.drive_core.host_setenv("BLOOD_CC", wrap)
+
+        let app = "$dir/app"
+        std.os.mkdir_all("$app/src")?
+        std.sys.Fs.write("$app/package.blood", std.bytes.of_str("Package { name: \"app\", version: \"0.1.0\", src: \"src\" }\n"))?
+        std.sys.Fs.write("$app/src/main.blood", std.bytes.of_str("namespace app\npub fn main() -> u8 { 0 }\n"))?
+        let out = "$dir/app-bin"
+        let built = tgt_run(tgt_inv("$dir/db", .Build {
+            entry: "app.main", out: out.clone(), dev: false, kind: .Executable, lto: .Some(.Off),
+        }), app)?
+        if built.code != 0 { std.os.eprint(built.text)? }
+        assert built.code == 0
+        assert std.sys.Fs.exists(out)?
+
+        // `emit_cc_digest_for_build` runs `cc_probe_native_cpu` once per call when `BLOOD_CPU=native`;
+        // a non-compiler release executable must probe once (inside emit), not twice.
+        let probes = std.bytes.to_str(std.sys.Fs.read(log)?.view_of())?
+        assert probes == "native\n"
+
+        // No embedded stage-id record is linked into a non-compiler release executable.
+        let bin_bytes = std.sys.Fs.read(out)?
+        let magic = blood.emit.STAGE_RECORD_MAGIC
+        assert std.bytes.find(bin_bytes.view_of(), 0, bin_bytes.len(), magic[0..magic.len()]) == bin_bytes.len()
+
+        // A non-`blood.*` entry that links a compiler stage root must still be checked (not skipped
+        // by entry-name prefix) and fail closed with the missing root before probing `cc`.
+        std.sys.Fs.write(log, [])?
+        let wrap_app = "$dir/wrap_app"
+        std.os.mkdir_all("$wrap_app/src")?
+        std.sys.Fs.write("$wrap_app/package.blood", std.bytes.of_str("Package { name: \"wrap_app\", version: \"0.1.0\", src: \"src\" }\n"))?
+        std.sys.Fs.write("$wrap_app/src/root.blood", std.bytes.of_str("namespace blood.query\npub fn front_run_sig() -> u8 { 1 }\n"))?
+        std.sys.Fs.write("$wrap_app/src/main.blood", std.bytes.of_str("namespace wrap_app\npub fn main() -> u8 { blood.query.front_run_sig() }\n"))?
+        let wrap_out = "$dir/wrap-bin"
+        let missing = tgt_run(tgt_inv("$dir/wrap-db", .Build {
+            entry: "wrap_app.main", out: wrap_out.clone(), dev: false, kind: .Executable, lto: .Some(.Off),
+        }), wrap_app)?
+        assert missing.code != 0
+        assert missing.text.contains("stage root `blood.query.nominal_ring` is unbound")
+        assert !std.sys.Fs.exists(wrap_out)?
+        let missing_probes = std.bytes.to_str(std.sys.Fs.read(log)?.view_of())?
+        assert missing_probes == ""
+    }
+}

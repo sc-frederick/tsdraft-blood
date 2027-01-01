@@ -30,6 +30,8 @@ pub struct ValueBody {
     cfg: blood.cfg.Cfg
     slot_lineages: Vec<Option<blood.ingest.Lineage>>
     slot_hashes: Vec<blood.Hash>
+    /// Sorted, deduplicated non-self owners folded into `cfg` during `Check`.
+    spliced: Vec<blood_core.DefId>
 }
 
 @derive(bind.Pack)
@@ -88,7 +90,7 @@ pub struct TestManifestRow {
     plan: TestCasePlan
     process: bool
     /// 0 when no `@budget(max_steps)` unit affects this test's exact singleton step cone;
-    /// otherwise a distinct non-zero group id per distinct singleton `step_cone_ids` digest.
+    /// otherwise a distinct non-zero group id per distinct singleton `step_cone_with_reach` digest.
     counted_group: u32 = 0u32
 }
 
@@ -166,12 +168,14 @@ pub struct QuerySession {
     priv closed_batch: Map<(blood_core.Product, blood_core.ContentDigest), ClosedBundle> = Map.new()
 }
 
+/// Opens the store at `dir` pinned to `head` with optional shared `std` backing.
 pub fn QuerySession.open(
     dir: str,
     backing: blood.store_v2.StdBacking = blood.store_v2.StdBacking.empty(),
+    head: blood.store_v2.HeadId = .Default,
 ) -> blood.store_v2.Session
 needs { std.sys.Fs } fails { blood.store_v2.DiskFault, std.sys.IoError } {
-    blood.store_v2.recover_tip(dir, backing)?
+    blood.store_v2.recover_tip(dir, backing, head)?
 }
 
 priv fn query_check_policy(owner: blood.store_v2.Session, request: QueryRequest) -> (Publication, bool) fails { QueryFault } {
@@ -180,7 +184,10 @@ priv fn query_check_policy(owner: blood.store_v2.Session, request: QueryRequest)
     // A selection can memoize answers at the accepted view. Only a
     // workspace proof can advance the durable owner to a new view.
     if request.index is .Selection {
-        if !(request.scope is .Roots) || before.scope != blood.store_v2.branch_scope(IMAGE_WRITER, IMAGE_BRANCH) { fail QueryFault.Invalid }
+        let image_scope = blood.store_v2.branch_scope(IMAGE_WRITER, IMAGE_BRANCH)
+        if !(request.scope is .Roots) || owner.anchor().fence.scope != image_scope {
+            fail QueryFault.Invalid
+        }
     }
     let publication: Publication = if request.index is .Selection || workspace_roots(request.scope) || before == pin.fence { .WhenClean } else { .ReadOnly }
     let seed_parent = publication is .ReadOnly && request.index is .BranchGreen && request.scope is .Roots &&
@@ -211,7 +218,11 @@ pub fn QuerySession.check_with_commit(
 pub fn QuerySession.inspect_resident(mut state: ResidentState, move owner: blood.store_v2.Session, request: QueryRequest) -> QuerySession needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
     // Read-only inspect cannot rewrite shared `Main`/`Spare` pack directories and cannot replay a
     // staged workspace delta, so only take the retained entry when it can replay and matches kind.
-    let resident: Option<ResidentCache> = if query_request_reads_cache(request) && query_can_replay(owner, request, .ReadOnly) && resident_state_matches_store(state, owner.dir()) && resident_state_has_cache(state, request.cache_dir, request.index) {
+    let resident: Option<ResidentCache> = if query_request_reads_cache(request)
+        && query_can_replay(owner, request, .ReadOnly)
+        && resident_state_matches(state, owner.dir(), owner.std_backing_dir())
+        && resident_state_has_cache(state, request.cache_dir, request.index)
+    {
         resident_state_take_cache(mut state, request.cache_dir, request.index)
     } else { .None }
     let reused = false
@@ -233,7 +244,8 @@ pub fn QuerySession.inspect_resident(mut state: ResidentState, move owner: blood
 /// Returns `cs`'s underlying K2 `Session` (only when `view().fence() == owner()`; diverged
 /// sessions are dropped rather than rolled back via `checkout`) and, when cleanly reusable, its
 /// validated `Cache` (with OS pack mappings unmapped while idle) to `state`. The store key is
-/// derived from `Session.dir()`. A no-op (leaving stats unchanged) after `release_for_emit` or
+/// derived from `(Session.dir(), Session.std_backing_dir())`. A no-op (leaving stats unchanged)
+/// after `release_for_emit` or
 /// `PinnedQuery.release_heap`.
 pub fn QuerySession.into_resident(move cs: QuerySession, mut state: ResidentState) {
     if cs.released is .Some(_) {

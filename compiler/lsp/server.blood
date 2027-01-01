@@ -10,6 +10,9 @@ namespace blood.lsp;
 /// Maximum number of tracked in-flight request entries retained per `Server`.
 priv const MAX_IN_FLIGHT: u64 = 1_024u64
 
+/// Maximum UTF-8 byte length of a `window/showMessage` body, including any `"..."` suffix.
+priv const MAX_SHOW_MESSAGE_BYTES: u64 = 1_024
+
 /// Compiler backend request emitted by `Server.step_batch`.
 ///
 /// The driver executes each action in exact FIFO order relative to surrounding `LspEvent.Send`
@@ -17,9 +20,10 @@ priv const MAX_IN_FLIGHT: u64 = 1_024u64
 ///
 /// `DidClose` does not emit an eager pre-batch clear; `run_stdio` emits at most one
 /// post-`DidClose` empty `publishDiagnostics` notification after applying the host reply (omitted
-/// when `uri` is already clean or cleared by that reply). Direct `Server.step_batch` drivers should
-/// similarly clear `uri` once after applying the `DidClose` reply (or return an empty unversioned
-/// `LspReply.Diagnostics` entry for `uri`).
+/// when `uri` is already clean, cleared by that reply, or republished with non-empty unversioned
+/// diagnostics by that reply). Direct `Server.step_batch` drivers should similarly clear `uri`
+/// once after applying the `DidClose` reply unless it republished non-empty unversioned
+/// diagnostics for `uri` (or return an empty unversioned `LspReply.Diagnostics` entry for `uri`).
 pub enum LspAction {
     Initialize { root_uri: Option<str>, root_path: Option<str>, encoding: PositionEncoding },
     DidOpen { doc: OpenDoc },
@@ -41,8 +45,14 @@ pub enum LspAction {
 /// `active` is cleared after `batch` is published—unless at least one versioned entry in `batch`
 /// was dropped as stale, in which case the sweep is skipped so an older snapshot cannot wipe newer
 /// diagnostics. Callers should include any URI published in `batch` that should remain visible.
+///
+/// `ShowMessage` emits `window/showMessage` only while `ServerPhase.Running`, leaves
+/// `published_uris` untouched, and deduplicates consecutive identical `(kind, message)` payloads
+/// until a non-stale `Diagnostics` reply clears the latch. `Initialize` handlers should return
+/// `None` because `handle_initialize` emits `Action(Initialize)` before `Send(InitializeResult)`.
 pub enum LspReply {
     None,
+    ShowMessage { kind: MessageType, message: str },
     Diagnostics { batch: Vec<PublishDiagnosticsParams>, active_uris: Option<Set<str>> = .None },
     Hover { id: RpcId, result: Option<Hover>, token: u64 },
     Definition { id: RpcId, result: Option<Location>, token: u64 },
@@ -78,26 +88,28 @@ priv enum PendingRequestKind {
     WorkspaceSymbols,
 }
 
-@derive(Copy, std.Eq)
+@derive(std.Eq)
 priv struct PendingRequest {
     kind: PendingRequestKind,
     token: u64,
     cancelled: bool,
+    priv query: str = "",
 }
 
 /// In-memory protocol state for one LSP session.
 pub struct Server {
-    phase: ServerPhase,
-    encoding: PositionEncoding,
-    server_name: str,
-    server_version: str,
-    root_uri: Option<str>,
-    docs: OpenDocs,
-    published_uris: Set<str>,
+    pub phase: ServerPhase,
+    pub encoding: PositionEncoding,
+    pub server_name: str,
+    pub server_version: str,
+    pub root_uri: Option<str>,
+    pub docs: OpenDocs,
+    pub published_uris: Set<str>,
     priv in_flight: Map<RpcId, PendingRequest>,
     priv next_token: u64 = 1u64,
-    exit_code: u8,
+    pub exit_code: u8,
     priv exit_queued: bool = false,
+    priv last_shown_error: Option<(MessageType, str)> = .None,
 }
 
 /// Builds the default server capabilities for `enc`.
@@ -179,17 +191,12 @@ priv fn action_event(move action: LspAction) -> Vec<LspEvent> {
     [LspEvent.Action { action }]
 }
 
-fn single_err_reply(move id: RpcId, code: i32, move message: str) -> Vec<LspEvent> {
+priv fn single_err_reply(move id: RpcId, code: i32, move message: str) -> Vec<LspEvent> {
     send_event(encode_rpc_response(rpc_err(id, code, message)))
 }
 
-fn is_valid_json_value(text: str) -> bool {
-    try {
-        let _ = std.json.decode<std.json.Value>(text)?
-        true
-    } catch {
-        std.json.Bad { .. } => false,
-    }
+priv fn is_valid_json_value(text: str) -> bool {
+    (try std.json.decode<std.json.Value>(text)) is .Ok
 }
 
 priv fn publish_doc_diags(
@@ -212,24 +219,39 @@ priv fn publish_doc_diags(
     [encode_rpc_notification(rpc_notification("textDocument/publishDiagnostics", std.json.encode<PublishDiagnosticsParams>(payload)))]
 }
 
-priv fn first_non_empty_folder_uri(folders: Option<Vec<WorkspaceFolder>>) -> Option<str> {
+/// Returns the first valid `file://` URI across `root_uri` and `folders`, or the first non-empty
+/// URI as a fallback when none is accepted by `uri_to_path`.
+priv fn select_root_uri(
+    root_uri: Option<str>,
+    folders: Option<Vec<WorkspaceFolder>>,
+) -> Option<str> {
+    let fallback: Option<str> = .None
+    if root_uri is .Some(uri) && !uri.is_empty() {
+        if (try uri_to_path(uri)) is .Ok {
+            return .Some(uri.clone())
+        }
+        fallback = .Some(uri.clone())
+    }
     if folders is .Some(items) {
         for folder in items {
-            if folder.uri.len() > 0 {
+            if folder.uri.is_empty() {
+                continue
+            }
+            if (try uri_to_path(folder.uri)) is .Ok {
                 return .Some(folder.uri.clone())
+            }
+            if fallback is .None {
+                fallback = .Some(folder.uri.clone())
             }
         }
     }
-    .None
+    fallback
 }
 
-fn handle_initialize(mut s: Server, move id: RpcId, params_json: str) -> Vec<LspEvent> {
+priv fn handle_initialize(mut s: Server, move id: RpcId, params_json: str) -> Vec<LspEvent> {
     let body: str = if params_json == "" || params_json == "null" { "{}" } else { params_json.clone() }
-    let params: InitializeParams = try {
-        std.json.decode<InitializeParams>(body)?
-    } catch {
-        std.json.Bad { .. } => return single_err_reply(id.clone(), ERR_INVALID_PARAMS, "invalid initialize params"),
-    }
+    let params = std.json.decode<InitializeParams>(body) ??
+        return single_err_reply(id, ERR_INVALID_PARAMS, "invalid initialize params")
     let enc: PositionEncoding = match params.capabilities {
         .Some(caps) => match caps.general {
             .Some(gen) => negotiate_encoding(gen.position_encodings),
@@ -237,10 +259,7 @@ fn handle_initialize(mut s: Server, move id: RpcId, params_json: str) -> Vec<Lsp
         },
         .None => PositionEncoding.Utf16,
     }
-    let effective_root_uri = match params.root_uri {
-        .Some(value) if value.len() > 0 => Option.Some(value.clone()),
-        _ => first_non_empty_folder_uri(params.workspace_folders),
-    }
+    let effective_root_uri = select_root_uri(params.root_uri, params.workspace_folders)
     s.encoding = enc
     s.root_uri = effective_root_uri.clone()
     s.phase = ServerPhase.Running
@@ -264,12 +283,13 @@ priv fn record_in_flight(
     mut next_token: u64,
     id: RpcId,
     kind: PendingRequestKind,
+    move query: str = "",
 ) -> u64 {
     let token = next_token
     next_token += 1
     if in_flight.contains(id) {
         let _ = in_flight.shift_remove(id)
-        in_flight.insert(id.clone(), PendingRequest { kind, token, cancelled: false })
+        in_flight.insert(id.clone(), PendingRequest { kind, token, cancelled: false, query })
         return token
     }
     while in_flight.len() >= MAX_IN_FLIGHT {
@@ -287,7 +307,7 @@ priv fn record_in_flight(
             break
         }
     }
-    in_flight.insert(id.clone(), PendingRequest { kind, token, cancelled: false })
+    in_flight.insert(id.clone(), PendingRequest { kind, token, cancelled: false, query })
     token
 }
 
@@ -295,15 +315,12 @@ priv fn collect_open_docs(docs: OpenDocs) -> Vec<OpenDoc> {
     let out: Vec<OpenDoc> = []
     let uris: Vec<str> = docs.uris()
     for uri in uris {
-        match docs.get_cloned(uri) {
-            .Some(doc) => out.push(doc),
-            .None => (),
-        }
+        if docs.get_cloned(uri) is .Some(doc) { out.push(doc) }
     }
     out
 }
 
-fn handle_request(mut s: Server, move id: RpcId, method: str, params_json: str) -> Vec<LspEvent> {
+priv fn handle_request(mut s: Server, move id: RpcId, method: str, params_json: str) -> Vec<LspEvent> {
     if method == "initialize" {
         return single_err_reply(id, ERR_INVALID_REQUEST, "server is already initialized")
     }
@@ -311,77 +328,48 @@ fn handle_request(mut s: Server, move id: RpcId, method: str, params_json: str) 
         s.phase = ServerPhase.ShuttingDown
         return send_event(encode_rpc_response(rpc_ok_null(id)))
     }
-    if method == "textDocument/hover" {
-        let params: TextDocumentPositionParams = try {
-            std.json.decode<TextDocumentPositionParams>(params_json)?
-        } catch {
-            std.json.Bad { .. } => return single_err_reply(id.clone(), ERR_INVALID_PARAMS, "invalid hover params"),
+    if method == "textDocument/hover" || method == "textDocument/definition" {
+        let is_hover = method == "textDocument/hover"
+        let .Ok(params) = try std.json.decode<TextDocumentPositionParams>(params_json) else {
+            if is_hover {
+                return single_err_reply(id, ERR_INVALID_PARAMS, "invalid hover params")
+            }
+            return single_err_reply(id, ERR_INVALID_PARAMS, "invalid definition params")
         }
-        let enc: PositionEncoding = s.encoding
-        return match s.docs.get_cloned(params.text_document.uri) {
-            .None => send_event(encode_rpc_response(rpc_ok_null(id))),
-            .Some(doc) => {
-                let off: u64 = doc.index.position_to_offset(doc.text, params.position, enc)
-                let token = record_in_flight(mut s.in_flight, mut s.next_token, id, .Hover)
-                action_event(LspAction.Hover { id, doc, byte_offset: off, token })
-            },
+        let doc = s.docs.get_cloned(params.text_document.uri) ??
+            return send_event(encode_rpc_response(rpc_ok_null(id)))
+        let byte_offset = doc.index.position_to_offset(doc.text, params.position, s.encoding)
+        let kind: PendingRequestKind = if is_hover { .Hover } else { .Definition }
+        let token = record_in_flight(mut s.in_flight, mut s.next_token, id, kind)
+        if is_hover {
+            return action_event(LspAction.Hover { id, doc, byte_offset, token })
         }
-    }
-    if method == "textDocument/definition" {
-        let params: TextDocumentPositionParams = try {
-            std.json.decode<TextDocumentPositionParams>(params_json)?
-        } catch {
-            std.json.Bad { .. } => return single_err_reply(id.clone(), ERR_INVALID_PARAMS, "invalid definition params"),
-        }
-        let enc: PositionEncoding = s.encoding
-        return match s.docs.get_cloned(params.text_document.uri) {
-            .None => send_event(encode_rpc_response(rpc_ok_null(id))),
-            .Some(doc) => {
-                let off: u64 = doc.index.position_to_offset(doc.text, params.position, enc)
-                let token = record_in_flight(mut s.in_flight, mut s.next_token, id, .Definition)
-                action_event(LspAction.Definition { id, doc, byte_offset: off, token })
-            },
-        }
+        return action_event(LspAction.Definition { id, doc, byte_offset, token })
     }
     if method == "textDocument/documentSymbol" {
-        let params: DocumentSymbolParams = try {
-            std.json.decode<DocumentSymbolParams>(params_json)?
-        } catch {
-            std.json.Bad { .. } => return single_err_reply(id.clone(), ERR_INVALID_PARAMS, "invalid documentSymbol params"),
-        }
-        return match s.docs.get_cloned(params.text_document.uri) {
-            .None => send_event(encode_rpc_response(rpc_ok(id, "[]"))),
-            .Some(doc) => {
-                let token = record_in_flight(
-                    mut s.in_flight, mut s.next_token, id, .DocumentSymbols,
-                )
-                action_event(LspAction.DocumentSymbols { id, doc, token })
-            },
-        }
+        let params = std.json.decode<DocumentSymbolParams>(params_json) ??
+            return single_err_reply(id, ERR_INVALID_PARAMS, "invalid documentSymbol params")
+        let doc = s.docs.get_cloned(params.text_document.uri) ??
+            return send_event(encode_rpc_response(rpc_ok(id, "[]")))
+        let token = record_in_flight(mut s.in_flight, mut s.next_token, id, .DocumentSymbols)
+        return action_event(LspAction.DocumentSymbols { id, doc, token })
     }
     if method == "textDocument/foldingRange" {
-        let params: FoldingRangeParams = try {
-            std.json.decode<FoldingRangeParams>(params_json)?
-        } catch {
-            std.json.Bad { .. } => return single_err_reply(id.clone(), ERR_INVALID_PARAMS, "invalid foldingRange params"),
-        }
-        return match s.docs.get_text_cloned(params.text_document.uri) {
-            .None => send_event(encode_rpc_response(rpc_ok(id, "[]"))),
-            .Some(text) => {
-                let ranges: Vec<FoldingRange> = compute_folding_ranges(text)
-                send_event(encode_rpc_response(rpc_ok(id, std.json.encode<Vec<FoldingRange>>(ranges))))
-            },
-        }
+        let params = std.json.decode<FoldingRangeParams>(params_json) ??
+            return single_err_reply(id, ERR_INVALID_PARAMS, "invalid foldingRange params")
+        let text = s.docs.get_text_cloned(params.text_document.uri) ??
+            return send_event(encode_rpc_response(rpc_ok(id, "[]")))
+        let ranges = compute_folding_ranges(text)
+        return send_event(encode_rpc_response(rpc_ok(id, std.json.encode(ranges))))
     }
     if method == "workspace/symbol" {
         let body: str = if params_json == "" { "{}" } else { params_json.clone() }
-        let params: WorkspaceSymbolParams = try {
-            std.json.decode<WorkspaceSymbolParams>(body)?
-        } catch {
-            std.json.Bad { .. } => return single_err_reply(id.clone(), ERR_INVALID_PARAMS, "invalid workspaceSymbol params"),
-        }
+        let params = std.json.decode<WorkspaceSymbolParams>(body) ??
+            return single_err_reply(id, ERR_INVALID_PARAMS, "invalid workspaceSymbol params")
         let docs: Vec<OpenDoc> = collect_open_docs(s.docs)
-        let token = record_in_flight(mut s.in_flight, mut s.next_token, id, .WorkspaceSymbols)
+        let token = record_in_flight(
+            mut s.in_flight, mut s.next_token, id, .WorkspaceSymbols, params.query.clone(),
+        )
         return action_event(LspAction.WorkspaceSymbols { id, query: params.query, docs, token })
     }
     single_err_reply(id, ERR_METHOD_NOT_FOUND, "method not found: ${method}")
@@ -392,53 +380,33 @@ priv fn handle_notification(mut s: Server, method: str, params_json: str) -> Vec
         return []
     }
     if method == "$/cancelRequest" {
-        let params: CancelParams = try {
-            std.json.decode<CancelParams>(params_json)?
-        } catch {
-            std.json.Bad { .. } => return [],
-        }
+        let params = std.json.decode<CancelParams>(params_json) ?? return []
         let CancelParams { id } = move params
-        if s.in_flight.get_cloned(id) is .Some(req) {
-            if req.cancelled {
-                return []
-            }
-            s.in_flight.insert(
-                id.clone(),
-                PendingRequest { kind: req.kind, token: req.token, cancelled: true },
-            )
-            return single_err_reply(id, ERR_REQUEST_CANCELLED, "request cancelled")
+        let (kind, token) = match s.in_flight.get_view(id) {
+            .Some(req) if !req.cancelled => (req.kind, req.token),
+            .Some(_) | .None => return [],
         }
-        return []
+        s.in_flight.insert(
+            id.clone(),
+            PendingRequest { kind, token, cancelled: true },
+        )
+        return single_err_reply(id, ERR_REQUEST_CANCELLED, "request cancelled")
     }
     if method == "textDocument/didOpen" {
-        let params: DidOpenTextDocumentParams = try {
-            std.json.decode<DidOpenTextDocumentParams>(params_json)?
-        } catch {
-            std.json.Bad { .. } => return [],
-        }
+        let params = std.json.decode<DidOpenTextDocumentParams>(params_json) ?? return []
         let DidOpenTextDocumentParams { text_document } = move params
         let TextDocumentItem { uri, language_id, version, text } = move text_document
         let lookup_uri: str = uri.clone()
         s.docs.open(uri, language_id, version, text)
-        return match s.docs.get_cloned(lookup_uri) {
-            .Some(doc) => action_event(LspAction.DidOpen { doc }),
-            .None => [],
-        }
+        let doc = s.docs.get_cloned(lookup_uri) ?? return []
+        return action_event(LspAction.DidOpen { doc })
     }
     if method == "textDocument/didSave" {
-        let params: DidSaveTextDocumentParams = try {
-            std.json.decode<DidSaveTextDocumentParams>(params_json)?
-        } catch {
-            std.json.Bad { .. } => return [],
-        }
+        let params = std.json.decode<DidSaveTextDocumentParams>(params_json) ?? return []
         return action_event(LspAction.DidSave { uri: params.text_document.uri })
     }
     if method == "textDocument/didClose" {
-        let params: DidCloseTextDocumentParams = try {
-            std.json.decode<DidCloseTextDocumentParams>(params_json)?
-        } catch {
-            std.json.Bad { .. } => return [],
-        }
+        let params = std.json.decode<DidCloseTextDocumentParams>(params_json) ?? return []
         let DidCloseTextDocumentParams { text_document } = move params
         let TextDocumentIdentifier { uri } = move text_document
         let _ = s.docs.close(uri)
@@ -448,12 +416,7 @@ priv fn handle_notification(mut s: Server, method: str, params_json: str) -> Vec
 }
 
 priv fn try_parse_rpc_message(raw_json: str) -> Option<RpcMessage> {
-    try {
-        let msg: RpcMessage = parse_rpc_message(raw_json)?
-        Option.Some(msg)
-    } catch {
-        std.json.Bad { .. } => Option.None,
-    }
+    (try parse_rpc_message(raw_json)).ok()
 }
 
 priv fn rpc_parse_error_reply(raw_json: str) -> Vec<LspEvent> {
@@ -467,18 +430,12 @@ priv fn Server.step_parsed(mut s: Server, msg: RpcMessage) -> Vec<LspEvent> {
     let req_id: Option<RpcId> = if msg.id == "" {
         .None
     } else {
-        let parsed_id: RpcId = try {
-            parse_rpc_id(msg.id)?
-        } catch {
-            std.json.Bad { .. } => return single_err_reply(RpcId.Null, ERR_INVALID_REQUEST, "invalid JSON-RPC id"),
-        }
+        let parsed_id = parse_rpc_id(msg.id) ??
+            return single_err_reply(RpcId.Null, ERR_INVALID_REQUEST, "invalid JSON-RPC id")
         .Some(parsed_id)
     }
     if msg.jsonrpc != JSONRPC_VERSION || msg.method == "" {
-        let err_id: RpcId = match req_id {
-            .Some(value) => value,
-            .None => RpcId.Null,
-        }
+        let err_id = req_id ?? RpcId.Null
         return single_err_reply(err_id, ERR_INVALID_REQUEST, "invalid JSON-RPC request")
     }
     if msg.method == "exit" && req_id is .None {
@@ -515,52 +472,31 @@ priv enum BatchSlot {
     Parsed { msg: RpcMessage },
 }
 
-fn is_valid_init_request(msg: RpcMessage) -> bool {
+priv fn is_valid_init_request(msg: RpcMessage) -> bool {
     if msg.jsonrpc != JSONRPC_VERSION || msg.id == "" || msg.method != "initialize" {
         return false
     }
     let body: str = if msg.params == "" || msg.params == "null" { "{}" } else { msg.params.clone() }
-    try {
-        let _ = parse_rpc_id(msg.id)?
-        let _ = std.json.decode<InitializeParams>(body)?
-        true
-    } catch {
-        std.json.Bad { .. } => false,
-    }
+    (try parse_rpc_id(msg.id)) is .Ok && (try std.json.decode<InitializeParams>(body)) is .Ok
 }
 
 priv fn try_parse_request_id(msg: RpcMessage) -> Option<RpcId> {
     if msg.id == "" {
         return .None
     }
-    try {
-        let id: RpcId = parse_rpc_id(msg.id)?
-        Option.Some(id)
-    } catch {
-        std.json.Bad { .. } => Option.None,
-    }
+    (try parse_rpc_id(msg.id)).ok()
 }
 
 priv fn try_parse_did_change(msg: RpcMessage) -> Option<DidChangeTextDocumentParams> {
     if msg.jsonrpc != JSONRPC_VERSION || msg.id != "" || msg.method != "textDocument/didChange" {
         return .None
     }
-    try {
-        let params: DidChangeTextDocumentParams = std.json.decode<DidChangeTextDocumentParams>(msg.params)?
-        Option.Some(params)
-    } catch {
-        std.json.Bad { .. } => Option.None,
-    }
+    (try std.json.decode<DidChangeTextDocumentParams>(msg.params)).ok()
 }
 
 priv fn flush_pending_change(docs: OpenDocs, mut pending: Option<str>, mut out: Vec<LspEvent>) {
-    let took: Option<str> = std.mem.take(mut pending)
-    match took {
-        .Some(uri) => match docs.get_cloned(uri) {
-            .Some(doc) => out.push(LspEvent.Action { action: LspAction.DidChange { doc } }),
-            .None => (),
-        },
-        .None => (),
+    if std.mem.take(mut pending) is .Some(uri) && docs.get_cloned(uri) is .Some(doc) {
+        out.push(LspEvent.Action { action: LspAction.DidChange { doc } })
     }
 }
 
@@ -607,49 +543,26 @@ pub fn Server.step_batch(mut s: Server, messages: Vec<str>) -> Vec<LspEvent> {
                 } else if !seen_running && is_valid_init_request(msg) {
                     seen_running = true
                 } else if seen_running && msg.jsonrpc == JSONRPC_VERSION && msg.id != "" && msg.method != "" {
-                    let id_opt: Option<RpcId> = try {
-                        let parsed_id: RpcId = parse_rpc_id(msg.id)?
-                        Option.Some(parsed_id)
-                    } catch {
-                        std.json.Bad { .. } => Option.None,
-                    }
-                    match id_opt {
-                        .Some(id) => {
-                            if msg.method == "shutdown" {
-                                seen_stopped = true
-                            } else {
-                                active.insert(id, k)
-                            }
-                        },
-                        .None => (),
+                    if (try parse_rpc_id(msg.id)) is .Ok(id) {
+                        if msg.method == "shutdown" {
+                            seen_stopped = true
+                        } else {
+                            active.insert(id, k)
+                        }
                     }
                 } else if seen_running && msg.jsonrpc == JSONRPC_VERSION && msg.id == "" && msg.method == "$/cancelRequest" {
-                    let id_opt: Option<RpcId> = try {
-                        let cp: CancelParams = std.json.decode<CancelParams>(msg.params)?
+                    if (try std.json.decode<CancelParams>(msg.params)) is .Ok(cp) {
                         let CancelParams { id } = move cp
-                        Option.Some(id)
-                    } catch {
-                        std.json.Bad { .. } => Option.None,
-                    }
-                    match id_opt {
-                        .Some(id) => {
-                            match active.remove(id) {
-                                .Some(req_idx) => {
-                                    cancelled_at[req_idx] = true
-                                    skip_cancel[k] = true
-                                },
-                                .None => {
-                                    // Keep cancels for requests still in flight from an earlier
-                                    // batch so dispatch marks them cancelled and emits
-                                    // ERR_REQUEST_CANCELLED once (ignoring duplicates once
-                                    // cancelled); skip unmatched cancels.
-                                    if !s.in_flight.contains(id) {
-                                        skip_cancel[k] = true
-                                    }
-                                },
-                            }
-                        },
-                        .None => (),
+                        if active.remove(id) is .Some(req_idx) {
+                            cancelled_at[req_idx] = true
+                            skip_cancel[k] = true
+                        } else if !s.in_flight.contains(id) {
+                            // Keep cancels for requests still in flight from an earlier
+                            // batch so dispatch marks them cancelled and emits
+                            // ERR_REQUEST_CANCELLED once (ignoring duplicates once
+                            // cancelled); skip unmatched cancels.
+                            skip_cancel[k] = true
+                        }
                     }
                 }
                 parsed.push(BatchSlot.Parsed { msg: move msg })
@@ -685,11 +598,7 @@ pub fn Server.step_batch(mut s: Server, messages: Vec<str>) -> Vec<LspEvent> {
                     match try_parse_did_change(msg) {
                         .Some(params) => {
                             let uri: str = params.text_document.uri.clone()
-                            let same_uri: bool = match pending {
-                                .Some(p) => p == uri,
-                                .None => false,
-                            }
-                            if !same_uri {
+                            if !(pending is .Some(p) && p == uri) {
                                 flush_pending_change(s.docs, mut pending, mut out)
                             }
                             let enc: PositionEncoding = s.encoding
@@ -730,18 +639,18 @@ pub fn Server.step_batch(mut s: Server, messages: Vec<str>) -> Vec<LspEvent> {
     out
 }
 
-enum DrainStep {
+priv enum DrainStep {
     More { body: str },
     Done,
     Err { err: FrameError },
 }
 
-struct DrainedFrames {
+priv struct DrainedFrames {
     frames: Vec<str>,
     error: Option<FrameError>,
 }
 
-fn drain_ready_frames(mut reader: FrameReader, move first: str) -> DrainedFrames {
+priv fn drain_ready_frames(mut reader: FrameReader, move first: str) -> DrainedFrames {
     let frames: Vec<str> = [first]
     loop {
         let step: DrainStep = try {
@@ -762,16 +671,11 @@ fn drain_ready_frames(mut reader: FrameReader, move first: str) -> DrainedFrames
 
 priv fn take_matching_in_flight(
     mut in_flight: Map<RpcId, PendingRequest>, id: RpcId, want: PendingRequestKind, token: u64,
-) -> bool {
-    let req: PendingRequest = match in_flight.get_cloned(id) {
-        .Some(r) => r,
-        .None => return false,
-    }
-    if req.kind != want || req.token != token {
-        return false
-    }
-    let _ = in_flight.shift_remove(id)
-    !req.cancelled
+) -> Option<PendingRequest> {
+    let matched = in_flight.get_view(id) is .Some(req) && req.kind == want && req.token == token
+    if !matched { return .None }
+    let .Some(req) = in_flight.shift_remove(id) else { return .None }
+    if req.cancelled { .None } else { .Some(req) }
 }
 
 /// Finalizes a queued `LspEvent.Exit` transition into `ServerPhase.Exited` and releases in-flight
@@ -780,6 +684,16 @@ priv fn server_finish_exit(mut s: Server) {
     s.phase = ServerPhase.Exited
     s.exit_queued = false
     s.in_flight = Map.new<RpcId, PendingRequest>()
+}
+
+/// Truncates `message` to at most `MAX_SHOW_MESSAGE_BYTES` on a UTF-8 scalar boundary, appending
+/// `"..."` when shortened.
+priv fn truncate_show_message(move message: str) -> str {
+    if message.len() <= MAX_SHOW_MESSAGE_BYTES {
+        return message
+    }
+    let cut = message.floor_char_boundary(MAX_SHOW_MESSAGE_BYTES - 3)
+    "${message[0..cut]}..."
 }
 
 /// Encodes a backend `LspReply` into zero or more outbound JSON-RPC frames.
@@ -791,46 +705,56 @@ priv fn server_finish_exit(mut s: Server) {
 /// entry on match and suppressing it if cancelled, since `$/cancelRequest` already emitted
 /// `ERR_REQUEST_CANCELLED`). Replies for requests accepted before `shutdown` or a
 /// queued `LspEvent.Exit` remain encoded until `server_finish_exit` runs. `WorkspaceSymbols`
-/// results are sorted deterministically and capped at `WORKSPACE_SYMBOL_CAP`.
+/// results are ranked by match tier, tie-broken deterministically, and capped at
+/// `WORKSPACE_SYMBOL_CAP`. `ShowMessage` is emitted only in `ServerPhase.Running`, truncated to
+/// `MAX_SHOW_MESSAGE_BYTES` on a UTF-8 scalar boundary, and deduplicated against the last shown
+/// `(kind, message)` until a non-stale `Diagnostics` reply arrives.
 priv fn server_apply(mut s: Server, move reply: LspReply) -> Vec<str> {
     if s.phase is ServerPhase.Uninitialized || s.phase is ServerPhase.Exited {
         return []
     }
     match move reply {
         LspReply.None => [],
+        .ShowMessage { kind, message } => {
+            if !(s.phase is .Running) {
+                return []
+            }
+            let text = truncate_show_message(move message)
+            if s.last_shown_error is .Some((prev_kind, prev_text))
+                && prev_kind == kind && prev_text == text
+            {
+                return []
+            }
+            let payload = ShowMessageParams {
+                kind: message_type_code(kind),
+                message: text.clone(),
+            }
+            s.last_shown_error = .Some((kind, move text))
+            let encoded = std.json.encode<ShowMessageParams>(payload)
+            [encode_rpc_notification(rpc_notification("window/showMessage", move encoded))]
+        },
         LspReply.Diagnostics { batch, active_uris } => {
             let current: Vec<PublishDiagnosticsParams> = []
             let had_stale: bool = false
             for item in move batch {
-                let keep: bool = match item.version {
-                    .Some(v) => {
-                        if s.docs.version(item.uri) == Option.Some(v) {
-                            true
-                        } else {
-                            had_stale = true
-                            false
-                        }
-                    },
-                    .None => true,
-                }
-                if keep {
+                if item.version is .Some(v) && s.docs.version(item.uri) != .Some(v) {
+                    had_stale = true
+                } else {
                     current.push(move item)
                 }
             }
             let out: Vec<str> = s.publish_many(current)
             if !had_stale {
-                match move active_uris {
-                    .Some(active) => {
-                        let cleared: Vec<str> = s.clear_stale_diagnostics(active)
-                        out.append_move(move cleared)
-                    },
-                    .None => (),
+                s.last_shown_error = .None
+                if active_uris is .Some(active) {
+                    let cleared = s.clear_stale_diagnostics(active)
+                    out.append_move(move cleared)
                 }
             }
             out
         },
         LspReply.Hover { id, result, token } => {
-            if !take_matching_in_flight(mut s.in_flight, id, .Hover, token) {
+            if take_matching_in_flight(mut s.in_flight, id, .Hover, token) is .None {
                 return []
             }
             match move result {
@@ -839,7 +763,7 @@ priv fn server_apply(mut s: Server, move reply: LspReply) -> Vec<str> {
             }
         },
         LspReply.Definition { id, result, token } => {
-            if !take_matching_in_flight(mut s.in_flight, id, .Definition, token) {
+            if take_matching_in_flight(mut s.in_flight, id, .Definition, token) is .None {
                 return []
             }
             match move result {
@@ -848,17 +772,17 @@ priv fn server_apply(mut s: Server, move reply: LspReply) -> Vec<str> {
             }
         },
         LspReply.DocumentSymbols { id, result, token } => {
-            if !take_matching_in_flight(mut s.in_flight, id, .DocumentSymbols, token) {
+            if take_matching_in_flight(mut s.in_flight, id, .DocumentSymbols, token) is .None {
                 return []
             }
             [encode_rpc_response(rpc_ok(id, std.json.encode<Vec<DocumentSymbol>>(result)))]
         },
         LspReply.WorkspaceSymbols { id, result, token } => {
-            if !take_matching_in_flight(mut s.in_flight, id, .WorkspaceSymbols, token) {
+            let .Some(req) = take_matching_in_flight(mut s.in_flight, id, .WorkspaceSymbols, token) else {
                 return []
             }
             let syms: Vec<SymbolInformation> = result
-            sort_and_cap_workspace_symbols(mut syms, WORKSPACE_SYMBOL_CAP)
+            rank_and_cap_workspace_symbols(mut syms, req.query, WORKSPACE_SYMBOL_CAP)
             [encode_rpc_response(rpc_ok(id, std.json.encode<Vec<SymbolInformation>>(syms)))]
         },
     }
@@ -871,16 +795,27 @@ priv fn action_close_uri(action: LspAction) -> Option<str> {
     }
 }
 
-priv fn apply_after_action(mut s: Server, move reply: LspReply, move close_uri: Option<str>) -> Vec<str> {
-    let out: Vec<str> = server_apply(mut s, move reply)
-    if !(s.phase is ServerPhase.Exited) {
-        match move close_uri {
-            .Some(uri) => {
-                let cleared = publish_doc_diags(mut s.published_uris, uri, .None, [])
-                out.append_move(move cleared)
-            },
-            .None => (),
+/// Reports whether `reply` carries a non-empty unversioned diagnostic entry for `uri`.
+priv fn reply_publishes_unversioned_diags(reply: LspReply, uri: str) -> bool {
+    if reply is .Diagnostics { batch, .. } {
+        for item in batch {
+            if item.uri == uri && item.version is .None && !item.diagnostics.is_empty() {
+                return true
+            }
         }
+    }
+    false
+}
+
+/// Applies `reply` and emits the trailing `DidClose` clear unless `reply` republished `close_uri`.
+priv fn apply_after_action(
+    mut s: Server, move reply: LspReply, move close_uri: Option<str>,
+) -> Vec<str> {
+    let keep_closed = close_uri is .Some(uri) && reply_publishes_unversioned_diags(reply, uri)
+    let out = server_apply(mut s, move reply)
+    if !keep_closed && !(s.phase is .Exited) && close_uri is .Some(uri) {
+        let cleared = publish_doc_diags(mut s.published_uris, uri, .None, [])
+        out.append_move(move cleared)
     }
     out
 }
@@ -917,14 +852,8 @@ pub fn run_stdio(mut s: Server, handle: |move LspAction| -> LspReply from { hand
                         },
                     }
                 }
-                if !(s.phase is ServerPhase.Exited) && !s.exit_queued {
-                    match error {
-                        .Some(err) => {
-                            let FrameError { kind, message } = move err
-                            fail FrameError { kind, message }
-                        },
-                        .None => (),
-                    }
+                if !(s.phase is ServerPhase.Exited) && !s.exit_queued && error is .Some(err) {
+                    fail move err
                 }
             },
             .None => {
